@@ -1,0 +1,234 @@
+---
+title: "The map of Azure services: two hundred products, eight categories"
+date: 2026-11-20
+status: written
+minutes: 12
+order: 10
+lead: "Azure's catalogue looks endless, but nearly every product falls into one of eight categories (compute, storage, databases, messaging, identity and security, networking, monitoring, and developer tooling), and within each category a few questions decide which one to use. This part draws that map, walks a real application across it, and places the rest of this path on it."
+---
+
+This is the tenth and last part of the Azure fundamentals topic. The first nine built the platform: what a cloud is, the hierarchy, the physical layout, Resource Manager, a working setup, and four parts on money: how a bill is built, provisioned versus serverless compute, commitment discounts, and reading a real cost decision. This part steps back to look at **what you can actually build with**, Azure's catalogue of services, and gives it a shape you can hold in your head.
+
+The goal is not to memorize product names. It is to know, when a problem comes up, which **category** it belongs to and which **questions** pick a product within it. Every service in every later topic then slots into a place on this map.
+
+## Why the catalogue looks endless
+
+The Azure portal lists a couple of hundred services, and the list grows every year. Three things make it look worse than it is:
+
+- **Many products are variations of one idea.** There are several ways to run code, several databases, several messaging services. Each exists because it makes a different trade-off, and each category below has a short list of the trade-offs that matter.
+- **Names change.** Products get renamed (Azure Active Directory became Entra ID) and older material keeps the old names.
+- **Most products are niche.** A typical web application uses perhaps eight to twelve services. The rest serve specialized needs: IoT devices, media encoding, high-performance computing, mainframe migration.
+
+Nearly every service still follows the same rules from Parts 2 to 4: it is supplied by a **resource provider**, lives in a **resource group** in a **region**, and is managed through **Resource Manager**. Learning a new service is mostly learning what is inside it.
+
+## The eight categories
+
+<Diagram title="The categories a typical application draws from">
+  <DiagramRow>
+    <DiagramNode title="Compute" sub="where code runs" />
+    <DiagramNode title="Storage" sub="files and simple data" />
+    <DiagramNode title="Databases" sub="structured data" />
+    <DiagramNode title="Messaging" sub="parts talking asynchronously" />
+  </DiagramRow>
+  <DiagramRow>
+    <DiagramNode title="Identity & security" sub="who may do what; secrets" />
+    <DiagramNode title="Networking" sub="how traffic reaches things" />
+    <DiagramNode title="Monitoring" sub="knowing what is happening" />
+    <DiagramNode title="Developer tooling" sub="building and deploying" />
+  </DiagramRow>
+</Diagram>
+
+### 1. Compute: where code runs
+
+Compute services run your code. They differ mainly along Part 1's control-versus-convenience scale:
+
+| Service | Model | Use it when |
+|---|---|---|
+| **Virtual Machines** | IaaS | you need full control of the operating system, or are moving software that expects a real server |
+| **Virtual Machine Scale Sets** | IaaS | you need many identical VMs that scale automatically |
+| **App Service** | PaaS | you are hosting a web app or API and want no servers to manage |
+| **Azure Functions** | serverless | the work is event-driven or scheduled: react to an HTTP call, a file, a message, a timer |
+| **Azure Container Apps** | serverless containers | your app is packaged as containers and you want scaling (including to zero) without managing a cluster |
+| **Azure Kubernetes Service (AKS)** | managed Kubernetes | you run many containerized services and need Kubernetes' full control |
+| **Azure Container Instances** | containers | you want to run a single container quickly, with no orchestration |
+| **Azure Static Web Apps** | PaaS | the site is static files (HTML, JavaScript) with an optional small API |
+| **Azure Batch** | managed jobs | large-scale parallel computation across many machines |
+
+The questions that pick one: **Do I need control of the OS?** (VMs.) **Is it a web app or API?** (App Service, or Container Apps if containerized.) **Is it event-driven and bursty?** (Functions.) **Is it packaged as containers?** (Container Apps for most cases, AKS when you need Kubernetes.)
+
+This path focuses on **App Service** and **Functions**, which cover the vast majority of .NET web and background work.
+
+### 2. Storage: files and simple data
+
+Storage services hold data that does not need a full database:
+
+| Service | Holds | Use it when |
+|---|---|---|
+| **Blob Storage** | unstructured files of any size | images, documents, backups, logs, static website files |
+| **Queue Storage** | simple messages | a lightweight to-do list between parts of an app |
+| **Table Storage** | key-value records | large amounts of simple structured data, looked up by key, cheaply |
+| **Azure Files** | network file shares (SMB, NFS) | software that expects a shared drive or folder |
+| **Managed Disks** | virtual hard disks | the disks attached to VMs |
+| **Data Lake Storage** | Blob Storage with a hierarchical file system | analytics on very large datasets |
+
+The first four all live inside a **storage account**, which is the subject of the next topic. The rule of thumb: if it is a **file**, it goes in Blob Storage. Databases are for data you need to query; Blob Storage is for things you store and fetch whole.
+
+### 3. Databases: structured data
+
+| Service | Kind | Use it when |
+|---|---|---|
+| **Azure SQL Database** | relational (SQL Server engine) | the default for relational data in a .NET application |
+| **Azure SQL Managed Instance** | relational | you are moving an existing SQL Server that relies on instance-level features |
+| **Azure Database for PostgreSQL / MySQL** | relational (open-source engines) | your app or team uses PostgreSQL or MySQL |
+| **Azure Cosmos DB** | NoSQL (documents, key-value, graph) | global distribution, very high scale, flexible schemas, low-latency key lookups |
+| **Redis** (Azure Cache for Redis, and the newer Azure Managed Redis) | in-memory cache | making frequent reads fast; sessions; short-lived data |
+
+The deciding questions: **Is the data relational, with relationships and transactions across tables?** A SQL database. **Is it documents or key-value records, needing massive scale or global distribution?** Cosmos DB. **Is it a fast, temporary copy of something stored elsewhere?** Redis. Many applications use more than one: SQL as the source of truth, Redis in front of it for speed.
+
+### 4. Messaging: parts talking without waiting
+
+Messaging services let one part of a system hand work or news to another without both being available at the same moment. They are easily confused, because all four "send messages". The difference is **what kind of message**:
+
+| Service | Best for | In one line |
+|---|---|---|
+| **Queue Storage** | simple background work | cheap, simple queue inside a storage account |
+| **Service Bus** | business-critical commands | enterprise messaging: ordering, transactions, dead-lettering, topics |
+| **Event Grid** | reacting to events | "this happened" notifications, pushed to whoever subscribed |
+| **Event Hubs** | high-volume streams | millions of events per second, such as telemetry, kept for replay |
+
+A useful split from Microsoft's guidance: a **command** says "please do this" and expects someone to do it exactly once (queues, Service Bus). An **event** says "this happened" and does not care who listens (Event Grid, Event Hubs). The Messaging topic is devoted to choosing between them.
+
+### 5. Identity and security
+
+| Service | Purpose |
+|---|---|
+| **Microsoft Entra ID** | the identity service: users, groups, app identities, sign-in |
+| **Managed identities** | identities for Azure resources, with no credentials to store |
+| **Azure RBAC** | who may manage and use which resources |
+| **Key Vault** | secrets, encryption keys and certificates |
+| **Microsoft Defender for Cloud** | security posture: finds misconfigurations and threats |
+
+The Azure Identity series covers the first four in depth. In every design, two rules from it apply: **give each component an identity** (preferably a managed identity) and **keep secrets in Key Vault**, never in code or configuration files.
+
+### 6. Networking
+
+| Service | Purpose |
+|---|---|
+| **Virtual Network (VNet)** | a private network in Azure that your resources can join |
+| **Network security groups** | firewall rules for traffic in and out of a subnet or VM |
+| **Private Endpoints** | give a PaaS service (storage, SQL) a private address inside your VNet, so it is not reachable from the internet |
+| **Load Balancer** | spreads network traffic across several instances |
+| **Application Gateway** | a web-aware load balancer with an optional web application firewall |
+| **Front Door** | a global entry point: routes users to the nearest healthy region, with caching and a firewall |
+| **Azure DNS** | hosts your domain names |
+
+Networking is the category beginners can mostly ignore at first: PaaS services such as App Service, Functions and Storage are reachable over the internet by default, secured by identity. It becomes essential when security rules demand that services are **not** publicly reachable, and it is a topic of its own later.
+
+### 7. Monitoring
+
+| Service | Purpose |
+|---|---|
+| **Azure Monitor** | the umbrella platform for metrics, logs and alerts across Azure |
+| **Log Analytics** | stores logs and lets you query them with KQL |
+| **Application Insights** | application-level monitoring: requests, failures, dependencies, traces |
+
+Every resource emits **metrics** automatically; **logs** and application **traces** are collected once you turn them on. The Monitoring topic covers all three and how to follow one request through many services.
+
+### 8. Developer tooling and deployment
+
+| Service | Purpose |
+|---|---|
+| **Bicep and ARM templates** | Infrastructure as Code (Part 4) |
+| **Azure Container Registry** | private storage for container images |
+| **GitHub Actions / Azure DevOps** | build, test and deploy pipelines |
+| **Azure Developer CLI (azd)** | scaffolds and deploys whole applications from templates |
+
+### And the rest
+
+Beyond these eight, there are whole families for **AI** (Azure AI services and Azure OpenAI), **analytics** (Microsoft Fabric, Azure Data Factory, Azure Databricks, Azure Synapse), **integration** (Logic Apps for workflows, API Management for publishing APIs), **IoT**, **media** and more. Each is worth learning when a project needs it, and each still follows the platform rules from Parts 2 to 4.
+
+## Walking one application across the map
+
+Here is PhotoDrop, fully grown, with each piece placed in its category:
+
+<Diagram title="PhotoDrop across the categories">
+  <DiagramRow>
+    <DiagramNode title="Web API" sub="compute: App Service" items="receives uploads, lists photos" />
+    <DiagramArrow label="stores in" />
+    <DiagramNode title="Blob Storage" sub="storage" items="originals and thumbnails" />
+    <DiagramArrow label="triggers" />
+    <DiagramNode title="Functions" sub="compute: serverless" items="thumbnail maker, nightly cleanup" />
+  </DiagramRow>
+  <DiagramArrow down label="supported by" align="center" />
+  <DiagramRow>
+    <DiagramNode title="Table Storage / SQL" sub="storage, databases" items="photo details" />
+    <DiagramNode title="Service Bus" sub="messaging" items="photo-processed events" />
+    <DiagramNode title="Redis" sub="databases: cache" items="popular listings" />
+    <DiagramNode title="Key Vault + managed identity" sub="identity & security" items="no secrets in code" />
+    <DiagramNode title="Application Insights" sub="monitoring" items="requests, failures, traces" />
+  </DiagramRow>
+</Diagram>
+
+Every piece answers one of the category questions:
+
+- Code that answers HTTP requests runs on **App Service**; code that reacts to events runs on **Functions**.
+- Photos are files, so they go in **Blob Storage**. Their details are small structured records, looked up by key (**Table Storage**) or queried in richer ways (**Azure SQL**).
+- "A photo was processed" is an event other parts may care about, so it goes through **messaging**.
+- Popular listings are read constantly and change rarely, so a copy lives in **Redis**.
+- Each component has a **managed identity**, and the few remaining secrets live in **Key Vault**.
+- **Application Insights** watches all of it.
+
+This is a very typical shape. Swap photos for invoices, orders or documents and most business applications look like this diagram.
+
+## The same map on other clouds
+
+Because the categories come from the problems, not from Microsoft, every major cloud has a product in nearly every cell. Knowing the equivalents makes documentation and job descriptions from other clouds readable:
+
+| Azure | AWS | Google Cloud |
+|---|---|---|
+| Virtual Machines | EC2 | Compute Engine |
+| App Service | Elastic Beanstalk, App Runner | App Engine, Cloud Run |
+| Azure Functions | Lambda | Cloud Run functions (formerly Cloud Functions) |
+| Blob Storage | S3 | Cloud Storage |
+| Queue Storage, Service Bus | SQS, Amazon MQ | Pub/Sub, Cloud Tasks |
+| Event Grid | EventBridge | Eventarc, Pub/Sub |
+| Event Hubs | Kinesis | Pub/Sub |
+| Azure SQL Database | RDS for SQL Server | Cloud SQL |
+| Cosmos DB | DynamoDB | Firestore |
+| Redis | ElastiCache | Memorystore |
+| Entra ID + RBAC | IAM, IAM Identity Center | Cloud Identity, IAM |
+| Key Vault | Secrets Manager, KMS | Secret Manager, Cloud KMS |
+| Azure Monitor, Application Insights | CloudWatch, X-Ray | Cloud Monitoring, Cloud Logging, Cloud Trace |
+| Bicep, ARM templates | CloudFormation | Infrastructure Manager (Terraform) |
+
+The equivalents are close, not identical. Each provider draws the boundaries between products a little differently, so "the same service" always has some differences in features and limits.
+
+## Where this path goes from here
+
+The map also shows the order of the rest of the path. Each topic takes one region of it and goes deep:
+
+| Topic | Region of the map |
+|---|---|
+| **Azure Storage** | storage: the storage account, Blob, Table, Queue, Files |
+| **Azure Functions** | compute: serverless, with every trigger type |
+| **Azure Messaging** | messaging: Service Bus, and choosing between the four services |
+| **Hosting on App Service** | compute: PaaS web hosting |
+| **Azure data services** | databases: Azure SQL and Redis |
+| **Monitoring** | monitoring: Application Insights, logs, traces, alerts |
+
+Identity and security are already covered by the Azure Identity series, and networking and Infrastructure as Code get their own tracks later.
+
+## The one idea to hold onto
+
+> Azure's catalogue is long, but a typical application draws from only eight categories: **compute, storage, databases, messaging, identity and security, networking, monitoring, and developer tooling**. Within each, a few questions pick the product: how much control you need, whether the work is a request or an event, whether data is a file, a record or a relationship, whether a message is a command or an event. Every service, in every category, is still a resource from a provider, in a resource group, in a region, behind Resource Manager.
+
+## Further reading
+
+- [Choose an Azure compute service](https://learn.microsoft.com/en-us/azure/architecture/guide/technology-choices/compute-decision-tree): Microsoft's decision flowchart for compute.
+- [Choose a data store in Azure](https://learn.microsoft.com/en-us/azure/architecture/guide/technology-choices/data-store-decision-tree): how to pick between storage and database services.
+- [Asynchronous messaging options](https://learn.microsoft.com/en-us/azure/architecture/guide/technology-choices/messaging): commands versus events, and choosing between Service Bus, Event Grid and Event Hubs.
+- [Azure Application Architecture fundamentals](https://learn.microsoft.com/en-us/azure/architecture/guide/): the entry point to the Azure Architecture Center, with architecture styles, design patterns and technology choices.
+
+## What comes next
+
+This completes the fundamentals. The next topic, **Azure Storage**, starts at the storage account (one resource holding four services) and goes deep into each: Blob Storage from containers to large uploads, access with keys, SAS and Entra ID, redundancy and access tiers, Table Storage design, and the queue features the earlier queue series did not cover. PhotoDrop gets its first real code there.

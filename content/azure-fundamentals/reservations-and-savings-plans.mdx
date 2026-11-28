@@ -1,0 +1,188 @@
+---
+title: "Commitment discounts: reservations, savings plans and Azure Hybrid Benefit"
+date: 2026-11-25
+status: written
+minutes: 13
+order: 8
+lead: "Azure gives large discounts in exchange for a promise: commit to one or three years of usage and pay much less per hour. This part explains the three ways to do that (reservations, savings plans and Azure Hybrid Benefit), exactly how a reservation's discount is applied hour by hour, why unused hours are simply lost, how scope, quantity and size flexibility work, and the rules for exchanging or cancelling when plans change."
+---
+
+This is the eighth part of the Azure series and the third about money. Part 7 showed that moving a steady database from serverless to provisioned compute cuts its bill sharply. This part covers the next lever, which applies to provisioned capacity: **committing** to it in advance in exchange for a lower price.
+
+Commitments are where cloud pricing starts to look like a contract rather than a utility bill, and they are where the expensive mistakes are made by finance teams rather than developers. A developer who understands them can read a cost proposal critically instead of trusting the headline percentage.
+
+As in Part 7, prices here are **illustrative round numbers**. Real discounts vary by service, region, term and agreement.
+
+## The deal: a promise for a discount
+
+Pay-as-you-go pricing is flexible: you can delete anything at any time and stop paying. That flexibility has a cost for Microsoft, which has to keep spare capacity around for customers who might show up or leave at any moment. If you **promise** to use a certain amount for one or three years, Microsoft can plan for it, and passes some of that saving back as a discount.
+
+Azure offers three different forms of that deal:
+
+| | Reservation | Savings plan | Azure Hybrid Benefit |
+|---|---|---|---|
+| What you commit to | a specific **amount of a specific resource** (for example 8 vCores of one database tier in one region) | a fixed **amount of money per hour**, spent on any eligible service | nothing new: you bring **software licences you already own** |
+| Term | 1 or 3 years | 1 or 3 years | as long as you hold the licences |
+| Flexibility | low: must match the resource's attributes | high: any eligible service, any region | n/a |
+| Typical discount | the largest | smaller than a reservation | removes the licence part of the price |
+| Best for | steady, predictable usage of one kind of resource | steady **total** spend that moves between services or regions | organizations with existing Windows Server or SQL Server licences |
+
+The rest of this part takes them one at a time, starting with the one that is both most common and most misunderstood.
+
+## Reservations
+
+A **reservation** (often called **reserved capacity** or a **reserved instance**) is a pre-purchase of a specific amount of a specific kind of resource for one or three years, at a discounted price.
+
+The crucial thing to understand is that a reservation is **not** a resource. Buying one does not create a database, start a VM, or change anything that runs. It is a **billing discount** that Azure applies, automatically, to resources you already have whose attributes match it.
+
+### What a reservation must match
+
+A reservation is defined by a set of attributes, and it only discounts usage that matches all of them. For an Azure SQL Database reservation, that means:
+
+| Attribute | Example |
+|---|---|
+| Service and deployment type | SQL Database, single database or elastic pool |
+| Region | West Europe |
+| Service tier | General Purpose |
+| Hardware | standard-series (Gen5) |
+| Term | 1 year or 3 years |
+| **Quantity** | 8 vCores |
+
+A database in a different region, or on a different tier, gets no discount from this reservation, however much spare reservation there is.
+
+### How the discount is applied: every hour, use it or lose it
+
+This is the mechanism that decides whether a reservation saves money or wastes it. Every hour, Azure looks at all the matching usage within the reservation's scope and applies the reservation to it:
+
+- usage **up to** the reserved quantity is covered by the reservation (already paid for, at the discounted price);
+- usage **above** the reserved quantity is billed at the normal pay-as-you-go rate;
+- reserved quantity **not used** in that hour is **lost**. It cannot be saved for later or carried over to the next hour.
+
+Picture a reservation for **8 vCores**, over four hours:
+
+| Hour | Matching vCores running | Covered by reservation | Billed at pay-as-you-go | Reservation wasted |
+|---|---|---|---|---|
+| 1 | 8 | 8 | 0 | 0 |
+| 2 | 10 | 8 | 2 | 0 |
+| 3 | 6 | 6 | 0 | **2** |
+| 4 | 0 | 0 | 0 | **8** |
+
+Hour 2 is fine: the extra 2 vCores just cost the normal rate. Hours 3 and 4 are the problem: you paid for 8 vCore-hours each hour and used fewer. The reservation's cost is fixed; whether it saves money depends entirely on **utilization**, the share of reserved hours actually used.
+
+Two practical rules fall straight out of this:
+
+1. **Reserve the floor, not the peak.** Commit to the amount you run **all the time**, and let anything above it be billed at the normal rate. A reservation sized for the peak is partly wasted every quiet hour.
+2. **Shrinking below the reservation saves nothing.** With 8 vCores reserved, running only 6 does not lower the bill; it just leaves 2 vCore-hours of reservation unused every hour. Usage below the reserved quantity is already paid for.
+
+### Copies count, again
+
+Part 6's rule applies here too: every running copy is billed, and every billed copy can be covered. For a provisioned database with one HA replica, the primary and the replica each run 4 vCores, so the matching usage is **8** vCores an hour, and a reservation needs a quantity of 8 to cover both. Microsoft documents that a SQL Database reservation covers the primary and its billable secondary replicas alike.
+
+### Size flexibility
+
+For many services, a reservation is not tied to one exact size. Azure SQL Database reservations, for example, have **vCore size flexibility**: within the same region and tier, a reservation for 8 vCores covers any mix of databases adding up to 8 vCores, such as one database at 8, or two at 4, or a database that moves between 6 and 10 (covered up to 8, the rest at the normal rate). This is what makes it safe to resize a database within the same tier after buying a reservation, as long as the total stays at or above the reserved quantity.
+
+### Scope: where the discount may land
+
+Every reservation has a **scope**, deciding which resources can receive its discount. The four options follow the hierarchy from Part 2:
+
+| Scope | The discount applies to matching usage in... | Use when |
+|---|---|---|
+| **Single resource group** | one resource group | the reservation was bought for one specific workload, and should not leak elsewhere |
+| **Single subscription** | one subscription | a subscription owns its own costs |
+| **Management group** | every subscription under one management group | a division shares reservations among its subscriptions |
+| **Shared** | every eligible subscription in the billing scope | maximize utilization: any matching usage anywhere can use it |
+
+Narrow scopes keep costs clearly attributed; wide scopes make it more likely that spare reservation finds something to discount. The scope can be changed after purchase.
+
+### Term and payment
+
+Reservations come in **1-year** and **3-year** terms. The 3-year term gives a larger discount, but locks in the size and region for longer, a real risk while a product's usage is still changing quickly.
+
+Payment can be **up front** (all at once) or **monthly**. The total cost is the **same** either way, with no extra fee for paying monthly, which makes monthly payment the default choice for most organizations. (A few reservation types only allow up-front payment.)
+
+Buying a reservation needs the **Owner** or **Reservation Purchaser** role on an eligible subscription. It is normally a finance decision as much as an engineering one, because it commits money for a year or more.
+
+### Utilization: checking that it works
+
+A reservation that is not used is simply money spent for nothing, so its **utilization** is the number to watch. Cost Management shows each reservation's utilization over time, and **reservation utilization alerts** can email when it drops below a threshold. A well-sized reservation for something that runs around the clock sits at or near **100%**.
+
+### Changing your mind: exchanges, refunds and the rules
+
+Plans change, and reservations have rules for that. They are worth knowing **before** buying, because they decide how much risk a commitment carries:
+
+- **Exchange**: swap a reservation for another of equal or greater value (for example, a different size or region), with the remaining value carried over.
+- **Refund (cancellation)**: return a reservation and get back the value of its unused remainder. Refunds are capped: at the time of writing, **USD 50,000 in a rolling 12-month window** per billing profile or enrollment. Microsoft currently charges no early termination fee, but has said one may be introduced.
+- **The exchange policy is tightening.** Microsoft has announced that, for services that savings plans also cover (including Azure SQL Database), reservations bought **from 1 February 2027** can no longer be exchanged, while reservations bought before that date keep one final exchange. Some compute reservations have a grace period. Policies like this change, so the current policy page is the thing to check on the day you buy.
+
+The practical consequence: a reservation is a commitment you should expect to **keep**. Buy it after the size has settled, not before.
+
+## Savings plans
+
+A **savings plan** is a different kind of promise: instead of committing to a specific resource, you commit to spending a fixed **amount of money per hour**, for one or three years, on eligible services. Every hour, Azure applies that budget to eligible usage at discounted rates, starting with the usage that gets the biggest discount.
+
+There are two kinds:
+
+| Savings plan | Covers | Discount (Microsoft's "up to" figures) |
+|---|---|---|
+| **For compute** | VMs, App Service, Functions Premium, Container Apps, Container Instances, Dedicated Host and some other compute services | up to about 65% |
+| **For databases** | Azure SQL Database (including serverless and Hyperscale), SQL Managed Instance, PostgreSQL, MySQL, Cosmos DB and others | up to about 35% |
+
+Savings plans have the same use-it-or-lose-it hourly rule as reservations: an hour's commitment that is not spent is gone. What they offer is **flexibility**: the commitment follows your usage across services, sizes and regions. What they cost is **discount**: for the same steady workload, a reservation usually saves more.
+
+When both could apply to the same usage, Azure applies the **reservation first**, because reservations are more specific and usually cheaper, and the savings plan covers what is left.
+
+The rule of thumb Microsoft gives is simple: if the workload is **steady and predictable**, in one region and on one kind of resource, a reservation gives the bigger saving. If usage is steady in **total** but moves between services or regions, a savings plan is the safer commitment.
+
+## Azure Hybrid Benefit
+
+Some Azure prices include a software licence. A Windows VM's hourly price includes Windows Server; a provisioned SQL database's price includes SQL Server. **Azure Hybrid Benefit** lets organizations that already own those licences (with active Software Assurance or an equivalent subscription) **bring them** to Azure and stop paying for the licence part of the price.
+
+It is a large saving for organizations that have the licences, and irrelevant for those that do not. For Azure SQL Database it has specific limits worth knowing:
+
+- it applies only to **provisioned** compute in the vCore model, not to serverless;
+- it is **not available for new Hyperscale databases** (since December 2023, Hyperscale prices no longer include a separate licence component to remove).
+
+## Stacking the levers
+
+The levers from Parts 7 and 8 apply in a natural order, and each one multiplies on top of the last. For PhotoDrop's production database (illustrative prices):
+
+| Step | Billed vCores | Price per vCore-hour | Yearly compute | Saving vs. start |
+|---|---|---|---|---|
+| Serverless, memory-driven (Part 7) | 12 | 0.50 | ≈ USD 52,600 | |
+| Provisioned 4 vCores × 2 copies (Part 7) | 8 | 0.25 | ≈ USD 17,500 | ≈ 67% |
+| + 1-year reservation for 8 vCores | 8 | ≈ 0.175 | ≈ USD 12,300 | ≈ 77% |
+| + 3-year reservation instead | 8 | ≈ 0.12 | ≈ USD 8,400 | ≈ 84% |
+
+Read the table carefully, because it holds the lesson a headline percentage hides: **most of the saving comes from the first step**, choosing the right compute model and size, which needs no commitment at all and can be undone. The reservation then takes a further, smaller slice off the provisioned price, in exchange for a promise. The 3-year term takes more again, in exchange for a longer promise.
+
+That ordering suggests the safe sequence for any commitment decision:
+
+1. **Fix the waste first**: right model, right size. Free and reversible.
+2. **Measure at the new size** over a full business cycle (whatever covers your busiest days), and adjust.
+3. **Commit to the floor**: reserve the amount that runs all the time, for the shortest term whose saving is worth it.
+4. **Handle the rest at the normal rate**: usage above the reserved amount simply pays the pay-as-you-go price.
+5. **Watch utilization** every month, and revisit the size and term at renewal.
+
+## The one idea to hold onto
+
+> A commitment trades flexibility for a lower price. A **reservation** pre-buys a specific amount of a specific resource (region, tier, hardware, quantity) for 1 or 3 years, and is applied **every hour, use it or lose it**: usage above the quantity pays the normal rate, unused reservation is wasted. So reserve the **floor**, count every billed copy, remember that running below it saves nothing, and buy only once the size has settled. A **savings plan** commits money per hour instead, more flexible and usually a smaller discount; a reservation applies first. **Azure Hybrid Benefit** removes the licence part of the price for licences you already own. And the biggest saving usually comes before any commitment: from choosing the right compute model and size.
+
+## Further reading
+
+- [What are Azure reservations?](https://learn.microsoft.com/en-us/azure/cost-management-billing/reservations/save-compute-costs-reservations): terms, payment options and which services offer reservations.
+- [Prepare to buy a reservation](https://learn.microsoft.com/en-us/azure/cost-management-billing/reservations/prepare-buy-reservation): scope options, required roles and payment.
+- [How a reservation discount is applied](https://learn.microsoft.com/en-us/azure/cost-management-billing/reservations/reservation-discount-application): the hourly, use-it-or-lose-it mechanism.
+- [How a reservation discount is applied to Azure SQL Database](https://learn.microsoft.com/en-us/azure/cost-management-billing/reservations/understand-reservation-charges): SQL-specific rules, including replicas and serverless.
+- [Reserved capacity for Azure SQL Database](https://learn.microsoft.com/en-us/azure/azure-sql/database/reserved-capacity-overview): buying SQL reservations and vCore size flexibility.
+- [Self-service exchanges and refunds](https://learn.microsoft.com/en-us/azure/cost-management-billing/reservations/exchange-and-refund-azure-reservations): exchange rules and the refund cap.
+- [Changes to the reservation exchange policy](https://learn.microsoft.com/en-us/azure/cost-management-billing/reservations/reservation-exchange-policy-changes): the current and upcoming exchange rules.
+- [Reservation utilization alerts](https://learn.microsoft.com/en-us/azure/cost-management-billing/costs/reservation-utilization-alerts): being told when a reservation goes unused.
+- [What are savings plans?](https://learn.microsoft.com/en-us/azure/cost-management-billing/savings-plan/savings-plan-overview): savings plans for compute and for databases.
+- [How a savings plan discount is applied](https://learn.microsoft.com/en-us/azure/cost-management-billing/savings-plan/discount-application): the hourly application order, including reservations first.
+- [Decide between a savings plan and a reservation](https://learn.microsoft.com/en-us/azure/cost-management-billing/savings-plan/decide-between-savings-plan-reservation): Microsoft's guidance on choosing.
+- [Azure Hybrid Benefit for Azure SQL](https://learn.microsoft.com/en-us/azure/azure-sql/azure-hybrid-benefit): which tiers it applies to.
+
+## What comes next
+
+Parts 6 to 8 gave the vocabulary and the mechanics. **Part 9** puts them to work: it reads a complete cost decision, written the way engineering teams actually write them, section by section. Every number and every argument in it uses something from these three parts, so by the end, a real cost proposal should read as a series of familiar steps rather than a wall of jargon.
