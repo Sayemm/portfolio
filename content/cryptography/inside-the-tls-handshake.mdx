@@ -1,0 +1,371 @@
+---
+title: "Inside the TLS handshake"
+date: 2026-12-05
+status: written
+minutes: 20
+order: 13
+lead: "HTTP Part 11 treated HTTPS as a sealed box. This part opens it. Every piece from Parts 5 to 12 appears in the TLS 1.3 handshake: a key exchange that lets two strangers agree a secret in public, a certificate and a signature that prove who the server is, HMAC-based key derivation, and AES-GCM for the data. It ends with Wireshark, curl.exe, SSL Labs and the App Service setting that controls all of this."
+---
+
+HTTP Part 11, "HTTPS from the outside", described what HTTPS promises: the conversation is **private** (nobody on the network can read it), **unchanged** (nobody can alter it without detection) and **with the right server** (not an impostor). It treated the machinery that keeps those promises, **TLS** (Transport Layer Security), as a black box that sits between TCP and HTTP.
+
+That box is built entirely from parts this topic has already covered. This part opens it and names each part as it appears.
+
+| Need | Tool | Where it was taught |
+| --- | --- | --- |
+| Fingerprint the conversation so far | SHA-256 or SHA-384 | Part 5 |
+| Turn one shared secret into several keys; prove both sides saw the same handshake | HMAC (inside HKDF) | Part 7 |
+| Encrypt the actual data, and detect tampering | AES-GCM or ChaCha20-Poly1305 | Part 8 |
+| Agree a secret over a public network | Key exchange with key pairs | Part 9, and below |
+| Prove the server holds the private key | Digital signature | Part 10 |
+| Prove the key belongs to the right name | Certificate and chain of trust | Part 12 |
+
+## The two problems a handshake solves
+
+When a browser opens a TCP connection to `api.photodrop.example` (Networking Part 16), it has a reliable pipe to *something*. Everything sent through that pipe can be read and changed by every network device along the way. Before any HTTP is sent, the two ends must solve two problems:
+
+1. **Agree a secret key** that nobody else knows, even though every message they exchange to agree it can be read by anyone. Part 8 showed that symmetric encryption is fast and strong, but it needs both sides to share a key. Sending the key across the network would hand it to every eavesdropper.
+2. **Make sure the other end is really `api.photodrop.example`.** Part 12 opened with the attacker who substitutes their own key. A secret shared with an impostor is useless.
+
+The handshake is the short exchange of messages, at the start of every TLS connection, that solves both.
+
+## Agreeing a secret in public: key exchange
+
+The first problem sounds impossible: two people who have never met, shouting across a crowded room, end up with a secret nobody in the room knows. A method called **Diffie-Hellman key exchange** does exactly that.
+
+### The paint-mixing picture
+
+A classic way to picture it uses paint, relying on one fact: mixing two colours is easy, but un-mixing a colour back into its ingredients is practically impossible.
+
+```text
+          Browser                     Everyone can see          Server
+          -------                     ----------------          ------
+1.                        agree a common colour: YELLOW
+2.  picks a secret colour: RED                              picks a secret colour: BLUE
+3.  mixes YELLOW+RED = ORANGE                               mixes YELLOW+BLUE = GREEN
+4.  sends ORANGE   ----------------->  ORANGE
+                                       GREEN   <-----------------  sends GREEN
+5.  mixes GREEN + RED                                        mixes ORANGE + BLUE
+    = YELLOW+BLUE+RED                                        = YELLOW+RED+BLUE
+    = the same brown                                         = the same brown
+```
+
+Both sides end with the **same** brown, because both mixes contain yellow, red and blue. An eavesdropper saw yellow, orange and green. To make the brown, they would need red or blue, and getting red out of orange means un-mixing paint. They are stuck.
+
+### The real thing: ECDHE
+
+Real key exchange replaces paint with mathematics where one direction is easy and the reverse is infeasible, the same kind of one-way relationship that makes a private key impossible to derive from a public key (Part 9).
+
+In modern TLS this is almost always **elliptic-curve Diffie-Hellman**, often over a curve called **X25519**:
+
+- Each side generates a fresh **key pair** for this connection only. The private key is the secret colour; the public key is the mixed colour.
+- Each side sends its public key. TLS calls this a **key share**.
+- Each side combines **its own private key** with **the other side's public key**. The mathematics guarantees both arrive at the same value, the **shared secret**.
+- Someone who saw both public keys cannot compute the shared secret without one of the private keys.
+
+The "E" at the end of **ECDHE** stands for **ephemeral**: these key pairs are generated for one connection and thrown away afterwards. Hold on to that word; it matters for forward secrecy below.
+
+Notice what key exchange does **not** do. It gives the browser a secret shared with *whoever sent that key share*. On its own it cannot tell an honest server from an attacker in the middle doing two separate key exchanges, one with each side. That is the second problem, and certificates and signatures solve it.
+
+## The TLS 1.3 handshake, step by step
+
+TLS 1.3 (RFC 8446, published in 2018) is the current version. Its full handshake takes **one round trip** before the browser can send its HTTP request. Here is the whole exchange, with messages in braces encrypted:
+
+```text
+ Browser (client)                                         Server
+ ----------------                                         ------
+ ClientHello
+   random, supported versions, cipher suites,
+   supported groups, key_share, signature algorithms,
+   server_name (SNI), ALPN                   -------->
+                                                          ServerHello
+                                                            random, chosen cipher suite,
+                                                            key_share
+                                             <--------
+            [both sides now compute the shared secret and derive handshake keys]
+                                                          {EncryptedExtensions}  (ALPN choice)
+                                                          {Certificate}          (chain)
+                                                          {CertificateVerify}    (signature)
+                                             <--------    {Finished}
+ [client checks certificate, signature, Finished]
+ {Finished}                                  -------->
+            [both sides derive application keys]
+ {HTTP request, encrypted with AES-GCM}      <------->    {HTTP response}
+```
+
+### 1. ClientHello
+
+The browser speaks first, in plain text. The ClientHello lists what the browser can do and includes its half of a key exchange in advance:
+
+- **Random**: 32 fresh random bytes (Part 4), which make every handshake unique.
+- **Supported versions**: TLS 1.3, and usually 1.2 as a fallback.
+- **Cipher suites**: the encryption and hash combinations it supports, in order of preference, such as `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384` and `TLS_CHACHA20_POLY1305_SHA256`.
+- **Supported groups**: the key-exchange curves it can use, such as `x25519` and `secp256r1`.
+- **Key share**: its **ephemeral public key** for one or two of those groups. Sending it now, before knowing what the server will pick, is what saves a whole round trip compared with TLS 1.2.
+- **Signature algorithms**: which signature types it can verify (RSA-PSS, ECDSA, and so on, from Part 10).
+- **Server name indication (SNI)**: the host name it wants, `api.photodrop.example`. One IP address often hosts many sites (App Service does exactly this), and the server needs to know which certificate to present.
+- **ALPN** (application-layer protocol negotiation): the application protocols it can speak over this connection, such as `h2` (HTTP/2) and `http/1.1`.
+
+### 2. ServerHello
+
+The server picks one option from each list and replies, still in plain text:
+
+- its own **random**;
+- the chosen **cipher suite**, for example `TLS_AES_128_GCM_SHA256`;
+- its own **key share**: an ephemeral public key in the group the client offered.
+
+At this moment both sides can compute the shared secret. The browser combines its ephemeral private key with the server's key share; the server combines its ephemeral private key with the browser's. An eavesdropper has both key shares and nothing else. From here on, **everything is encrypted**.
+
+### 3. Deriving the handshake keys
+
+The shared secret is not used as a key directly. Both sides feed it into **HKDF**, a key-derivation function built from HMAC (Part 7), along with a running **transcript hash**: a SHA-256 (or SHA-384) hash (Part 5) of every handshake message so far. HKDF produces several independent keys: one to encrypt what the client sends, one for what the server sends, and matching values for nonces.
+
+Mixing the transcript into the keys means that if an attacker altered any earlier message (say, deleting the strongest cipher suite from the ClientHello to force a weaker one), the two sides would compute different keys and the handshake would fail.
+
+### 4. EncryptedExtensions
+
+The server's first encrypted message carries the rest of its choices, including the **ALPN** result: `h2` if it agreed to speak HTTP/2.
+
+### 5. Certificate
+
+The server sends its **certificate chain**: its leaf certificate for `api.photodrop.example` and the intermediates, exactly as described in Part 12. In TLS 1.3 this travels encrypted, so a passive observer cannot see which certificate was presented.
+
+### 6. CertificateVerify: the signature that defeats the impostor
+
+A certificate is public. An attacker can download the real server's certificate and send it too. So the certificate alone proves nothing about who is on the other end.
+
+**CertificateVerify** closes that gap. The server takes the transcript hash so far, which covers both randoms and **both key shares**, and **signs** it with the **private key** that matches its certificate (Part 10). Only the genuine server holds that private key.
+
+This one signature ties everything together:
+
+- It proves the server holds the private key for the certificate.
+- Because it covers this handshake's key shares and randoms, it cannot be copied from an earlier connection.
+- And it proves that the key share the browser received really came from the certificate's owner, not from someone in the middle. The attacker from Part 12 can relay messages, but cannot produce this signature over their own key share.
+
+### 7. Finished
+
+The server's **Finished** message is an HMAC (Part 7), keyed with a value derived from the handshake secret, over the whole transcript. In effect it is the server stating: this is exactly the handshake as the server saw it. If anything was altered in transit, the client's own calculation will not match.
+
+### 8. The client checks everything
+
+Before sending a single byte of HTTP, the browser:
+
+1. **Validates the certificate chain** (Part 12): builds the chain up to a root in its trust store, verifies every signature, checks every certificate is within its validity dates, checks the leaf's SAN list contains `api.photodrop.example`, checks the leaf is allowed for server authentication, and checks revocation where configured.
+2. **Verifies CertificateVerify** with the public key from the leaf certificate.
+3. **Verifies the server's Finished** HMAC.
+
+If any check fails, the browser aborts with an error, and no HTTP request is sent.
+
+### 9. Client Finished, then application data
+
+The browser sends its own Finished message. Both sides derive the **application traffic keys** from the same secret chain, and the HTTP request finally travels, encrypted.
+
+Counting round trips: ClientHello out, ServerHello-through-Finished back, and the browser can send its encrypted request together with its Finished. One round trip of TLS on top of TCP's own handshake.
+
+## Encrypting the data: records and AES-GCM
+
+After the handshake, TLS splits the application's bytes into **records** of up to 16 KB of data each. Each record is encrypted with the negotiated **AEAD** cipher from Part 8:
+
+- **AES-GCM** (AES in Galois/Counter Mode) with a 128- or 256-bit key, used by most connections because modern processors have AES instructions built in;
+- **ChaCha20-Poly1305**, an alternative that is fast in software, preferred by some devices without AES hardware.
+
+AEAD stands for authenticated encryption with associated data: the cipher encrypts **and** produces an authentication tag, so any change to a record is detected, giving the "unchanged" promise. Each record uses a fresh nonce derived from a record sequence number, so the same key never encrypts two records with the same nonce (the rule Part 8 warned about), and a record cannot be replayed, dropped or reordered without detection.
+
+A TLS 1.3 cipher suite name now reads simply: `TLS_AES_256_GCM_SHA384` means "AES-256 in GCM mode for records, SHA-384 for the transcript hash and HKDF". Key exchange and signatures are negotiated separately, by the supported groups and signature algorithms extensions.
+
+## Forward secrecy
+
+Suppose an attacker records every encrypted byte of PhotoDrop's traffic for a year, then manages to steal the server's private key. Can they decrypt the recordings?
+
+With TLS 1.3, **no**. The server's long-term private key was only ever used to **sign** (CertificateVerify). The session keys came from **ephemeral** key pairs that both sides discarded once the handshake finished. Those ephemeral private keys no longer exist anywhere, so the recorded traffic cannot be decrypted, even by someone who now holds the certificate's key. This property is called **forward secrecy**.
+
+Forward secrecy is the reason TLS 1.3 removed the older "RSA key transport" method (next section), in which stealing the server's key unlocked every recorded session.
+
+A related, newer development: Azure App Service and many browsers now support a **hybrid post-quantum key exchange** group, `X25519MLKEM768`, which combines X25519 with a newer algorithm designed to resist future quantum computers. It is negotiated through the same supported groups and key share fields, aimed at the risk of traffic being recorded today and decrypted years later.
+
+### Resuming a connection
+
+A browser that reconnects to the same server shortly afterwards can skip the certificate work. At the end of a handshake, the server can issue a **session ticket**, and next time the client offers it as a **pre-shared key** (PSK). TLS 1.3 even allows the client to send data in its very first flight (**0-RTT**, zero round trips), at the cost that this early data could be replayed by an attacker, so servers should accept it only for requests that are safe to repeat (HTTP Part 4 explains which those are).
+
+## How TLS 1.2 differs
+
+TLS 1.2 (from 2008) is still widely supported and is App Service's default minimum. The differences that matter:
+
+- **Two round trips** instead of one. The client does not send a key share in its hello; the server first says what it chose, then key shares are exchanged.
+- **Cipher suite names describe everything**: `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` means ECDHE key exchange, RSA signatures, AES-128-GCM for records, SHA-256 for the rest.
+- **RSA key transport was allowed.** In suites starting `TLS_RSA_WITH_...`, the client encrypted the secret with the server's RSA public key. No ephemeral keys, so **no forward secrecy**. TLS 1.2 is safe when configured to use only ECDHE suites with AEAD ciphers.
+- **The certificate travels in plain text**, so an observer can see exactly which certificate the server presented.
+- **More legacy options**: older ciphers (CBC mode, RC4, 3DES) and features that attacks over the years have exploited. TLS 1.3 removed them all instead of leaving them as configuration traps.
+
+TLS 1.0 and 1.1 are deprecated and should not be enabled.
+
+## ALPN: agreeing HTTP/2 inside the handshake
+
+HTTP Part 12 explained HTTP/1.1, HTTP/2 and HTTP/3. A browser has to know which one to speak before sending the first byte of HTTP. ALPN answers that inside the handshake with no extra round trip: the ClientHello lists `h2` and `http/1.1`, and the server's EncryptedExtensions names the one it picked. (HTTP/3 runs over QUIC instead of TCP, and QUIC builds in the same TLS 1.3 handshake.)
+
+## Mutual TLS: when the client has a certificate too
+
+In an ordinary handshake only the server proves its identity. With **mutual TLS** (mTLS), the server also asks the client to prove who it is:
+
+- the server adds a **CertificateRequest** message;
+- the client responds with its own **Certificate** and **CertificateVerify** (a signature with the client's private key over the transcript), before its Finished.
+
+The server checks the client certificate against a CA it trusts, exactly as a browser checks a server. mTLS is common between services, in device authentication, and in high-security APIs. Azure App Service can require client certificates for an app and passes the validated certificate to the application. Some OAuth deployments also bind access tokens to the client's certificate, which the OAuth topic touches on later.
+
+## What an observer can still see
+
+TLS encrypts the content, not the fact that a conversation is happening. Someone watching the network between the browser and PhotoDrop can still see:
+
+- **IP addresses and ports** of both ends (TLS runs above IP and TCP; Networking Parts 7 and 16).
+- **The SNI host name** in the ClientHello, in plain text: `api.photodrop.example`. A newer extension called Encrypted Client Hello (ECH) hides it, but it is not yet universal.
+- **The DNS lookup** for the name, unless the device uses encrypted DNS.
+- **The TLS version and the offered and chosen cipher suites** (in the hellos).
+- **Timing and sizes**: when records are sent and roughly how big they are. Uploading a 4 MB photo looks like 4 MB of records.
+
+What the observer **cannot** see: the URL path and query string, the HTTP method, headers (including `Authorization` and cookies), and bodies. In TLS 1.3, not even the server's certificate.
+
+## Hands-on: watch a handshake
+
+### Wireshark
+
+**Wireshark** is a free, open-source network protocol analyzer used worldwide: it captures packets on a network interface and decodes every protocol layer. Install it from wireshark.org (it includes a packet-capture driver called Npcap), then:
+
+1. Start a capture on the active adapter (Wi-Fi or Ethernet).
+2. In the display filter bar, type `tls.handshake` and press Enter.
+3. In Edge, open `https://learn.microsoft.com`.
+4. Stop the capture.
+
+The list now shows only handshake messages:
+
+```text
+No.  Source         Destination    Protocol  Info
+41   192.168.1.20   203.0.113.10   TLSv1.3   Client Hello (SNI=learn.microsoft.com)
+44   203.0.113.10   192.168.1.20   TLSv1.3   Server Hello, Change Cipher Spec, Application Data
+```
+
+(Addresses here are placeholders.) Select the Client Hello and expand **Transport Layer Security**, then **Handshake Protocol: Client Hello**. The extensions are all there in plain text:
+
+```text
+Extension: server_name (len=24)  ->  Server Name: learn.microsoft.com
+Extension: supported_groups      ->  x25519, secp256r1, secp384r1, ...
+Extension: key_share             ->  Key Share Entry: Group: x25519, Key Exchange length: 32
+Extension: application_layer_protocol_negotiation  ->  h2, http/1.1
+Extension: supported_versions    ->  TLS 1.3, TLS 1.2
+Extension: signature_algorithms  ->  ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, ...
+```
+
+The exact list depends on the browser version; newer browsers also offer the post-quantum hybrid group, whose key share is much larger. Now select the Server Hello: it has one cipher suite, one key share, and a supported_versions value of TLS 1.3. Everything after it shows only as **Application Data**: the certificate, CertificateVerify and Finished are encrypted, exactly as described above. (The "Change Cipher Spec" entry is a dummy message TLS 1.3 sends so that old middleboxes on the network do not get confused.)
+
+Useful filters:
+
+| Filter | Shows |
+| --- | --- |
+| `tls.handshake` | all handshake messages |
+| `tls.handshake.type == 1` | only Client Hellos |
+| `tls.handshake.extensions_server_name contains "microsoft"` | connections to matching host names |
+| `tls` | all TLS traffic, including encrypted records |
+
+Wireshark can also decrypt your **own** browser's traffic if the browser is started with the `SSLKEYLOGFILE` environment variable pointing at a file, where it writes the session secrets. That file unlocks every recorded session, so use it only for learning on your own machine, then delete it.
+
+### curl.exe
+
+`curl.exe`, built into Windows, sends HTTP requests from the command line. With `-v` it prints connection details:
+
+```powershell
+curl.exe -sv https://www.example.com -o NUL
+```
+
+```text
+* Host www.example.com:443 was resolved.
+*   Trying 203.0.113.25:443...
+* schannel: disabled automatic use of client certificate
+* ALPN: curl offers http/1.1
+* ALPN: server accepted http/1.1
+* Established connection to www.example.com (203.0.113.25 port 443) from 192.168.1.20 port 57690
+> GET / HTTP/1.1
+> Host: www.example.com
+...
+< HTTP/1.1 200 OK
+```
+
+The ALPN lines are the negotiation described above. The Windows build of curl uses **Schannel**, Windows' own TLS implementation, and prints little more than that. Builds of curl that use OpenSSL (common on Linux and macOS) also print the negotiated TLS version, cipher suite, key-exchange group and the server certificate's subject, issuer and dates. Adding `--http2` makes curl offer `h2` as well.
+
+### .NET's view, from PowerShell
+
+The same `SslStream` code from Part 12 can report what was negotiated:
+
+```powershell
+$hostName = 'learn.microsoft.com'
+$tcp = [System.Net.Sockets.TcpClient]::new($hostName, 443)
+$ssl = [System.Net.Security.SslStream]::new($tcp.GetStream())
+$ssl.AuthenticateAsClient($hostName)
+"Protocol : $($ssl.SslProtocol)"
+"Cipher   : $($ssl.CipherAlgorithm) $($ssl.CipherStrength)"
+"Hash     : $($ssl.HashAlgorithm)"
+"KeyExch  : $($ssl.KeyExchangeAlgorithm)"
+$ssl.Dispose(); $tcp.Dispose()
+```
+
+```text
+Protocol : Tls13
+Cipher   : Aes256 256
+Hash     : Sha384
+KeyExch  : None
+```
+
+TLS 1.3 with AES-256 and SHA-384: the cipher suite `TLS_AES_256_GCM_SHA384`. `KeyExch` shows `None` not because there was no key exchange, but because TLS 1.3 cipher suites no longer name one; the group is negotiated separately. In PowerShell 7 (on modern .NET), `$ssl.NegotiatedCipherSuite` prints the full suite name directly.
+
+### Qualys SSL Labs
+
+**SSL Labs Server Test** (`https://www.ssllabs.com/ssltest/`) is a free online service that connects to a public HTTPS server many times and grades its TLS configuration. Enter a host name, and tick **Do not show the results on the boards** to keep the test out of its public lists. The report shows:
+
+- the certificate and the chain the server sends (including whether an intermediate is missing);
+- which protocol versions are enabled (TLS 1.3, 1.2, and any obsolete ones);
+- which cipher suites are offered, and whether they provide forward secrecy;
+- a **handshake simulation**: what dozens of real browsers and devices would negotiate.
+
+Test only servers you run or public sites; it is a good habit to run it after every change to a site's domain or certificate.
+
+### Azure App Service: the minimum TLS version
+
+In Azure App Service, the front end terminates TLS for the app. The app's settings control what it accepts: in the portal, **Settings**, **Configuration**, **General settings** has **Minimum Inbound TLS Version**, with TLS 1.2 as the default for new apps and TLS 1.3 available to require the newest version. With the Azure CLI:
+
+```powershell
+az webapp config set --resource-group photodrop-rg --name photodrop-api --min-tls-version 1.3
+```
+
+Raising the minimum shuts out old clients that cannot speak the newer version, so check who connects before changing it. Under TLS 1.3, App Service offers the two fixed suites `TLS_AES_256_GCM_SHA384` and `TLS_AES_128_GCM_SHA256`.
+
+## Further reading
+
+- [RFC 8446: The Transport Layer Security (TLS) Protocol Version 1.3](https://datatracker.ietf.org/doc/html/rfc8446)
+- [Transport Layer Security (TLS)](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Transport_Layer_Security) (MDN Web Docs)
+- [What is TLS/SSL in Azure App Service?](https://learn.microsoft.com/en-us/azure/app-service/overview-tls) (Microsoft Learn)
+- [TLS](https://wiki.wireshark.org/TLS) (Wireshark wiki)
+- [SSL Server Test](https://www.ssllabs.com/ssltest/) (Qualys SSL Labs)
+
+## Common questions
+
+**Is the data encrypted with the server's public key?**
+No, not in TLS 1.3. The server's key pair is used only to sign the CertificateVerify message. The data is encrypted with symmetric keys (AES-GCM or ChaCha20-Poly1305) derived from an ephemeral key exchange. Public-key operations are slow and only done once per handshake; symmetric encryption handles everything after.
+
+**Why not just send a symmetric key encrypted with the server's public key?**
+That is roughly what old TLS did with RSA key transport. It works, but anyone who later obtains the server's private key can decrypt every recorded session. Ephemeral key exchange gives forward secrecy: the keys that protected a session are destroyed when it ends.
+
+**What stops an attacker in the middle from doing two key exchanges, one with each side?**
+The CertificateVerify signature. The attacker can complete a key exchange with the browser, but must then sign the handshake transcript, including their own key share, with the private key of a certificate for `api.photodrop.example` issued by a trusted CA. They do not have one, so the browser rejects the connection.
+
+**Does TLS hide which website is being visited?**
+Not completely. The URL path, headers and content are hidden, but the server's IP address and, in most cases today, the SNI host name are visible. Encrypted Client Hello hides the SNI where both sides support it.
+
+**How much slower is HTTPS than HTTP?**
+The handshake adds one round trip in TLS 1.3 (two in TLS 1.2) and some public-key computation. Resumed connections are cheaper, and long-lived connections reuse one handshake for many requests (HTTP Part 12). The encryption itself is fast on modern processors. In practice the difference is small, and HTTP/2 and HTTP/3, which bring their own speed benefits, are only used over TLS by browsers.
+
+**Is TLS 1.2 still safe?**
+Yes, when configured well: only ECDHE key exchange for forward secrecy, and only AEAD ciphers such as AES-GCM. Its weaknesses come from the old options it allows. TLS 1.3 is simpler and faster, so prefer it, but TLS 1.2 remains a reasonable minimum for compatibility.
+
+**What does "terminating TLS" mean?**
+It means the place where the TLS connection ends and the traffic is decrypted. In App Service, Front Door or Application Gateway, TLS is terminated at the Azure front end, which holds the certificate's private key; the request may then travel to the app over a separate connection (HTTP Part 14 covers what sits in the middle).
+
+**Where do the keys go after the connection closes?**
+The ephemeral key-exchange private keys and the session keys exist only in the memory of the browser and the server, and are discarded. Only a session ticket for resumption may outlive the connection, and that is designed to expire.

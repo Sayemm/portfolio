@@ -1,0 +1,364 @@
+---
+title: "Base64 and Base64URL"
+date: 2026-12-05
+status: written
+minutes: 15
+order: 2
+lead: "Base64 turns any bytes into plain, safe text, which is why it appears in HTTP headers, certificates, email attachments and every JWT. This part works the conversion by hand, explains padding and the one-third size increase, shows the URL-safe variant that tokens use, and makes the point that matters most for security: anyone can decode Base64, so it hides nothing."
+---
+
+Part 1 ended with a problem. Cryptography produces raw bytes, and any of the 256 byte values can appear anywhere. JSON strings, HTTP headers, email bodies and URLs only carry certain characters safely. Something has to sit in between: a reversible way to turn **any bytes** into **safe text** and back, without losing a single bit.
+
+Hex is one answer, but it doubles the size: every byte becomes two characters. **Base64** is the more compact answer, and it is everywhere: in the `Authorization: Basic` header, in certificate files, in email attachments, in data URLs and in every JSON Web Token.
+
+## The idea: use 64 safe characters
+
+Pick a set of characters that survive almost any text system: no spaces, no control characters, no quotes, nothing with a special meaning in common formats. The uppercase letters, the lowercase letters and the digits give 62. Add two more symbols and you have 64:
+
+| Values | Characters |
+| --- | --- |
+| 0 to 25 | `A` to `Z` |
+| 26 to 51 | `a` to `z` |
+| 52 to 61 | `0` to `9` |
+| 62 | `+` |
+| 63 | `/` |
+
+Why 64 exactly? Because 64 is 2 to the power 6, so **one character can stand for exactly 6 bits**. Six bits have 64 possible patterns (000000 to 111111), and each pattern gets one character.
+
+The awkward part is that bytes are 8 bits and characters are 6. The smallest number of bits that divides evenly into both is 24:
+
+```text
+24 bits = 3 bytes of 8 bits = 4 characters of 6 bits
+```
+
+So Base64 works in groups: **every 3 bytes in become 4 characters out.**
+
+## Working it by hand: "Hi!"
+
+Take the text `Hi!`. Part 1 showed that its UTF-8 bytes are `48 69 21` in hex. Here is the whole conversion.
+
+**Step 1: write each byte in binary.**
+
+```text
+H = 0x48 = 01001000
+i = 0x69 = 01101001
+! = 0x21 = 00100001
+```
+
+**Step 2: put the 24 bits side by side.**
+
+```text
+010010000110100100100001
+```
+
+**Step 3: cut them into four groups of 6 bits.**
+
+```text
+010010 | 000110 | 100100 | 100001
+```
+
+**Step 4: turn each group into a number** (positions worth 32, 16, 8, 4, 2, 1).
+
+```text
+010010 = 16 + 2         = 18
+000110 = 4 + 2          = 6
+100100 = 32 + 4         = 36
+100001 = 32 + 1         = 33
+```
+
+**Step 5: look each number up in the alphabet.**
+
+```text
+18 -> S     (A is 0, so S is the 19th letter, value 18)
+ 6 -> G
+36 -> k     (26 is a, so 36 is the 11th lowercase letter)
+33 -> h
+```
+
+So `Hi!` in Base64 is **`SGkh`**. Three bytes became four characters, all of them safe anywhere.
+
+A classic example from the Base64 literature does the same with `Man` (bytes `4D 61 6E`), which comes out as `TWFu`. Try it by hand as an exercise; the hands-on section shows how to check.
+
+### Decoding is the same steps backwards
+
+To decode `SGkh`: look up each character's number (18, 6, 36, 33), write each as 6 bits, join the 24 bits and cut them into three bytes of 8. Out come `48 69 21`, which UTF-8 turns back into `Hi!`. **No key, no secret, no guessing.** Just a lookup table that is published in a standard (RFC 4648) and built into every programming language.
+
+## Padding: when the bytes do not divide by three
+
+Most data is not a neat multiple of 3 bytes. What happens to the last one or two?
+
+**Two bytes left over**, for example `Hi` (`48 69`):
+
+```text
+01001000 01101001                   16 bits
+010010 | 000110 | 1001(00)          pad with zero bits to make 18
+   S   |    G   |    k              three characters
+SGk=                                plus one '=' to make four
+```
+
+**One byte left over**, for example `H` (`48`):
+
+```text
+01001000                            8 bits
+010010 | 00(0000)                   pad with zero bits to make 12
+   S   |    A                       two characters
+SA==                                plus two '=' to make four
+```
+
+The `=` sign is not part of the 64-character alphabet. It is a **padding** character that means "nothing here". Its job:
+
+- **It keeps the output length a multiple of 4.** Some decoders, and some protocols that join Base64 chunks together, rely on that.
+- **It tells the decoder how many real bytes the last group holds.** One `=` means the last group carries 2 bytes; two `=` means it carries 1 byte. The zero bits that were added to fill the last character are thrown away.
+
+There is never more than two `=`, and they only ever appear at the end. If you see `==` at the end of a value, you can be fairly sure it is Base64 and that its byte length is one more than a multiple of 3.
+
+## Base64 makes data bigger, not faster
+
+Since every 3 bytes become 4 characters, and each character is stored as one byte, **Base64 output is about one third larger than its input**, before padding is counted.
+
+| Input | Base64 length | Hex length |
+| --- | --- | --- |
+| 3 bytes | 4 characters | 6 characters |
+| 32 bytes (a typical key or hash) | 44 characters (with padding) | 64 characters |
+| 1 MB photo | about 1.33 MB | 2 MB |
+
+The exact length is 4 × (input bytes divided by 3, rounded up), with padding. So Base64 is more compact than hex, which doubles the size, but it is always larger than the raw bytes.
+
+<NoteToSelf>A common note on JWTs says "Base64 is used because it is a faster way to transfer data". That is a natural guess, but the reverse is true: Base64 adds about 33% to the size, so it is slightly slower to send. Its real purpose is safety, not speed. It lets bytes pass undamaged through systems that only accept text, such as JSON, HTTP headers, URLs and email. If a channel can carry raw bytes (an HTTP request body with `Content-Type: image/jpeg`, for example), sending the raw bytes is smaller and faster than sending Base64.</NoteToSelf>
+
+That is why PhotoDrop's upload endpoint accepts the photo as raw bytes in the request body, not as a Base64 string inside JSON. Wrapping a 5 MB photo in Base64 would send about 6.7 MB for no benefit.
+
+## Base64URL: the variant for URLs and tokens
+
+Standard Base64 has three characters that cause trouble in URLs:
+
+- **`+`** means a space in query strings (from the HTML form encoding rules), so a server may decode `a+b` as `a b`.
+- **`/`** separates path segments, so it changes the meaning of a URL path.
+- **`=`** separates names from values in query strings.
+
+Any of them can be escaped with percent-encoding (`+` becomes `%2B`, `/` becomes `%2F`, `=` becomes `%3D`), but that makes values longer, uglier and easy to get wrong when one system escapes and another does not.
+
+**Base64URL** (defined in section 5 of the same RFC 4648) fixes this with two small changes and one common habit:
+
+| | Base64 | Base64URL |
+| --- | --- | --- |
+| Value 62 | `+` | `-` (minus) |
+| Value 63 | `/` | `_` (underscore) |
+| Padding | `=` at the end | Usually dropped |
+
+The RFC allows padding to be skipped when the length of the data is known from context, and formats such as JWT always skip it. A decoder can work out the missing padding from the length: a Base64URL string whose length leaves a remainder of 2 when divided by 4 needs `==` added back, a remainder of 3 needs `=`, and a remainder of 1 is never valid.
+
+A concrete example. The three bytes `FB FF BF` happen to produce both troublesome characters:
+
+```text
+Base64:     +/+/
+Base64URL:  -_-_
+```
+
+And a JSON payload, the kind found in a token:
+
+```text
+Text:       {"sub":"alice","album":"Holiday 2026"}
+Base64:     eyJzdWIiOiJhbGljZSIsImFsYnVtIjoiSG9saWRheSAyMDI2In0=
+Base64URL:  eyJzdWIiOiJhbGljZSIsImFsYnVtIjoiSG9saWRheSAyMDI2In0
+```
+
+Here the only difference is the dropped `=`. With other data, `-` and `_` would appear where Base64 has `+` and `/`.
+
+**Why JWTs need it.** A JWT is often sent in an `Authorization` header, but it can also travel in a URL (for example in the fragment of a sign-in redirect) or in a cookie. Its three parts are joined with dots, so the encoding must not use `.` either, and Base64URL does not. One encoding that is safe in all these places means a token never needs escaping. Part 14 builds a JWT out of exactly this.
+
+<Callout label="Watch out">Base64 and Base64URL are not interchangeable. A standard Base64 decoder will reject `-` and `_`, and will often reject a value with missing padding. When decoding a JWT part with `Convert.FromBase64String`, first swap `-` back to `+` and `_` back to `/`, then add the padding back.</Callout>
+
+## Decoding is trivial, so Base64 hides nothing
+
+This is the security point of the whole part, and it is worth stating flatly: **Base64 is encoding, not encryption.** The alphabet is public, there is no key, and every language has a one-line decoder. A Base64 string looks like random noise to a person, and that is exactly why it fools people.
+
+Two examples you will meet constantly.
+
+**HTTP Basic authentication.** The browser joins the user name and password with a colon and Base64-encodes the result:
+
+```text
+alice:Sunflower42   ->   Authorization: Basic YWxpY2U6U3VuZmxvd2VyNDI=
+```
+
+Anyone who sees that header (in a log, a proxy, a network capture over plain HTTP) has the password in one decode. The standard for Basic authentication itself (RFC 7617) says it is not secure unless the connection is protected by TLS. The protection comes from HTTPS, not from Base64.
+
+**JWT payloads.** The first two parts of a JWT are Base64URL-encoded JSON. Paste any JWT into a decoder and the claims appear in plain text: user ids, email addresses, roles, expiry times. You can even recognise a JWT by eye, because Base64 of the characters `{"` always starts `eyJ`. A JWT is readable by anyone who holds it; what stops it being *changed* is the signature, which Parts 7, 10 and 14 explain.
+
+Three rules follow:
+
+1. Never put a secret in anything that is only Base64-encoded: not in a token payload, not in a URL, not in a cookie value.
+2. Never describe Base64 as "obfuscation" or "protection" in code or documentation. It gives a false sense of security.
+3. When you see Base64 in a security review, ask what actually protects the data: encryption, a signature, HTTPS, or nothing.
+
+## Where you will meet Base64
+
+| Place | What is encoded | Variant |
+| --- | --- | --- |
+| `Authorization: Basic` header | `user:password` | Base64 |
+| JSON Web Tokens | header, payload and signature | Base64URL, no padding |
+| PEM files (`.pem`, `.crt`, `.key`) between `-----BEGIN ...-----` lines | certificates and keys | Base64 |
+| Email attachments | the attached file | Base64 (MIME) |
+| Data URLs, such as `data:image/png;base64,...` | a small image inside HTML or CSS | Base64 |
+| Random tokens and keys in configuration | random bytes | either |
+
+## Hands-on: encode and decode
+
+### Base64 in PowerShell
+
+`[Convert]::ToBase64String` takes bytes and returns Base64 text. Since it takes bytes, text must be turned into bytes first, as Part 1 showed:
+
+```powershell
+$bytes = [Text.Encoding]::UTF8.GetBytes("Hi!")
+[Convert]::ToBase64String($bytes)
+```
+
+```text
+SGkh
+```
+
+That matches the hand calculation. Check the padding cases and the `Man` exercise:
+
+```powershell
+foreach ($t in "Hi", "H", "Man") {
+    "{0,-4} -> {1}" -f $t, [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($t))
+}
+```
+
+```text
+Hi   -> SGk=
+H    -> SA==
+Man  -> TWFu
+```
+
+Decoding goes the other way, `FromBase64String` back to bytes, then `GetString` back to text:
+
+```powershell
+$decoded = [Convert]::FromBase64String("YWxpY2U6U3VuZmxvd2VyNDI=")
+[Text.Encoding]::UTF8.GetString($decoded)
+```
+
+```text
+alice:Sunflower42
+```
+
+That is the Basic authentication header from earlier, decoded with no key in one line.
+
+### Base64URL in PowerShell
+
+PowerShell has no built-in Base64URL command, but two small functions do the job using only string replacements. The MCP Servers series reuses these same two helpers later, when it decodes real tokens:
+
+```powershell
+function ConvertTo-Base64Url([byte[]] $bytes) {
+    [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+function ConvertFrom-Base64Url([string] $text) {
+    $text = $text.Replace('-', '+').Replace('_', '/')
+    switch ($text.Length % 4) { 2 { $text += '==' } 3 { $text += '=' } }
+    [Convert]::FromBase64String($text)
+}
+
+ConvertTo-Base64Url ([byte[]](0xFB, 0xFF, 0xBF))
+[Text.Encoding]::UTF8.GetString((ConvertFrom-Base64Url 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9'))
+```
+
+```text
+-_-_
+{"alg":"HS256","typ":"JWT"}
+```
+
+The second line decodes a typical JWT header. Notice the padding step in `ConvertFrom-Base64Url`. Without it, a value whose length is not a multiple of 4 is rejected:
+
+```powershell
+[Convert]::FromBase64String("Y2Fmw6k")   # "café" in Base64URL, padding dropped
+```
+
+```text
+Exception calling "FromBase64String" with "1" argument(s): "Invalid length for a Base-64 char array or string."
+```
+
+The exact wording of the error differs between .NET versions, but the cause is always the missing padding.
+
+### Base64 and Base64URL in C#
+
+Standard Base64 is built into `System.Convert`:
+
+```csharp
+byte[] bytes   = Encoding.UTF8.GetBytes("Hi!");
+string b64     = Convert.ToBase64String(bytes);   // "SGkh"
+byte[] decoded = Convert.FromBase64String(b64);
+```
+
+For Base64URL, what is available depends on the .NET version:
+
+- **.NET 9 and later** include `System.Buffers.Text.Base64Url`, a static class with methods such as `EncodeToString` and `DecodeFromChars`. It handles the alphabet and padding for you.
+
+  ```csharp
+  // .NET 9+
+  using System.Buffers.Text;
+
+  string url = Base64Url.EncodeToString(bytes);
+  byte[] raw = Base64Url.DecodeFromChars(url);
+  ```
+
+- **.NET 8**, which does not have that class, has two common options:
+  - `WebEncoders.Base64UrlEncode` and `WebEncoders.Base64UrlDecode` in the `Microsoft.AspNetCore.WebUtilities` namespace. They ship with ASP.NET Core, so any ASP.NET Core project already has them.
+  - `Base64UrlEncoder.Encode` and `Base64UrlEncoder.DecodeBytes` in the `Microsoft.IdentityModel.Tokens` NuGet package, which the JWT libraries use. If a project already validates JWTs, this package is usually there.
+
+  ```csharp
+  // .NET 8, inside an ASP.NET Core project
+  using Microsoft.AspNetCore.WebUtilities;
+
+  string url = WebEncoders.Base64UrlEncode(bytes);   // no padding
+  byte[] raw = WebEncoders.Base64UrlDecode(url);
+  ```
+
+Both .NET 8 options drop the padding when encoding and accept unpadded input when decoding. Prefer one of these to hand-written `Replace` calls in production code: they are tested, and they handle edge cases.
+
+### CyberChef: seeing every step
+
+**CyberChef** is a free web app published by GCHQ, the UK's signals intelligence agency, for encoding, decoding, hashing and analysing data. You build a **recipe** by dragging operations into a list, and the output updates as you type. It runs entirely in your browser; its own page says the input is not sent to a server. It can also be downloaded as a ZIP and run offline, which is the right way to use it with any real secret.
+
+To try it:
+
+1. Open CyberChef at `https://gchq.github.io/CyberChef/`.
+2. Search for **To Base64** in the operations list on the left and drag it into the recipe.
+3. Type `Hi!` in the input box. The output shows `SGkh`.
+4. Change the alphabet option of the operation to the URL-safe one (`A-Za-z0-9-_`) and type some longer text to see `-` and `_` appear.
+5. Add **From Base64** below it, and the original text comes back. Then try **To Binary** instead, to see the bits the hand calculation used.
+
+## Further reading
+
+- [RFC 4648: The Base16, Base32, and Base64 Data Encodings](https://datatracker.ietf.org/doc/html/rfc4648): section 4 defines Base64 and padding, section 5 defines Base64URL
+- [Base64 (MDN glossary)](https://developer.mozilla.org/en-US/docs/Glossary/Base64): the size overhead and the URL-safe variant, from the browser's point of view
+- [Base64Url class (.NET 9+)](https://learn.microsoft.com/en-us/dotnet/api/system.buffers.text.base64url)
+- [WebEncoders.Base64UrlEncode (ASP.NET Core)](https://learn.microsoft.com/en-us/dotnet/api/microsoft.aspnetcore.webutilities.webencoders.base64urlencode)
+- [Base64UrlEncoder (Microsoft.IdentityModel.Tokens)](https://learn.microsoft.com/en-us/dotnet/api/microsoft.identitymodel.tokens.base64urlencoder)
+- [RFC 7617: The 'Basic' HTTP Authentication Scheme](https://datatracker.ietf.org/doc/html/rfc7617)
+
+## Common questions
+
+**Is Base64 a kind of encryption?**
+No. It is an encoding: the rules are public, there is no key, and anyone can decode it instantly. It changes the format of data so it can travel through text-only systems. It does nothing for confidentiality. If something only needs to be decoded to be read, assume it is public.
+
+**Does Base64 make data faster to send?**
+No, slightly slower. Every 3 bytes become 4 characters, so the data grows by about a third. Base64 exists so that bytes survive text-only channels undamaged, not to save time or space. When a channel can carry raw bytes, raw bytes are smaller.
+
+**Why does some Base64 end with `=` or `==`?**
+That is padding. Base64 works in groups of 3 bytes. If the data ends with 1 or 2 leftover bytes, the last group is filled out and marked with `==` or `=` so the decoder knows how many real bytes it holds. Data whose length is a multiple of 3 has no padding.
+
+**Why do JWTs use Base64URL instead of plain Base64?**
+Because tokens travel in URLs, headers and cookies. Plain Base64's `+`, `/` and `=` have special meanings in URLs and would need escaping. Base64URL replaces `+` and `/` with `-` and `_` and drops the padding, so a token can go anywhere without being changed.
+
+**Can a JWT be decoded without the secret key?**
+Yes. The header and payload are just Base64URL-encoded JSON, so anyone holding the token can read them. The key is only needed to create or check the signature. That is why a token must never contain secrets, and why it must only travel over HTTPS.
+
+**Why does `Convert.FromBase64String` fail on a JWT part?**
+Two reasons, usually both. JWT parts use the URL-safe characters `-` and `_`, which standard Base64 does not accept, and they have no padding, so their length is often not a multiple of 4. Swap the characters back and add the padding first, or use a Base64URL decoder.
+
+**Is hex or Base64 better for showing a hash or a key?**
+Both are common. Hex is easier for people to compare and is the usual way to show hashes and certificate thumbprints. Base64 is shorter (44 characters instead of 64 for 32 bytes), so it is often used for keys and tokens. Neither is more secure; they are just different spellings of the same bytes.
+
+**Why does the same text sometimes give different Base64 in different tools?**
+Because the tools turned the text into different bytes first: one used UTF-8 and another UTF-16, or one added a trailing new line. Base64 encodes bytes faithfully, so if the output differs, the input bytes differed.

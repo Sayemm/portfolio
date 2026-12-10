@@ -1,0 +1,364 @@
+---
+title: "A JWT built from these pieces"
+date: 2026-12-05
+status: written
+minutes: 15
+order: 14
+lead: "A JSON Web Token is not a new kind of cryptography. It is UTF-8, Base64URL and HMAC-SHA256 from Parts 1, 2 and 7, glued together with dots. This part builds an HS256 token by hand in PowerShell, one step at a time, checks it on jwt.ms and jwt.io, verifies it by recomputing the signature, and then tampers with it to watch verification fail."
+---
+
+Many developers meet JWTs before they meet any of the cryptography underneath, and write notes along these lines:
+
+```text
+JWT: 3 parts (jwt.io). All 3 parts are encoded to base64, then joined using a dot.
+  Header:            algorithm, type JWT
+  Payload / Claims:  the data that gets sent, e.g. from the frontend: email, password, ...
+  Signature:         header.payload (base64) -> HMAC-SHA256 with a secret -> hash
+                     -> base64 -> header.payload.signature
+Whoever has the secret (the backend) is the only one who can tell whether it is valid.
+Don't keep sensitive info in it. If anyone changes anything, it can be detected.
+```
+
+Those notes are mostly right, and after Parts 0 to 13 every line can be checked rather than taken on trust. Two corrections are needed along the way: the encoding is **Base64URL without padding**, not plain Base64, and the payload must **never** contain a password. This part builds a token by hand so that each line of the notes turns into something you have run yourself. Part 15 then follows the notes' second half: how the token travels between a frontend and a backend.
+
+## The plan, and where each step was taught
+
+A JWT signed with HMAC-SHA256 is called an **HS256** token. Building one takes six steps:
+
+| Step | What happens | Taught in |
+| --- | --- | --- |
+| 1 | Write the header as JSON, turn it into UTF-8 bytes, encode those as Base64URL | Parts 1 and 2 |
+| 2 | Write the payload (the claims) as JSON, same treatment | Parts 1 and 2 |
+| 3 | Join the two encoded strings with a dot: the **signing input** | |
+| 4 | Compute HMAC-SHA256 of the signing input with a secret key | Parts 4, 5 and 7 |
+| 5 | Encode the 32-byte HMAC as Base64URL: the **signature** | Part 2 |
+| 6 | Join all three with dots | |
+
+The format is defined by two standards: RFC 7519 (JSON Web Token) says what goes in the payload, and RFC 7515 (JSON Web Signature) defines exactly how the signature is computed.
+
+## Step 0: two small helpers
+
+Part 2 explained Base64URL: standard Base64 with `+` replaced by `-`, `/` replaced by `_`, and the trailing `=` padding removed, so the result is safe inside URLs and HTTP headers. .NET has standard Base64 built in, so a helper does the three replacements:
+
+```powershell
+function ConvertTo-Base64Url([byte[]] $bytes) {
+    [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+function ConvertFrom-Base64Url([string] $text) {
+    $text = $text.Replace('-', '+').Replace('_', '/')
+    switch ($text.Length % 4) { 2 { $text += '==' } 3 { $text += '=' } }
+    [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($text))
+}
+```
+
+The second function reverses the first: swap the characters back, put the padding back so the length is a multiple of four, decode, and read the bytes as UTF-8 text.
+
+## Step 1: the header
+
+The header says how the token is signed:
+
+```powershell
+$headerJson  = '{"alg":"HS256","typ":"JWT"}'
+$headerBytes = [Text.Encoding]::UTF8.GetBytes($headerJson)
+$headerBytes.Length
+($headerBytes[0..7] | ForEach-Object { $_.ToString() }) -join ' '
+$h = ConvertTo-Base64Url $headerBytes
+$h
+```
+
+```text
+27
+123 34 97 108 103 34 58 34
+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9
+```
+
+Reading the output with Part 1 in mind: the 27 characters of JSON became 27 bytes, because every character here is ASCII, and UTF-8 encodes ASCII as one byte each. Byte 123 is `{`, 34 is `"`, 97 is `a`, and so on. Those bytes, in Base64URL, are the familiar `eyJ...` start of nearly every JWT you will ever see: `eyJ` is simply what `{"` looks like in Base64.
+
+The fields:
+
+- **`alg`**: the signing algorithm. `HS256` means HMAC with SHA-256. The notes' "algorithm" is right.
+- **`typ`**: the type of token, `JWT`. The notes' "type JWT" is right.
+- A third field, **`kid`** (key id), appears when the issuer has several keys, as Part 11 showed with Microsoft Entra's key set. This demo uses one secret, so there is none.
+
+27 bytes is a multiple of 3, so plain Base64 would not have needed padding here either; the next step shows a case where the difference matters.
+
+## Step 2: the payload
+
+The payload carries the **claims**: statements about the user and about the token itself. For a PhotoDrop user who has just signed in:
+
+```powershell
+$payloadJson = '{"sub":"user-1042","name":"Asha Rahman","role":"member","iat":1796457600,"exp":1796461200}'
+$p = ConvertTo-Base64Url ([Text.Encoding]::UTF8.GetBytes($payloadJson))
+$p
+```
+
+```text
+eyJzdWIiOiJ1c2VyLTEwNDIiLCJuYW1lIjoiQXNoYSBSYWhtYW4iLCJyb2xlIjoibWVtYmVyIiwiaWF0IjoxNzk2NDU3NjAwLCJleHAiOjE3OTY0NjEyMDB9
+```
+
+### What belongs in a payload
+
+The JWT standard **registers** a handful of short claim names so that every library understands them:
+
+| Claim | Name | Meaning |
+| --- | --- | --- |
+| `iss` | issuer | who created the token, for example `https://api.photodrop.example` |
+| `sub` | subject | who the token is about: a stable, unique user id |
+| `aud` | audience | which service the token is meant for |
+| `exp` | expiration time | after this moment, reject the token |
+| `iat` | issued at | when the token was created |
+| `nbf` | not before | before this moment, reject the token |
+
+`exp`, `iat` and `nbf` are **Unix time**: seconds since 1 January 1970, UTC. PowerShell converts them:
+
+```powershell
+[DateTimeOffset]::FromUnixTimeSeconds(1796457600).UtcDateTime.ToString('u')
+[DateTimeOffset]::FromUnixTimeSeconds(1796461200).UtcDateTime.ToString('u')
+```
+
+```text
+2026-12-05 08:00:00Z
+2026-12-05 09:00:00Z
+```
+
+So this token lives for exactly one hour. Beyond the registered names, an issuer adds **custom claims** for its own needs: here `name` (a display name) and `role` (what the user may do in PhotoDrop). This demo leaves out `iss` and `aud` to keep the token short; real tokens should carry them, and the JWT topic explains why checking them matters.
+
+### The correction: never a password
+
+The notes describe the payload as "the data that gets sent, e.g. from the frontend: email, password". That is the one line to unlearn.
+
+The password is something the frontend sends to the backend **once**, in the body of a sign-in request, over HTTPS. The backend checks it against a password hash (Part 6) and then creates a token. The password never goes into the token. The reason is visible right here: decoding the payload takes no key at all.
+
+```powershell
+ConvertFrom-Base64Url $p
+```
+
+```text
+{"sub":"user-1042","name":"Asha Rahman","role":"member","iat":1796457600,"exp":1796461200}
+```
+
+Anyone who holds the token, including the user, any browser extension that can read it, any proxy log it lands in, can read every claim. Base64URL is an **encoding**, not encryption (Part 2). A JWT payload should contain identifiers, names, roles and times; nothing that would cause harm if read. The notes' later line, "don't keep sensitive info in it", is exactly right, and it applies to passwords most of all.
+
+## Step 3: the signing input
+
+The signature is computed over the two **encoded** strings, joined with a dot:
+
+```powershell
+$signingInput = "$h.$p"
+```
+
+That string is what gets signed. Not the JSON objects, not the raw bytes of the JSON: the exact Base64URL text, dot included. Why this matters gets its own section below.
+
+## Step 4: HMAC-SHA256 with a secret
+
+Part 7 explained HMAC: a hash (SHA-256, Part 5) mixed with a secret key, so that only someone holding the key can produce or check the result. In a real system the secret is at least 32 random bytes from a cryptographic random number generator (Part 4), stored as Part 11 described. For this demo, a fixed string keeps the output reproducible, so you can compare your result with the one shown here:
+
+```powershell
+$secret   = 'photodrop-demo-secret-change-me-0123456789abcdef'   # demo only
+$keyBytes = [Text.Encoding]::UTF8.GetBytes($secret)
+$hmac     = [System.Security.Cryptography.HMACSHA256]::new($keyBytes)
+$sigBytes = $hmac.ComputeHash([Text.Encoding]::ASCII.GetBytes($signingInput))
+$sigBytes.Length
+($sigBytes | ForEach-Object { $_.ToString('x2') }) -join ''
+```
+
+```text
+32
+412810a20730023691974c14b7ae22d0f02b416614589665072fa119933231f6
+```
+
+32 bytes, which is 256 bits: the output size of SHA-256, hence the "256" in HS256. The signing input is pure ASCII (Base64URL uses only letters, digits, `-` and `_`, plus the dot), so ASCII and UTF-8 give the same bytes here; the standard specifies ASCII.
+
+The key is 48 bytes. The JWA standard (RFC 7518) requires an HS256 key to be **at least 256 bits** (32 bytes), the same size as the hash output, and .NET's token libraries refuse shorter keys. A short, guessable secret such as `secret123` can be found by trying candidates against a captured token, offline, at enormous speed.
+
+## Step 5: encode the signature
+
+```powershell
+$s = ConvertTo-Base64Url $sigBytes
+$s
+```
+
+```text
+QSgQogcwAjaRl0wUt64i0PArQWYUWJZlBy-hGZMyMfY
+```
+
+Notice the `-` near the end: plain Base64 would have had a `+` there, and an `=` of padding after it. In Base64URL, neither appears. This is why the notes' "base64" needs the small correction: a token built with plain Base64 would not verify in any standard library.
+
+## Step 6: join the three parts
+
+```powershell
+$jwt = "$h.$p.$s"
+$jwt
+```
+
+```text
+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEwNDIiLCJuYW1lIjoiQXNoYSBSYWhtYW4iLCJyb2xlIjoibWVtYmVyIiwiaWF0IjoxNzk2NDU3NjAwLCJleHAiOjE3OTY0NjEyMDB9.QSgQogcwAjaRl0wUt64i0PArQWYUWJZlBy-hGZMyMfY
+```
+
+That is a complete, standard JWT. The notes' summary, "header.payload.signature", is exactly what was built.
+
+## Check it on jwt.ms and jwt.io
+
+Two websites decode JWTs, and they are worth knowing, with one firm rule.
+
+**jwt.ms** is Microsoft's token decoder. Its page states that the token "never leaves your browser": the decoding is done by JavaScript on the page, not on a server. Paste the token above. It shows the header and payload as formatted JSON, and its **Claims** tab lists each claim with a short description, translating `iat` and `exp` into readable dates. jwt.ms decodes; it does not ask for an HS256 secret, so it does not verify this token's signature.
+
+**jwt.io**, run by a third-party identity company, also decodes tokens and can check HMAC signatures. Paste the token, then enter the secret `photodrop-demo-secret-change-me-0123456789abcdef` in its secret field. It reports **Signature Verified**. Change one character of the secret and the verification fails.
+
+<Callout label="Watch out">Paste only demo tokens and demo secrets into websites. A real access token works as a password for as long as it is valid, and a real signing secret lets anyone mint tokens. Even a decoder that runs in the browser is code you did not write, loaded from someone else's server. For real tokens, decode locally with the PowerShell helper above.</Callout>
+
+## Verify by hand
+
+Verification is the same calculation done again, by whoever holds the secret. Take the first two parts **exactly as received**, compute HMAC-SHA256 with the secret, encode, and compare with the third part:
+
+```powershell
+function Test-Hs256Token([string] $token, [string] $secret) {
+    $parts = $token.Split('.')
+    if ($parts.Count -ne 3) { return 'Malformed: expected three parts' }
+    $hmac = [System.Security.Cryptography.HMACSHA256]::new([Text.Encoding]::UTF8.GetBytes($secret))
+    $expected = ConvertTo-Base64Url ($hmac.ComputeHash(
+        [Text.Encoding]::ASCII.GetBytes("$($parts[0]).$($parts[1])")))
+    "Received signature: $($parts[2])"
+    "Expected signature: $expected"
+    if ($expected -ne $parts[2]) { return 'INVALID: signature does not match' }
+    'Signature matches'
+}
+
+Test-Hs256Token $jwt $secret
+```
+
+```text
+Received signature: QSgQogcwAjaRl0wUt64i0PArQWYUWJZlBy-hGZMyMfY
+Expected signature: QSgQogcwAjaRl0wUt64i0PArQWYUWJZlBy-hGZMyMfY
+Signature matches
+```
+
+A matching signature proves two things: the header and payload are byte-for-byte what was signed, and they were signed by someone holding the secret. It does **not** prove the token is still current. After the signature, a server checks the times:
+
+```powershell
+$claims = (ConvertFrom-Base64Url $jwt.Split('.')[1]) | ConvertFrom-Json
+$now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+"exp=$($claims.exp) now=$now expired=$($now -ge $claims.exp)"
+```
+
+```text
+exp=1796461200 now=1796521888 expired=True
+```
+
+Run any time after 09:00 UTC on 5 December 2026, this genuine, correctly signed token is rejected as expired. Real validation also checks `nbf`, `iss` and `aud`; the JWT topic covers those checks and the mistakes around them in depth.
+
+## Tamper with it
+
+Now play the attacker. The user holds a token saying `"role":"member"`. Changing it to `"role":"admin"` is easy, because the payload is just encoded text:
+
+```powershell
+$parts = $jwt.Split('.')
+$forgedPayload = (ConvertFrom-Base64Url $parts[1]).Replace('"role":"member"', '"role":"admin"')
+$forged = $parts[0] + '.' + (ConvertTo-Base64Url ([Text.Encoding]::UTF8.GetBytes($forgedPayload))) + '.' + $parts[2]
+$forged
+Test-Hs256Token $forged $secret
+```
+
+```text
+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEwNDIiLCJuYW1lIjoiQXNoYSBSYWhtYW4iLCJyb2xlIjoiYWRtaW4iLCJpYXQiOjE3OTY0NTc2MDAsImV4cCI6MTc5NjQ2MTIwMH0.QSgQogcwAjaRl0wUt64i0PArQWYUWJZlBy-hGZMyMfY
+Received signature: QSgQogcwAjaRl0wUt64i0PArQWYUWJZlBy-hGZMyMfY
+Expected signature: NwMKcLR5Hic5EM_9BfLn3kYYAp-2tf0R7nN64oChVdo
+INVALID: signature does not match
+```
+
+The forged token still carries the old signature, which was computed over the old payload. The server recomputes over the new payload and gets a completely different value: one word changed, and every character of the HMAC changed, exactly the avalanche behaviour Part 5 described. To make the forgery pass, the attacker would need to compute `NwMKcLR5...` themselves, and that needs the secret.
+
+Trying a wrong secret on the genuine token fails the same way:
+
+```powershell
+Test-Hs256Token $jwt 'wrong-secret'
+```
+
+```text
+Received signature: QSgQogcwAjaRl0wUt64i0PArQWYUWJZlBy-hGZMyMfY
+Expected signature: ktDovXNT3H9WzNKhoGGvEr1fpDxT3XYQVdSC2EoVgcA
+INVALID: signature does not match
+```
+
+This is the notes' claim, demonstrated: "whoever has the secret is the only one who can tell whether it is valid", and "if anyone changes anything, it can be detected".
+
+## Why the signature covers the exact Base64URL text
+
+It might seem more natural to sign the JSON data itself. Consider this payload, which means exactly the same as the original but has one extra space after the first comma:
+
+```text
+{"sub":"user-1042", "name":"Asha Rahman","role":"member","iat":1796457600,"exp":1796461200}
+```
+
+Its Base64URL encoding is completely different:
+
+```text
+original:  eyJzdWIiOiJ1c2VyLTEwNDIiLCJuYW1lIjoiQXNoYSBSYWhtYW4iLCJyb2xlIjoibWVtYmVy...
+one space: eyJzdWIiOiJ1c2VyLTEwNDIiLCAibmFtZSI6IkFzaGEgUmFobWFuIiwicm9sZSI6Im1lbWJl...
+```
+
+JSON allows the same data to be written in many ways: different spacing, a different order of fields, different escaping of characters. If the verifier had to parse the JSON and write it out again before checking, two libraries could easily produce different bytes for the same data, and valid tokens would fail. Worse, subtle differences in how parsers treat odd input could open security holes.
+
+Signing the encoded text avoids all of that. The verifier never re-creates anything: it takes the characters before the second dot, exactly as they arrived, and computes the HMAC over them. Only after the signature checks out does it decode and parse the payload. The rule for anyone writing verification code by hand is the same: **verify first, over the raw text; parse afterwards.**
+
+## The same check in C#
+
+In a .NET application, the libraries in Part 15 do all of this. Seeing it once in C# makes it clear there is nothing more to it. This uses .NET 9 or later, where `Base64Url` is built in:
+
+```csharp
+using System.Buffers.Text;
+using System.Security.Cryptography;
+using System.Text;
+
+string[] parts = token.Split('.');
+byte[] key = Encoding.UTF8.GetBytes(secret);
+
+byte[] expected = HMACSHA256.HashData(key, Encoding.ASCII.GetBytes($"{parts[0]}.{parts[1]}"));
+byte[] received = Base64Url.DecodeFromChars(parts[2]);
+
+bool valid = CryptographicOperations.FixedTimeEquals(expected, received);
+```
+
+`FixedTimeEquals` compares the two byte arrays in a time that does not depend on where they first differ. An ordinary comparison stops at the first mismatched byte, and an attacker measuring response times very precisely could use that to guess a valid signature byte by byte. Part 7 discussed this kind of timing leak; the PowerShell demo above uses a plain comparison only because it is a learning tool.
+
+## The notes, revisited
+
+| Note | Verdict |
+| --- | --- |
+| "3 parts, each encoded to base64, joined with a dot" | Right, with one correction: **Base64URL without padding**. |
+| "Header: algorithm, type JWT" | Right: `alg` and `typ`, plus `kid` when the issuer has several keys. |
+| "Payload: the data that gets sent, e.g. email, password" | **Wrong** on the password. The payload is readable by anyone; it carries ids, names, roles and times, using registered claims such as `sub`, `iat` and `exp`. The password is checked once at sign-in and never goes in a token. |
+| "Signature: header.payload, HMAC-SHA256 with a secret, base64, joined" | Right for HS256, as built step by step above. |
+| "Only whoever has the secret can tell whether it is valid; any change is detected" | Right, as the tamper test showed. |
+
+## Further reading
+
+- [RFC 7519: JSON Web Token (JWT)](https://datatracker.ietf.org/doc/html/rfc7519)
+- [RFC 7515: JSON Web Signature (JWS)](https://datatracker.ietf.org/doc/html/rfc7515), the exact definition of the signing input
+- [RFC 7518: JSON Web Algorithms (JWA)](https://datatracker.ietf.org/doc/html/rfc7518), HS256 and its key size rule
+- [jwt.ms](https://jwt.ms), Microsoft's in-browser token decoder
+- [jwt.io](https://jwt.io), a decoder that can also check HMAC signatures
+
+## Common questions
+
+**Is a JWT encrypted?**
+No. A signed JWT is encoded and signed: anyone can read it, nobody without the key can change it undetected. A separate standard, JSON Web Encryption (JWE), defines encrypted tokens, but the tokens most APIs use are signed only.
+
+**Why does every JWT start with `eyJ`?**
+Because every header is a JSON object starting with `{"`, and those two bytes always encode to `eyJ` in Base64. Seeing `eyJ` at the start of a string is a strong hint that it is Base64-encoded JSON, and very often a JWT.
+
+**Can the payload be decoded without the secret?**
+Yes, always. The secret is needed only to create or check the signature. That is why payloads must not contain anything confidential.
+
+**What happens if the header is changed instead, for example `alg`?**
+The header is part of the signing input too, so changing it breaks the signature in the same way. There is a famous class of attack where a token's header claims a different algorithm, hoping a careless library will follow it; the JWT topic covers why servers must decide the allowed algorithm themselves and never trust the header's choice.
+
+**How long should the HS256 secret be?**
+At least 32 random bytes (256 bits), generated with a cryptographic random number generator as in Part 4, and stored like any other key (Part 11). A human-chosen phrase is far weaker than its length suggests, because attackers can test guesses against a captured token offline.
+
+**Why is the signature 43 characters long?**
+HMAC-SHA256 always produces 32 bytes. Base64 turns every 3 bytes into 4 characters, so 32 bytes need 44 characters including one `=` of padding; Base64URL drops the padding, leaving 43.
+
+**Does a real application need code like this?**
+No. Use a maintained library, such as the JWT bearer handler in ASP.NET Core shown in Part 15. Building a token by hand is for understanding; production code should rely on libraries that also check expiry, issuer, audience and allowed algorithms correctly.

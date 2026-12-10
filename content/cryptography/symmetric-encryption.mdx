@@ -1,0 +1,245 @@
+---
+title: "Symmetric encryption"
+date: 2026-12-05
+status: written
+minutes: 18
+order: 8
+lead: "Hashes and HMACs prove things about data, but they hide nothing. Encryption hides it. This part explains symmetric encryption from the ground up: one key that locks and unlocks, how the AES block cipher works at a concept level, why the mode and the nonce matter so much, why encryption alone does not stop tampering, and how authenticated encryption with AES-GCM fixes that. It ends with the problem that leads to key pairs: how do two strangers agree on a key?"
+---
+
+Everything so far in this series has left data readable. Base64 (Part 2) is just a different spelling. A hash (Part 5) is a fingerprint, and an HMAC (Part 7) is a fingerprint that needs a key, but in both cases the message itself travels in plain view. This part covers the first of Part 3's three goals: keeping a message **secret**.
+
+## The idea: one key locks and unlocks
+
+**Encryption** turns readable data, called **plaintext**, into unreadable data, called **ciphertext**, using a **key**. **Decryption** turns the ciphertext back into the plaintext, using a key. Without the right key, the ciphertext should look like random bytes and reveal nothing about the plaintext except roughly its length.
+
+In **symmetric** encryption, the same key does both jobs, like a front-door key that both locks and unlocks. Whoever can decrypt can also encrypt, and the key must stay secret on both sides.
+
+<Diagram title="Symmetric encryption">
+  <DiagramRow>
+    <DiagramNode title="Plaintext" sub="readable" items="Album link: secret-7f3a" />
+    <DiagramArrow label="encrypt with key K" />
+    <DiagramNode title="Ciphertext" sub="looks random" items="7xqDRVixRHvX..." />
+    <DiagramArrow label="decrypt with key K" />
+    <DiagramNode title="Plaintext" sub="readable again" items="Album link: secret-7f3a" />
+  </DiagramRow>
+</Diagram>
+
+One principle underpins all modern encryption: **the algorithm is public, and only the key is secret.** This is known as Kerckhoffs's principle, after a 19th-century cryptographer. A scheme that is only safe while its design stays hidden is fragile, because designs leak. The algorithms used today have been published, attacked by experts for decades, and survived. Their security rests entirely on the key, which is why keys are long random values (Part 4) and why protecting them is most of the practical work.
+
+## A block cipher: the core building block
+
+The standard symmetric algorithm is **AES** (Advanced Encryption Standard), chosen by the US standards body NIST in 2001 after an open, multi-year public competition. It is used everywhere: HTTPS, Wi-Fi, disk encryption, cloud storage, messaging apps.
+
+AES is a **block cipher**: it encrypts exactly one fixed-size **block** of 16 bytes (128 bits) at a time. Think of it as a giant, key-dependent substitution table. For a given key, each of the 2^128 possible 16-byte inputs maps to exactly one 16-byte output, and each output maps back to exactly one input, so decryption can undo it. Change the key and the whole table is different. Nobody can actually store such a table; AES computes the mapping on demand.
+
+How it computes it, at a concept level: AES runs the block through a number of **rounds**. Each round substitutes bytes using a fixed lookup table, shuffles their positions, mixes columns of bytes together, and combines the result with a **round key** derived from the main key. After a few rounds, every output bit depends on every input bit and every key bit in a way that looks random. Changing a single bit of input or key changes about half the output bits.
+
+AES comes in three key sizes:
+
+| Variant | Key size | Rounds | Possible keys |
+| --- | --- | --- | --- |
+| AES-128 | 16 bytes | 10 | 2^128 |
+| AES-192 | 24 bytes | 12 | 2^192 |
+| AES-256 | 32 bytes | 14 | 2^256 |
+
+Even 2^128 is far beyond any brute-force search: trying a billion billion keys per second would take many billions of times the age of the universe. AES-256 adds a large safety margin and is the common choice for data that must stay secret for decades; Azure Storage, for example, uses 256-bit AES. Modern processors include dedicated AES instructions, so AES runs at several gigabytes per second per core. Speed is never a reason to skip encryption.
+
+## Modes: encrypting more than 16 bytes
+
+A block cipher handles exactly one 16-byte block. Real data is longer: a JSON document, a photo, a database page. A **mode of operation** is the recipe for using the block cipher across many blocks. The choice of mode matters as much as the choice of cipher.
+
+### ECB: the mode that leaks patterns
+
+The naive recipe is **ECB** (Electronic Codebook): cut the data into 16-byte blocks and encrypt each one separately with the same key.
+
+The problem follows directly from the "giant table" picture. The same key and the same 16-byte input always give the same 16-byte output. So **identical plaintext blocks produce identical ciphertext blocks**, and patterns in the data survive encryption.
+
+The famous illustration is a picture of the Linux penguin mascot encrypted with ECB. The image is a large area of flat colour with a black-and-white figure in the middle. After ECB encryption, each colour becomes some random-looking value, but every block of the same colour becomes the *same* random-looking value. The result is noisy, yet the penguin's outline is still perfectly recognisable. The encryption hid the colours and kept the shape.
+
+Structured data has the same problem. Records with the same field values, repeated headers, runs of zeros: all show up as repeated ciphertext blocks. An attacker can also cut and rearrange ECB blocks, swapping one encrypted field for another, without knowing the key. **Never use ECB** for real data.
+
+### Chaining and counters
+
+Good modes make sure the same plaintext never produces the same ciphertext twice:
+
+- **CBC** (Cipher Block Chaining) mixes each plaintext block with the previous *ciphertext* block before encrypting it, so identical blocks come out different. The first block has no predecessor, so it is mixed with a random 16-byte **initialization vector** (IV). CBC was the standard for years and is still common in older systems.
+- **CTR** (Counter) uses AES differently. It encrypts a sequence of counter values (a starting value, then +1, +2, ...) to produce a stream of random-looking bytes called a **keystream**, then combines the keystream with the plaintext using **XOR** (exclusive OR: each output bit is 1 where the two input bits differ). Decryption generates the same keystream and XORs again, which cancels it out. There is no need for padding, and blocks can be processed in parallel.
+
+**GCM**, the mode recommended below, is CTR mode plus a built-in integrity check.
+
+## The nonce: a number used once
+
+CTR and GCM need a starting value that is different for every message encrypted with the same key. It is called a **nonce**, short for "number used once". (The older name, IV, means much the same thing; in CBC it must also be unpredictable.) For AES-GCM the nonce is normally 12 bytes.
+
+The nonce is **not secret**. It is stored or sent right next to the ciphertext, because the receiver needs it to decrypt. What matters is that it is **never repeated with the same key**.
+
+Why repetition is catastrophic: in CTR and GCM, the keystream depends only on the key and the nonce. Same key and same nonce means the same keystream. Now take two messages, P1 and P2, both encrypted with that keystream K:
+
+```text
+C1 = P1 XOR K
+C2 = P2 XOR K
+
+C1 XOR C2 = P1 XOR P2      (the keystream cancels out)
+```
+
+The attacker never learns K, and does not need to. Combining the two ciphertexts gives the two plaintexts combined, and if they can guess part of either message (a JSON field name, a standard header, a known file format), the matching part of the other falls out directly. With GCM, nonce reuse is even worse: it also leaks information that lets an attacker forge valid messages.
+
+How to avoid it in practice:
+
+- Generate a fresh **random** 12-byte nonce for every message with `RandomNumberGenerator`. With 12 random bytes the chance of a repeat is tiny, as long as one key does not encrypt an enormous number of messages. NIST's guidance limits random nonces to about 2^32 (roughly four billion) messages per key; past that, change the key.
+- Or use a **counter** that is guaranteed never to repeat, which is harder than it sounds when several servers share one key.
+- Never use a fixed nonce, a nonce derived from the message, or one reset when an app restarts.
+
+<Callout label="Watch out">A hard-coded nonce, or one copied from a sample, is one of the most common encryption bugs. If the nonce is the same for every message, the encryption is broken no matter how strong the key is.</Callout>
+
+## Encryption alone does not stop tampering
+
+It is natural to assume that if an attacker cannot read the ciphertext, they cannot meaningfully change it either. That is false.
+
+Take CTR mode. Each ciphertext bit is the plaintext bit XORed with a keystream bit. If an attacker flips a bit in the ciphertext, the same bit flips in the decrypted plaintext, and nothing else changes. Suppose PhotoDrop encrypted a small record and the attacker knows its format, even if not its exact contents:
+
+```text
+plaintext:  {"storageLimitGB":1}
+```
+
+The attacker knows where the digit `1` sits. XORing that ciphertext byte with (`1` XOR `9`) turns it into a `9` after decryption, without ever seeing the key or the rest of the record. The receiver decrypts it, gets valid-looking JSON, and grants nine times the storage. With CBC the details differ, but changes are possible there too; a well-known class of attacks called **padding oracle** attacks even recovers whole plaintexts from CBC systems that reveal, through error messages, whether decryption succeeded.
+
+So encryption gives **confidentiality**, not **integrity**. A system that needs both, which is nearly every system, must also detect changes. Part 7 offered a tool for that: HMAC. Encrypt, then compute an HMAC over the ciphertext with a separate key, and check the HMAC before decrypting. That combination, called **encrypt-then-MAC**, is sound, but it is easy to get wrong: separate keys, the right order, covering the nonce too, comparing in constant time. Modern designs avoid assembling it by hand.
+
+## Authenticated encryption: AES-GCM
+
+**Authenticated encryption** does encryption and integrity in one operation, designed together. The most widely used form is **AES-GCM** (Galois/Counter Mode):
+
+- **Encrypting** takes a key, a nonce and the plaintext. It produces the ciphertext (same length as the plaintext) and a **tag**, normally 16 bytes. The tag is like a MAC computed over the ciphertext with key material derived from the same key.
+- **Decrypting** takes the key, the nonce, the ciphertext and the tag. It first recomputes the tag and compares it with the one supplied. Only if they match does it return the plaintext. If a single bit of the ciphertext, the tag or the nonce changed, it returns **no plaintext at all**, just an error.
+
+That all-or-nothing behaviour is the point. The receiver never sees tampered plaintext, so the bit-flipping trick above simply produces an error.
+
+AES-GCM also accepts optional **associated data**: bytes that are authenticated but not encrypted. Typical use: PhotoDrop encrypts a user's private album note and passes the user's id and the album id as associated data. They are not secret (they are stored in plain columns anyway), but decryption fails if someone copies the encrypted note into another user's row, because the associated data no longer matches.
+
+What to store, then, for each encrypted value: the **nonce**, the **ciphertext** and the **tag**, often concatenated into one blob. None of those three is secret. The **key** is stored elsewhere, ideally in a key management service such as Azure Key Vault (Part 11).
+
+A related design you may meet is **ChaCha20-Poly1305**, an authenticated cipher that is not based on AES and is fast on devices without AES hardware. The same rules apply: unique nonces, check the tag.
+
+## Where the key comes from
+
+A symmetric key must be random, from `RandomNumberGenerator` (Part 4): `RandomNumberGenerator.GetBytes(32)` for AES-256. Never use a word, a password, or text typed by a person as the key itself. When a key really must come from a password (an encrypted file the user unlocks with a passphrase, for example), it is derived with a slow function such as PBKDF2, as Part 6 described for password hashing, and the salt is stored alongside the ciphertext.
+
+## The key distribution problem
+
+Everything above assumes both sides already hold the same secret key. Within one application that is manageable: PhotoDrop encrypts data that PhotoDrop decrypts, and the key lives in Key Vault.
+
+Between two parties it gets hard. Suppose PhotoDrop needs to send encrypted data to a new partner. How does the key get to the partner?
+
+- **Send it in an email or a chat?** Then anyone who reads that message has the key, and the encryption protects nothing.
+- **Encrypt the key first?** With what? That needs another shared key, which has the same problem.
+- **Meet in person or use a courier?** That is what governments did for centuries. It does not work for a browser connecting to a web server it has never seen before.
+
+And it scales badly: if every pair among N parties needs its own key, that is N × (N − 1) / 2 keys. A thousand parties need about half a million keys, each delivered secretly.
+
+This is the **key distribution problem**: symmetric encryption is fast and strong, but it needs a secret already shared by both ends. The internet works because of a solution found in the 1970s, key pairs, where one key can be shown to the whole world. Part 9 explains it.
+
+## Where you meet symmetric encryption
+
+### Azure Storage encryption at rest
+
+Everything written to an Azure Storage account (blobs, files, queues, tables, and their metadata) is encrypted before it is written to disk, using 256-bit AES in GCM mode. It is on for every storage account, cannot be turned off, and costs nothing extra. By default the keys are **Microsoft-managed**. You can choose **customer-managed keys** held in your own Key Vault, which lets you control rotation and revoke access by disabling the key. In the portal this appears under a storage account's **Encryption** page. It protects against someone getting hold of the physical disks, not against someone who has your account's credentials; to Azure, an authorized request simply gets decrypted data.
+
+### SQL Server and Azure SQL: Transparent Data Encryption
+
+**Transparent Data Encryption** (TDE) encrypts a database's data and log files, page by page, as they are written to disk, and decrypts them as they are read into memory. Applications do not change at all, which is the "transparent" part. The data is encrypted with a symmetric **database encryption key** (for example AES-256), and that key is itself protected by a certificate or a key held in Key Vault. TDE protects data **at rest**: stolen disk files and backups are unreadable without the key. It does not encrypt data travelling between the app and the database; that is the job of TLS on the connection (Part 13). New Azure SQL databases have TDE switched on by default.
+
+### ASP.NET Core Data Protection
+
+When an ASP.NET Core app issues an authentication cookie, the cookie holds who the user is. The browser stores it and sends it back on every request (the HTTP series covers cookies). The server must be sure the user has not read or edited it. The **Data Protection** system handles this: it encrypts and authenticates the cookie's contents with symmetric keys that it creates, stores and rotates automatically. Microsoft's documentation notes that it uses symmetric cryptography because it runs on almost every request and must be fast. The same system protects antiforgery tokens and anything you pass through its `IDataProtector.Protect` method. One practical consequence: when an app runs on several servers, they must share the same key ring (for example in Blob Storage, with the keys protected by Key Vault), or a cookie issued by one server cannot be read by another.
+
+## Hands-on: AES-GCM in C#, and a tampered byte
+
+Create a console app (`dotnet new console`, .NET 8 or later) and replace `Program.cs` with:
+
+```csharp
+using System.Security.Cryptography;
+using System.Text;
+
+byte[] key = RandomNumberGenerator.GetBytes(32);        // AES-256
+byte[] nonce = RandomNumberGenerator.GetBytes(12);      // new for every message
+byte[] plaintext = Encoding.UTF8.GetBytes("Album 'Holiday' share link: secret-7f3a");
+
+byte[] ciphertext = new byte[plaintext.Length];
+byte[] tag = new byte[16];
+
+using var aes = new AesGcm(key, tagSizeInBytes: 16);
+aes.Encrypt(nonce, plaintext, ciphertext, tag);
+
+Console.WriteLine($"Ciphertext: {Convert.ToBase64String(ciphertext)}");
+Console.WriteLine($"Tag:        {Convert.ToBase64String(tag)}");
+
+byte[] decrypted = new byte[ciphertext.Length];
+aes.Decrypt(nonce, ciphertext, tag, decrypted);
+Console.WriteLine($"Decrypted:  {Encoding.UTF8.GetString(decrypted)}");
+
+// Flip one bit of the ciphertext and try again
+ciphertext[0] ^= 1;
+try
+{
+    aes.Decrypt(nonce, ciphertext, tag, decrypted);
+}
+catch (AuthenticationTagMismatchException ex)
+{
+    Console.WriteLine($"{ex.GetType().Name}: {ex.Message}");
+}
+```
+
+```text
+Ciphertext: 7xqDRVixRHvXd554UCC/IFSSrJU/r+FvBn6rDF1Fr+ue1eVsFUbl
+Tag:        LC3kHMC2OCLb4xEMnV6S3A==
+Decrypted:  Album 'Holiday' share link: secret-7f3a
+AuthenticationTagMismatchException: The computed authentication tag did not match the input authentication tag.
+```
+
+What to notice:
+
+- **The constructor takes the tag size.** `new AesGcm(key, tagSizeInBytes: 16)` is the .NET 8 form. The older constructor that takes only a key still compiles but is marked obsolete, because being explicit about the tag size prevents a class of mistakes where a shortened tag is accepted.
+- **The ciphertext is the same length as the plaintext**: 39 bytes in, 39 bytes out (52 characters of Base64). GCM adds no padding; the overhead is the separate 12-byte nonce and 16-byte tag.
+- **Run it twice and the ciphertext differs**, because the key and the nonce are new each run. Encrypting the same plaintext twice with the same key but different nonces also gives unrelated ciphertexts. That is what ECB could not do.
+- **One flipped bit, and decryption refuses.** `AuthenticationTagMismatchException` was added in .NET 8 and derives from `CryptographicException`; earlier versions throw a plain `CryptographicException` for the same failure. The documentation also notes that the output buffer is cleared when the tag does not match, so no half-decrypted data leaks out.
+
+Try changing the tag instead of the ciphertext, or decrypting with a different nonce or key: all three fail the same way.
+
+To store the result, a common layout is one byte array, `nonce + tag + ciphertext`, Base64-encoded into a single database column. When reading it back, split off the first 12 bytes as the nonce and the next 16 as the tag. You can also explore the same idea without code in CyberChef (introduced in Part 7): its **AES Encrypt** and **AES Decrypt** operations accept a key, an IV and a mode, including GCM.
+
+## Further reading
+
+- [AesGcm class](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.aesgcm): constructors, nonce and tag sizes
+- [AesGcm.Decrypt](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.aesgcm.decrypt): which exception is thrown when the tag does not match
+- [.NET cryptography model](https://learn.microsoft.com/en-us/dotnet/standard/security/cryptography-model): which algorithms .NET recommends for which job
+- [Azure Storage encryption for data at rest](https://learn.microsoft.com/en-us/azure/storage/common/storage-service-encryption)
+- [Transparent Data Encryption (TDE)](https://learn.microsoft.com/en-us/sql/relational-databases/security/encryption/transparent-data-encryption)
+- [ASP.NET Core Data Protection overview](https://learn.microsoft.com/en-us/aspnet/core/security/data-protection/introduction)
+
+## Common questions
+
+**Is Base64 a kind of encryption?**
+No. Base64 (Part 2) is an encoding: a different way of writing the same bytes, reversible by anyone with no key. Encryption needs a key to reverse. If something can be "decrypted" without a key, it was not encrypted.
+
+**Which should be used, AES-128 or AES-256?**
+Both are far beyond brute force. AES-256 is the usual default in new systems and in Azure, costs only a little more time, and leaves a larger safety margin against future advances. Either is fine; using a good mode with unique nonces matters much more than the key size.
+
+**Does the nonce have to be secret?**
+No. It is stored or sent alongside the ciphertext, because decryption needs it. It must be unique for each message under the same key, not secret.
+
+**Why is authenticated encryption needed if nobody can read the ciphertext?**
+Because attackers can still change it. In counter-based modes, flipping a ciphertext bit flips the same plaintext bit, so someone who knows the format can alter values without the key. Authenticated encryption detects any change and refuses to decrypt.
+
+**Can a password be encrypted so it can be shown to the user later?**
+Do not store passwords that way. Part 6 explains why passwords are hashed with a slow, salted function instead: anyone who obtains the key could decrypt every password. Encryption is for data that genuinely needs to be read again, such as a document or a token for another service.
+
+**What is the difference between an IV and a nonce?**
+They are closely related. Both are per-message values that make the same plaintext encrypt differently each time. "Nonce" stresses that it must never repeat under one key; "IV" is the traditional name in modes like CBC, where it must also be unpredictable. For AES-GCM, generating 12 random bytes per message satisfies both.
+
+**If Azure Storage already encrypts everything, does an app need to encrypt anything itself?**
+Usually not for protection at rest. Azure's encryption protects against lost disks and data centre access, but any request with valid credentials gets decrypted data. Apps encrypt fields themselves when even administrators or a compromised storage key should not reveal the data, for example highly sensitive personal data, using client-side encryption or AES-GCM with a key in Key Vault.
+
+**Why not use RSA or another public-key algorithm for everything instead?**
+Public-key algorithms are thousands of times slower and can only encrypt small amounts of data directly. In practice they are used to share or protect a symmetric key, and the symmetric key encrypts the data. Part 9 explains this combination, called hybrid encryption.

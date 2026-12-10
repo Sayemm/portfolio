@@ -1,0 +1,298 @@
+---
+title: "The JWT flow in an app, and its limits"
+date: 2026-12-05
+status: written
+minutes: 17
+order: 15
+lead: "Part 14 built a token. This part follows it through an app: sign in, receive a JWT, send it on every request in the Authorization header, and have any server verify it without a database lookup. It then looks honestly at what a JWT cannot do, why HS256 stops working once several services must verify tokens, and how identity providers such as Microsoft Entra use key pairs and published keys instead. That is where the JWT and OAuth topics pick up."
+---
+
+Part 14 started from a typical set of first notes on JWTs and checked the half about what a token is made of. The other half of those notes describes how a token is used:
+
+```text
+Frontend (email, password)  -> Backend
+Backend (JWT)               -> Frontend
+Frontend decodes the payload (that's okay).
+Frontend sends other requests with the JWT.
+Backend recomputes the hash with its secret and compares.
+Mismatch -> unauthorized.
+```
+
+That is a correct picture of the flow. This part fills in the details the notes leave out (where exactly the token travels, what happens when it expires), explains why the design is called "stateless", and then looks at its limits. The last of those limits, that every verifier must hold the HS256 secret, is the reason real identity systems sign tokens with key pairs, and it is the bridge into the next phase of this notebook.
+
+## The flow, step by step
+
+<Diagram title="The JWT flow in PhotoDrop">
+  <DiagramRow>
+    <DiagramNode title="Browser" sub="photodrop.example" items="1. sends email + password once, 3. keeps the token, 4. sends it on every request" />
+    <DiagramArrow label="HTTPS" />
+    <DiagramNode title="PhotoDrop API" sub="api.photodrop.example" items="2. checks the password, issues a JWT, 5. verifies the token on every request" />
+  </DiagramRow>
+</Diagram>
+
+### 1. Sign in, once
+
+The user types an email address and password into the PhotoDrop web app, which sends them to the API in the body of a request, over HTTPS (Part 13 is what keeps them private on the way):
+
+```text
+POST /sign-in HTTP/1.1
+Host: api.photodrop.example
+Content-Type: application/json
+
+{"email":"asha@example.com","password":"correct horse battery staple"}
+```
+
+The API looks up the user and checks the password against the stored password hash (Part 6). This is the **only** moment the password travels. Everything after uses the token instead.
+
+### 2. The server issues a token
+
+If the password is right, the API builds a token exactly as Part 14 did by hand: a header, a payload with the user's id, name, role, issue time and expiry, and an HS256 signature made with a secret only the API knows (stored as Part 11 described). It returns the token in the response body:
+
+```text
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"access_token":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOi...","token_type":"Bearer","expires_in":3600}
+```
+
+`expires_in` tells the client how many seconds the token is good for, so it does not have to decode the token to find out.
+
+### 3. The client keeps the token
+
+The web app holds on to the token so it can use it for later requests. Where it keeps it matters. JavaScript running in the page can store it in memory or in browser storage; anything JavaScript can read, a malicious script injected into the page could also read. An alternative is to keep tokens on a server and give the browser only an `HttpOnly` cookie that scripts cannot read, an approach called backend-for-frontend. HTTP Part 8 covered cookies, and the OAuth topic returns to this choice; for this part, the token is simply kept by the client.
+
+The notes say the frontend decodes the payload, and that this is fine. It is: the frontend can read `name` to show "Hello, Asha" without asking the server. What the frontend must not do is make **security decisions** from the payload, such as hiding an admin page because `role` is `member` and assuming that protects anything. The payload is readable and editable on the client. The real decision happens on the server, which verifies the signature.
+
+### 4. Every request carries the token in the Authorization header
+
+For every later call, the client puts the token in the **`Authorization`** request header, after the word **`Bearer`**:
+
+```text
+GET /albums HTTP/1.1
+Host: api.photodrop.example
+Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOi...
+```
+
+"Bearer" means "whoever bears (holds) this token may use it". The server does not check who is sending it, only that the token is valid. That is convenient, and it is also why a stolen token works for the thief: guard it like a password, never put it in a URL (where it ends up in logs and browser history), and send it only over HTTPS. HTTP Part 9 introduced this header among the ways of proving who you are on each request.
+
+From PowerShell, the same request looks like this:
+
+```powershell
+Invoke-RestMethod https://api.photodrop.example/albums -Headers @{ Authorization = "Bearer $jwt" }
+```
+
+### 5. The server verifies, every time
+
+On each request, the API does what Part 14's `Test-Hs256Token` did:
+
+1. Split the token into its three parts.
+2. Recompute HMAC-SHA256 over `header.payload`, exactly as received, with its secret.
+3. Compare with the signature in the token. If they differ, reject.
+4. Check `exp` (and `nbf`, `iss`, `aud` when present). If the token has expired, reject.
+5. Only now trust the claims: `sub` says which user is calling, `role` says what they may do.
+
+When verification fails, the API answers **401 Unauthorized**, with a `WWW-Authenticate: Bearer` header saying which scheme it expects. The status code name is a historical oddity: 401 means "not authenticated: no valid credentials". If the token is valid but the user is not allowed to do what they asked (a `member` trying to delete someone else's album), the right answer is **403 Forbidden**. HTTP Part 5 covered both codes.
+
+### 6. Expiry, and what happens next
+
+An hour later, the token expires and the API starts answering 401. The simplest client sends the user back to the sign-in page. Better clients use a **refresh token**, covered below, to get a new access token without asking for the password again.
+
+## Why this is called stateless
+
+Compare this with the session approach from HTTP Part 8. There, the server gives the browser a random **session id** in a cookie, and keeps the real information (who the user is, when they signed in) in a **session store**: memory, a database or a cache. On every request, the server looks up the session id in that store.
+
+With a JWT, the information is **in the token**, and the signature guarantees it has not been changed. The server needs no lookup to know who is calling. All it needs is the key. Nothing about the signed-in user has to be stored on the server between requests, which is what "stateless" means here.
+
+That pays off as soon as there is more than one server:
+
+```text
+                       +--> API instance 1  (holds the key)
+ Browser --> load  ----+--> API instance 2  (holds the key)
+             balancer  +--> API instance 3  (holds the key)
+```
+
+When App Service scales PhotoDrop's API out to three instances, any instance can verify any token, with no shared session store between them and no database call on every request. A request can land on a different instance each time and nothing breaks. Instances can be added or removed freely. That is the main reason APIs like JWTs.
+
+## What a JWT is not
+
+The convenience comes with limits that are worth knowing before relying on it.
+
+### Not encrypted
+
+Part 14 showed this with one line of PowerShell: anyone holding the token can read the payload. Signing protects against **change**, not against **reading**. (An encrypted format, JSON Web Encryption or JWE, exists but is rarely used for API access tokens.) HTTPS protects the token on the wire; nothing protects its content from whoever holds it.
+
+### Not a place for secrets
+
+It follows directly: no passwords, no API keys, no personal data beyond what the receiving API truly needs. A good test is to imagine the token printed in a log file that many people can read, because sooner or later one will be.
+
+### Not revocable before it expires
+
+This is the big one, and it is the flip side of statelessness. Because the server does not look anything up, it has no place to record "this token is no longer valid". If a user clicks **Sign out**, the client deletes its copy, but any other copy (one stolen from a log, or by a malicious script) keeps working until `exp`. The same goes for a user whose account is disabled, or whose role is downgraded from admin: their existing token still says what it said when it was issued.
+
+There are three common answers, usually combined:
+
+- **Short lifetimes.** If an access token lives 5 to 60 minutes, a stolen token is useful only briefly. Microsoft Entra, for example, gives access tokens a default lifetime chosen at random between 60 and 90 minutes.
+- **Refresh tokens.** Alongside the short-lived access token, the client gets a long-lived **refresh token**, which it sends only to the token issuer, never to the APIs, to get new access tokens. Each refresh is a chance for the issuer to check its own records: is the account still active, has the user signed out everywhere? Revoking the refresh token stops new access tokens from being issued. The OAuth 2.0 topic covers refresh tokens properly.
+- **A denylist**, as a last resort. The server records the ids (`jti` claims) of specific revoked tokens and checks each request against the list. It works, but it brings back a lookup on every request, which gives up part of the reason for using JWTs.
+
+### Not the only way to sign in
+
+The flow above, where the API itself checks a password and mints tokens, is the right mental model and fine for learning. In production, most applications hand the sign-in step to an **identity provider** such as Microsoft Entra ID, using a standard protocol (OpenID Connect) that handles passwords, multi-factor authentication, account recovery and token issuing for them. Microsoft's ASP.NET Core documentation goes further and advises against creating access tokens directly from a username and password request in production apps. The OpenID Connect topic explains how the standard flows work.
+
+## The HS256 problem: every verifier can also forge
+
+Now the limit that changes the design. With HS256, the same secret both **creates** and **checks** signatures; HMAC has no separate "verify-only" key (Part 7).
+
+That is fine while one service issues and verifies its own tokens. But PhotoDrop grows. It splits out a thumbnail service, a sharing service and a partner API, and each must verify the tokens users present. Each of them now needs a copy of the secret:
+
+```text
+                     +--------------------+
+                     |  Sign-in service   |  signs with SECRET
+                     +--------------------+
+                       |        |        |
+            copy of SECRET  copy of SECRET  copy of SECRET
+                       v        v        v
+              +-----------+ +-----------+ +-------------+
+              | Albums API| | Thumbnail | | Partner API |  each verifies with SECRET
+              +-----------+ +-----------+ +-------------+  ... and each could SIGN with it
+```
+
+Every copy is one more place the secret can leak, and worse: **any service that can verify tokens can also create them**. If the partner API is compromised, the attacker does not just get the partner API; they can mint a token saying `"role":"admin"` for any user, and every other service will accept it. Rotating the secret (Part 11) means updating every service at once.
+
+## RS256 and ES256: sign privately, verify publicly
+
+The fix is the key pair from Parts 9 and 10. Instead of one shared secret:
+
+- the **issuer** signs tokens with a **private key** that only it holds (ideally inside Key Vault, Part 11, where even the issuer's own code cannot copy it);
+- every **API** verifies with the matching **public key**, which can verify but cannot sign.
+
+The token looks almost the same. Only the header changes:
+
+```json
+{ "alg": "RS256", "typ": "JWT", "kid": "Xqtg30yHerhLh5UO88-4NMblzWA" }
+```
+
+`RS256` means an RSA signature over a SHA-256 hash; `ES256` means an ECDSA signature on an elliptic curve, with SHA-256 (both from Part 10). The `kid` names which of the issuer's keys signed the token, and the API finds the matching public key in the issuer's published **key set** (JWKS), exactly as Part 11 did with Microsoft Entra's keys.
+
+| | HS256 | RS256 / ES256 |
+| --- | --- | --- |
+| Key type | one shared secret (Part 7) | private and public key pair (Parts 9, 10) |
+| Who can sign | anyone with the secret | only the holder of the private key |
+| Who can verify | anyone with the secret | anyone with the public key |
+| A verifier is compromised | attacker can forge tokens for every service | attacker learns a public key, which was public anyway |
+| Distributing keys | secret copied securely to every verifier | public keys published at a URL, fetched automatically |
+| Rotation | update every service together | publish a new key in the set; verifiers pick it up by `kid` |
+| Typical use | one service signing tokens for itself | identity providers issuing tokens to many APIs |
+
+This is how Microsoft Entra ID works. Entra signs every token with one of its private keys; it publishes the public keys at its JWKS address; every API that accepts Entra tokens, Microsoft's own and yours, downloads those public keys and verifies with them. No API ever holds anything that could create an Entra token.
+
+## Hands-on: decode a real Entra token
+
+If the Azure CLI is installed and you have signed in with `az login`, it can print an access token for your own account:
+
+```powershell
+$token = az account get-access-token --query accessToken -o tsv
+```
+
+<Callout label="Watch out">This is a real, live credential: for up to an hour it lets whoever holds it call Azure Resource Manager as you. Decode it on your own machine or on jwt.ms only, never paste it into other websites, chats or tickets, and close the tab afterwards.</Callout>
+
+Decode it with the helper from Part 14:
+
+```powershell
+$parts = $token.Split('.')
+ConvertFrom-Base64Url $parts[0]
+ConvertFrom-Base64Url $parts[1]
+```
+
+Or paste it into **jwt.ms**, Microsoft's decoder, which runs in the browser and explains each claim on its **Claims** tab. The exact claims vary by account and token version; a trimmed example, with identifiers replaced, looks like this:
+
+```json
+{ "typ": "JWT", "alg": "RS256", "x5t": "Xqtg30yHerhLh5UO88-4NMblzWA", "kid": "Xqtg30yHerhLh5UO88-4NMblzWA" }
+```
+
+```json
+{
+  "aud": "https://management.azure.com",
+  "iss": "https://sts.windows.net/00000000-0000-0000-0000-000000000000/",
+  "iat": 1796457600,
+  "nbf": 1796457600,
+  "exp": 1796462345,
+  "name": "Asha Rahman",
+  "oid": "11111111-1111-1111-1111-111111111111",
+  "scp": "user_impersonation",
+  "tid": "00000000-0000-0000-0000-000000000000",
+  "ver": "1.0"
+}
+```
+
+Everything from this topic is visible:
+
+- `alg` is **RS256**: an RSA signature made with Entra's private key.
+- `kid` names the key. Fetch Entra's key set as in Part 11 and the same `kid` appears there, with the `n` and `e` of the public key that verifies this signature.
+- `aud` says the token is for Azure Resource Manager (`management.azure.com`), so no other API should accept it.
+- `iss` names the issuer (your Microsoft Entra tenant), and `iat`, `nbf` and `exp` are Unix times bounding its life: here a little over an hour.
+- `oid` and `tid` identify the user and the tenant; `scp` lists the permissions granted.
+- There is no password in it, and no secret.
+
+Unlike Part 14's demo token, you cannot check this signature with a secret, because there is no secret: only Entra's private key could have made it, and anyone can verify it with Entra's public key.
+
+## A glimpse of the real code
+
+In ASP.NET Core, the `Microsoft.AspNetCore.Authentication.JwtBearer` package does every step of verification. For an API that accepts Microsoft Entra tokens:
+
+```csharp
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        // Entra's discovery document, and from it the JWKS, are found from the authority
+        options.Authority = "https://login.microsoftonline.com/{tenant-id}/v2.0";
+        options.Audience  = "api://photodrop-api";   // reject tokens meant for other APIs
+    });
+
+builder.Services.AddAuthorization();
+// ... app.UseAuthentication(); app.UseAuthorization();
+// ... app.MapGet("/albums", [Authorize] () => ...);
+```
+
+From `Authority`, the handler downloads the issuer's discovery document, finds the `jwks_uri`, caches the public keys, selects one by `kid` for each token, verifies the signature, and checks issuer, audience and lifetime. Each request with a bad or missing token gets a 401 before it reaches your code. For an HS256 token like Part 14's, the same handler is configured with `TokenValidationParameters` and a `SymmetricSecurityKey` built from the secret instead of an authority, with the limits described above.
+
+## Where the next phase picks up
+
+This topic set out to explain the pieces underneath tokens, and with Part 15 they are all on the table: encoding, hashing, HMAC, encryption, key pairs, signatures, key sets, certificates and TLS. Two later topics build directly on them:
+
+- **[JWT](/notes/jwt/learning-path)**: the checks a server must make on every token and why each one exists: `iss`, `aud`, `exp` and `nbf` in depth, clock skew, RS256 and JWKS in practice, and the classic attacks, such as tokens whose header claims `"alg": "none"` or tries to switch algorithms.
+- **[OAuth 2.0 and OpenID Connect](/notes/oauth/learning-path)**: who issues tokens and how clients get them, without the API ever seeing a password: authorization servers, sign-in flows, scopes and consent, ID tokens versus access tokens, and refresh tokens.
+
+## Further reading
+
+- [Configure JWT bearer authentication in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/configure-jwt-bearer-authentication) (Microsoft Learn)
+- [Access tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens) (Microsoft Learn)
+- [az account command reference](https://learn.microsoft.com/en-us/cli/azure/account) (Microsoft Learn), including `get-access-token`
+- [Authorization header](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Authorization) (MDN Web Docs)
+- [RFC 7519: JSON Web Token (JWT)](https://datatracker.ietf.org/doc/html/rfc7519)
+
+## Common questions
+
+**If the server doesn't store anything, how does it know the token is genuine?**
+By recomputing the signature. With HS256 it computes the HMAC with its secret; with RS256 it verifies with the issuer's public key. A match proves the token was created by the key holder and has not changed since. The key is the only thing the server needs to remember.
+
+**Why send the token in a header rather than in the URL?**
+URLs are recorded in browser history, server logs, proxy logs and analytics tools, and are shared when people copy links. The `Authorization` header is not shown in the address bar and is not usually logged by default. Since a bearer token is effectively a temporary password, it belongs in the header.
+
+**What happens to the token when the user signs out?**
+The client deletes its copy. The token itself remains valid until `exp`, because the server keeps no record of it. That is why access tokens are short-lived, and why signing out of an identity provider also revokes refresh tokens, so no new access tokens can be obtained.
+
+**Is the frontend allowed to read the token?**
+It can, and reading claims such as a display name is harmless. But it should not base security decisions on the payload, and some identity platforms, Microsoft Entra among them, say clients should treat access tokens as opaque strings meant only for the API, because their format can change. Clients should rely on the token response (such as `expires_in`) for what they need.
+
+**Why not just use a longer expiry and skip refresh tokens?**
+Because a longer expiry means a stolen token is useful for longer, and changes to a user's account (disabled, role removed) take longer to take effect. Short access tokens plus refresh tokens keep the window small while sparing the user from frequent sign-ins.
+
+**When is HS256 still a reasonable choice?**
+When the same service both issues and verifies its tokens, and no other service needs to verify them. Then there is only one holder of the secret, and HS256 is simple and fast. Once a second service must verify, switch to RS256 or ES256, or better, use an identity provider that already does.
+
+**Does an API have to fetch the JWKS itself?**
+No. ASP.NET Core's JWT bearer handler fetches the issuer's discovery document and key set from the configured authority, caches them, and refreshes them when it sees a new `kid`. Part 11 showed what happens underneath so that it is not a black box.
+
+**Is an access token from Entra the same kind of thing as the token built in Part 14?**
+Structurally, yes: header, payload and signature, Base64URL-encoded and joined by dots. The differences are the algorithm (RS256 instead of HS256), the issuer (Entra instead of the API itself), and many more claims. Everything you can do with Part 14's token, decoding it and recomputing what the signature covers, applies to it.

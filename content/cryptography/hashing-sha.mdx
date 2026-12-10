@@ -1,0 +1,298 @@
+---
+title: "Hashing: SHA-1, SHA-256 and SHA-512"
+date: 2026-12-05
+status: written
+minutes: 17
+order: 5
+lead: "A hash function turns any amount of data into a short, fixed-size fingerprint. This part explains the properties that make that useful (deterministic, fast, one-way, the avalanche effect and collision resistance), why SHA-1 has been retired, how SHA-256 works inside, where hashes are used every day, and the three things a hash does not give you."
+---
+
+Earlier parts have leaned on hashes several times without opening them. Part 1 listed hashing as one of three different operations. Part 3 used SHA-256 to show that a hashed email address is not secret. Part 4 said to store a hash of a reset token rather than the token. This part opens the box: what a hash function is, what it guarantees, and where those guarantees stop.
+
+## What a hash function is
+
+A **cryptographic hash function** takes any amount of data, from zero bytes to many gigabytes, and produces a fixed-size output called a **hash**, **digest** or **fingerprint**.
+
+```text
+"hello"                    ->  2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824
+"" (nothing at all)        ->  E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855
+a 4 GB video file          ->  64 hex characters, like the two above
+```
+
+Those are real SHA-256 outputs. Whatever goes in, exactly 256 bits (32 bytes, shown as 64 hex characters) come out.
+
+The fingerprint comparison is a good one. A fingerprint is tiny compared with the person, it identifies them reliably, you cannot rebuild the person from it, and two people having the same fingerprint is, for practical purposes, not going to happen. A hash is the same for data.
+
+Note what a hash function does **not** have: a key. There is nothing secret in it. The algorithm is a public standard, and anyone in the world gets the same output from the same input. Keep that in mind; it explains everything in the last section of this part.
+
+## The five properties
+
+A function is only useful as a cryptographic hash if it has all of the following.
+
+### 1. Deterministic
+
+The same input always produces the same output, on any machine, in any language, forever. That is what makes hashes comparable: PhotoDrop's server and Alice's phone, or a software publisher and you, can compute a hash separately and check whether they match.
+
+The input means **bytes** (Part 1). `"hello"` encoded as UTF-8 and `"hello"` encoded as UTF-16 are different bytes and give different hashes. So do `"hello"` and `"hello"` followed by a line break.
+
+### 2. Fast
+
+A good general-purpose hash function processes data quickly, at speeds measured in hundreds of megabytes or more per second on an ordinary computer. That is exactly what you want for checking a large download or deduplicating millions of photos.
+
+It is also exactly what you do **not** want for passwords, because it lets an attacker try billions of guesses per second. Part 6 is about deliberately slow hashes for that reason.
+
+### 3. One-way (preimage resistance)
+
+Given a hash, it is computationally infeasible to find an input that produces it. You cannot run the function backwards, and there is no shortcut better than guessing inputs and hashing each one. This property is called **preimage resistance** (the "preimage" is the input).
+
+A related property is **second-preimage resistance**: given one input, it is infeasible to find a *different* input with the same hash. That is what stops an attacker from crafting a malicious file that matches the hash of a genuine one.
+
+Notice the careful wording: infeasible to *find*, not impossible to *exist*. And "no shortcut better than guessing" is exactly why guessable inputs are not protected, as Part 3 demonstrated with email addresses.
+
+### 4. The avalanche effect
+
+Change the input in the smallest possible way, a single bit, and roughly half of the output bits change, in a pattern that looks random. The new hash bears no visible relation to the old one.
+
+`hello` and `Hello` differ by exactly one bit: the letter `h` is `0x68` (`01101000`) and `H` is `0x48` (`01001000`). Their SHA-256 hashes:
+
+```text
+hello  ->  2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824
+Hello  ->  185F8DB32271FE25F561A6FC938B2E264306EC304EDA518007D1764826381969
+```
+
+Counting bit by bit, 125 of the 256 output bits differ: almost exactly half. There is no "nearly the same" in hashing. This is what makes a hash useful for detecting any change at all, however small, and it is why similar inputs reveal nothing about each other through their hashes.
+
+### 5. Collision resistance
+
+A **collision** is two different inputs that produce the same hash. Collisions must exist: there are infinitely many possible inputs and only 2^256 possible SHA-256 outputs, so some inputs must share an output. (This is the **pigeonhole principle**: put more pigeons than holes and some hole holds two.) Collision resistance means it is computationally infeasible to actually **find** any such pair.
+
+Finding a collision is easier than reversing a hash, thanks to a counter-intuitive fact called the **birthday paradox**. In a room of only 23 people, there is better than an even chance that two share a birthday, because you are comparing every pair, not looking for one specific date. In the same way, an attacker searching for *any* two inputs with the same hash needs roughly 2 to the power (n ÷ 2) attempts for an n-bit hash, not 2 to the power n. For SHA-256 that is about 2^128 attempts, which is still far out of reach (Part 4 worked out what 2^128 means).
+
+Why collisions matter: if an attacker can produce two different documents with the same hash, they can get one signed or approved and then swap in the other, and every check based on the hash will pass. Digital signatures (Part 10) sign a hash, not the whole document, so a hash function with findable collisions undermines signatures too.
+
+<NoteToSelf>A common summary of SHA is "same input, same output, and you can't get the input from the output". That is correct: it describes the first and third properties. Two more belong next to it. The avalanche effect means a tiny change gives a completely different hash. And collision resistance means nobody can find two different inputs with the same hash; this is the property that failed for SHA-1, which is why SHA-1 is retired.</NoteToSelf>
+
+## The SHA family
+
+**SHA** stands for Secure Hash Algorithm, a family of standards published by NIST, the US National Institute of Standards and Technology.
+
+| Algorithm | Output size | Hex characters | Status |
+| --- | --- | --- | --- |
+| MD5 (not SHA, but still seen) | 128 bits | 32 | **Broken.** Collisions are easy to find. Never use it for security |
+| SHA-1 | 160 bits | 40 | **Broken for collisions.** Retired by NIST |
+| SHA-256 | 256 bits | 64 | Secure. The everyday default |
+| SHA-384 | 384 bits | 96 | Secure. Used in some certificates and TLS settings |
+| SHA-512 | 512 bits | 128 | Secure. Often faster than SHA-256 on 64-bit processors |
+| SHA-3 (SHA3-256 and others) | 224 to 512 bits | varies | Secure. A different internal design, standardized in 2015 |
+
+SHA-256, SHA-384 and SHA-512 together are called **SHA-2**. When documentation says "SHA-2" it usually means SHA-256 in practice.
+
+### Why SHA-1 was retired
+
+SHA-1 was the standard hash for many years, used in certificates, code signing, Git and much else. Its weakness was found gradually. Cryptographers published theoretical attacks in the mid-2000s showing that collisions could be found faster than the birthday bound promised, and the warnings to move away grew steadily.
+
+In February 2017, researchers from CWI Amsterdam and Google announced **SHAttered**: the first real SHA-1 collision. They produced two visibly different PDF files with the same SHA-1 hash. It took about nine quintillion (9 × 10^18) SHA-1 computations, roughly 6,500 years of single-CPU work and 110 years of single-GPU work, run in parallel. Expensive, but well within reach of a large organization, and attacks only get cheaper over time.
+
+The consequences:
+
+- Browsers stopped trusting certificates signed with SHA-1.
+- In December 2022, NIST announced that SHA-1 has reached the end of its useful life, recommended replacing it with SHA-2 or SHA-3, and set a deadline to phase it out by 31 December 2030.
+- PowerShell's own documentation for `Get-FileHash` notes that MD5 and SHA-1 are no longer considered secure and should only be used for simple change detection, not to protect files from tampering.
+
+Note what broke: **collision resistance**. Nobody can reverse a SHA-1 hash. But a hash function whose collisions can be manufactured cannot be trusted for signatures or for proving a file is genuine, so it is retired completely. You will still see SHA-1 in old systems, in Git (which added extra checks against this specific attack and has been moving towards SHA-256), and in certificate thumbprints, where it is only used as a short label rather than for security.
+
+### SHA-3
+
+SHA-3 was chosen through a public NIST competition and standardized in 2015. It is not a fix for SHA-2, which remains secure; it is a backup built on a completely different internal design (called Keccak), so that a future breakthrough against SHA-2 would not affect it. .NET 8 added classes such as `SHA3_256`, available where the operating system supports SHA-3. For most application code today, SHA-256 is still the normal choice.
+
+## Inside SHA-256, briefly
+
+There is no need to memorise this, but it stops SHA-256 being magic.
+
+1. **Pad the message.** Add a single 1 bit, then zero bits, then the original message length as a 64-bit number, so the total length is a multiple of 512 bits (64 bytes).
+2. **Split it into 512-bit blocks.**
+3. **Start with a fixed internal state** of eight 32-bit numbers (256 bits in total). The starting values are published in the standard.
+4. **Mix each block into the state.** For each block, run 64 rounds of simple operations: additions, bit rotations, and logical functions that combine bits. Each round also adds a different published constant. After the 64 rounds, add the result into the state.
+5. **Output the final state.** After the last block, the eight numbers, written one after another, are the 256-bit hash.
+
+Each operation is trivial on its own. The security comes from repeating them so many times that every output bit depends on every input bit in a tangled way, which produces the avalanche effect and makes reversal infeasible.
+
+One consequence of this "absorb blocks one at a time" design, used by SHA-1 and SHA-2, matters later: knowing the hash of a message lets someone continue the computation and get the correct hash of that message **with extra data added to the end**, without knowing the original message. This is called a **length-extension** property. It does not break any of the five properties above, but it is why simply hashing a secret key together with a message is not a safe way to authenticate it. Part 7 explains the fix, HMAC. (SHA-3's different design does not have this property.)
+
+## Where hashes are used
+
+### Checking downloads and files
+
+Software publishers often list a SHA-256 hash next to each download. After downloading, you compute the hash yourself and compare. If they match, the file is exactly what the publisher hashed: not truncated, not corrupted, not replaced.
+
+There is a catch, from Part 3: this proves integrity only if the hash itself comes from a source the attacker cannot change, typically the publisher's own HTTPS site. If an attacker can replace the file and the web page listing its hash, the check proves nothing. Code signing with certificates (Parts 10 and 12) solves that.
+
+### Deduplication
+
+If two photos have the same SHA-256 hash, they are, for all practical purposes, the same bytes. PhotoDrop uses this when users upload the same photo twice, or when many users upload the same viral image: it computes the hash of each upload, and if a photo with that hash is already in storage, it stores a reference instead of a second copy. Storage systems, backup tools and content delivery networks use the same trick, often called **content addressing**: the data's hash becomes its name.
+
+### Git
+
+Every commit, file and folder in a Git repository is identified by the hash of its content. A commit id such as `3f9c2e7d1...` is a hash of the commit's contents, which include the hash of its parent commit. Change anything in history and every later hash changes. That is how Git detects corruption and why history cannot be quietly rewritten without everyone noticing.
+
+### Storing a fingerprint of a random token
+
+Part 4 recommended storing a hash of each reset token, not the token itself. Here is why that works:
+
+- When PhotoDrop creates a token, it stores `SHA-256(token)` with the user id and expiry.
+- When Alice clicks her link, the server hashes the token from the URL and looks for that hash in the database.
+- Someone who steals the database gets only hashes. Preimage resistance means they cannot turn a hash back into a token, and because the token has 256 bits of entropy, guessing is hopeless too.
+
+This is safe **only because the input is random and long**. The same technique applied to email addresses (Part 3) or passwords (Part 6) fails, because those inputs can be guessed.
+
+### Inside other tools
+
+Hashes are building blocks for nearly everything later in this topic: HMAC (Part 7), password hashing (Part 6), digital signatures, which sign a hash of the data (Part 10), certificates (Part 12) and the TLS handshake (Part 13).
+
+## What hashing does not give you
+
+Three limits follow directly from "no key, and anyone can compute it".
+
+**No secrecy.** A hash is not encryption: there is no key and no way to decrypt. But it is not a safe hiding place either. Anyone can hash candidate inputs and compare, so a hash of anything guessable reveals the input. Part 3's email example showed this in four lines of PowerShell.
+
+**No authenticity, and integrity only against accidents.** Anyone who can change the data can also recompute its hash. A hash sent next to the data proves nothing about who sent it, and a deliberate attacker simply replaces both. Proving the data came from the right sender needs a secret key: an HMAC (Part 7) or a signature (Part 10).
+
+**Not for passwords.** SHA-256 is designed to be fast, and passwords are short and guessable. An attacker with a stolen table of SHA-256 password hashes can test billions of guesses per second on ordinary graphics cards, and identical passwords produce identical hashes, so cracking one cracks every account that uses it. Part 6 explains the fix: a unique salt per password and a deliberately slow algorithm.
+
+## Hands-on: hashing files and text
+
+### Get-FileHash
+
+`Get-FileHash` is a built-in PowerShell cmdlet that computes a file's hash. Its default algorithm is SHA-256, and it also accepts SHA1, SHA384, SHA512 and MD5 through `-Algorithm`.
+
+Create a small file and hash it:
+
+```powershell
+Set-Content -Path .\beach.txt -Value 'PhotoDrop test photo' -NoNewline
+Get-FileHash .\beach.txt | Format-List
+```
+
+```text
+Algorithm : SHA256
+Hash      : FA4ED82C2F380AB34656335566EA666F1C06E3BA47ED4D2ADBA093ACB0F37158
+Path      : C:\Users\you\beach.txt
+```
+
+Change one character (the last `o` to `O`) and hash again:
+
+```powershell
+Set-Content -Path .\beach.txt -Value 'PhotoDrop test photO' -NoNewline
+(Get-FileHash .\beach.txt).Hash
+```
+
+```text
+ECC260E0A08120DE726A555D56023B991942C72D076A92162079FA978B474E17
+```
+
+One character changed; the whole hash changed. Try the other sizes:
+
+```powershell
+(Get-FileHash .\beach.txt -Algorithm SHA1).Hash
+(Get-FileHash .\beach.txt -Algorithm SHA512).Hash
+```
+
+```text
+56ACA85F99D56570A819DBEBC8602B681AAD8A69
+C556536339D623176E3854DBF217F084D8F298B3366DFC1D9CE34D6C13A3C17D11AD12407CD40DDC87C10B61D4EE35D5B0A3CB2C6BF60A512A71D29B246FBAB6
+```
+
+40, 64 and 128 hex characters: 160, 256 and 512 bits.
+
+### Checking a download
+
+When a publisher lists a hash, compare it in one line. PowerShell's `-eq` ignores letter case for strings, so uppercase and lowercase hex compare correctly. Here the "published" value is the lowercase hash of the edited `beach.txt` from above; with a real download, paste the value from the publisher's HTTPS page:
+
+```powershell
+$published = 'ecc260e0a08120de726a555d56023b991942c72d076a92162079fa978b474e17'
+(Get-FileHash .\beach.txt).Hash -eq $published
+```
+
+```text
+True
+```
+
+Comparing by eye is error-prone; let the computer do it.
+
+### Hashing text
+
+`Get-FileHash` works on files and streams. For a string, call the .NET classes directly, converting the text to bytes first (Part 1). In **PowerShell 7**, the static `SHA256.HashData` method, added in .NET 5, does it in one call:
+
+```powershell
+# PowerShell 7
+$bytes = [Text.Encoding]::UTF8.GetBytes('hello')
+[Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes))
+```
+
+```text
+2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824
+```
+
+In **Windows PowerShell 5.1**, create a hasher object instead:
+
+```powershell
+# Windows PowerShell 5.1
+$sha   = [System.Security.Cryptography.SHA256]::Create()
+$bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes('hello'))
+[BitConverter]::ToString($bytes) -replace '-', ''
+```
+
+Same result. Now hash `Hello` and compare it with the avalanche example earlier in this part.
+
+### The same in C#
+
+```csharp
+using System.Security.Cryptography;
+using System.Text;
+
+byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes("hello"));   // .NET 5+
+string hex  = Convert.ToHexString(hash);                           // 64 hex characters
+
+// Hashing a file without loading it all into memory (.NET 7+):
+using FileStream file = File.OpenRead("beach.jpg");
+byte[] fileHash = SHA256.HashData(file);
+```
+
+`SHA512.HashData` and `SHA384.HashData` work the same way.
+
+### CyberChef
+
+In CyberChef (introduced in Part 2), search for the **SHA2** operation, drag it into the recipe and type in the input box. The operation has a size option: choose 256 to match the examples above, then try 512. Add **SHA1** in a second recipe to compare lengths. Changing a single character of the input shows the avalanche effect live.
+
+## Further reading
+
+- [Get-FileHash](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/get-filehash): the default algorithm, the accepted algorithms, and Microsoft's note on MD5 and SHA-1
+- [SHA256.HashData](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.sha256.hashdata): the one-call hashing methods in .NET 5 and later
+- [SHAttered](https://shattered.io/): the first practical SHA-1 collision, with the two colliding PDFs
+- [NIST retires SHA-1](https://www.nist.gov/news-events/news/2022/12/nist-retires-sha-1-cryptographic-algorithm): the retirement announcement and the 2030 deadline
+- [Overview of encryption, signatures, and hash algorithms in .NET](https://learn.microsoft.com/en-us/dotnet/standard/security/cryptographic-services): where hashes fit among the other primitives
+
+## Common questions
+
+**Can a hash be decrypted?**
+No. A hash is not encryption: there is no key and no way back. What *can* happen is guessing: an attacker hashes likely inputs and compares. Websites that claim to "decrypt" hashes are just looking them up in huge tables of precomputed hashes of common inputs.
+
+**If collisions must exist, how can SHA-256 be "collision resistant"?**
+Because existing is not the same as being findable. There are 2^256 possible outputs, and finding any two inputs that collide takes around 2^128 attempts even with the birthday trick. That is far beyond all the computing power on Earth. SHA-1 lost this property because researchers found shortcuts that made collisions findable.
+
+**Which should be used, SHA-256 or SHA-512?**
+Both are secure. SHA-256 is the common default and produces shorter values. SHA-512 is sometimes faster on 64-bit processors and gives a larger safety margin. Use whatever a protocol or library specifies; when it is your choice, SHA-256 is fine.
+
+**Is MD5 or SHA-1 ever acceptable?**
+Only where security does not matter, such as a quick check that a file copied correctly between your own disks, or where an old protocol requires it and something else provides the protection. Never use them to protect against deliberate tampering, for signatures, or for passwords.
+
+**Why not just hash passwords with SHA-256?**
+Because SHA-256 is fast and passwords are guessable. Attackers with a stolen database can try billions of guesses per second, and identical passwords give identical hashes. Password storage needs a unique salt for each password and a deliberately slow algorithm, which is the subject of Part 6.
+
+**Does hashing something twice make it more secure?**
+Not in any useful way. It does not add a secret, and the input is just as guessable. Password hashing algorithms do run a hash many thousands of times, but as part of a carefully designed scheme with a salt; doing it by hand is the kind of home-made crypto Part 3 warned against.
+
+**Why are hashes shown in uppercase in some tools and lowercase in others?**
+It is only presentation. Hex digits A to F mean the same whether upper or lower case. PowerShell's `Get-FileHash` and .NET's `Convert.ToHexString` use uppercase; many websites and Linux tools use lowercase. Compare case-insensitively.
+
+**Can two different files really never have the same SHA-256?**
+They can in theory, but nobody has ever found such a pair, and with current knowledge nobody can. For every practical purpose, the same SHA-256 means the same content. That is why Microsoft's documentation for `Get-FileHash` says that if two files have identical hash values, their contents are identical.

@@ -1,0 +1,450 @@
+---
+title: "Keys in real life: storage, rotation and key sets"
+date: 2026-12-05
+status: written
+minutes: 23
+order: 11
+lead: "Parts 4 to 10 produced secrets, symmetric keys and key pairs. This part is about what happens to them afterwards: where a key must never be written down, where it should live instead (user-secrets on a laptop, Azure Key Vault in production), how keys are rotated without downtime, and how a published key set with key ids lets anyone find the right public key."
+---
+
+Every earlier part ended with a key in a variable. Part 4 made a random secret, Part 7 used one for HMAC, Part 8 encrypted with an AES key, and Parts 9 and 10 generated a key pair and signed with the private half. In a demo, the key lives for a few seconds and disappears when PowerShell closes. A real application needs the same key tomorrow, on every server, after every restart and every deployment. So the key has to be **stored** somewhere.
+
+That is where most real-world cryptography failures happen. The algorithms in Parts 5 to 10 are rarely broken. What gets broken is the habit of pasting a key into the place that is most convenient at the time. This part covers where keys go wrong, where they belong, how they are replaced, and how other systems find the public half of a key pair.
+
+## What counts as a key here
+
+The word "key" is used loosely in practice. For this part, anything whose leak would let an attacker do something they should not counts:
+
+| Kind | Example from earlier parts | What an attacker could do with it |
+| --- | --- | --- |
+| Shared secret | the HMAC secret from Part 7 | create valid HMAC tags, so forge anything the secret protects |
+| Symmetric encryption key | the AES key from Part 8 | read every message encrypted with it, past and future |
+| Private key | the RSA or ECDSA private key from Parts 9 and 10 | sign anything as the key's owner |
+| Password inside a connection string | `Password=...` for a database | log in to the database directly |
+| API key | a key for a mail or payment service | call that service as the application, on its bill |
+
+A **public key** is not on the list. It is meant to be shared, which is the whole point of Part 9. The rest of this part is about everything else.
+
+A useful habit is to ask, for each secret, "what is the **blast radius** if this leaks?" A key that signs tokens for every PhotoDrop user has a huge blast radius. A key that only decrypts one test file has a small one. The bigger the blast radius, the more care the storage deserves.
+
+## Where keys must not live
+
+### In source code
+
+The most common mistake is the simplest:
+
+```csharp
+// Do not do this
+private const string TokenSigningSecret = "s3cr3t-photodrop-key-2026";
+```
+
+The problem is not the file; it is **source control**. The moment this line is committed to Git, the secret is in the repository's history. Deleting the line in the next commit removes it from the current version only. Every clone, every fork, every backup and every build server that ever fetched the repository still has the old commit, and `git log -p` shows it to anyone who looks.
+
+If the repository is public, the exposure is immediate. Automated scanners watch public repositories for strings that look like keys and try them within minutes. GitHub runs its own **secret scanning** for well-known key formats and warns the owner, but that is a safety net, not a plan.
+
+### In appsettings.json, committed to Git
+
+ASP.NET Core reads configuration from `appsettings.json`, so it is tempting to put the secret there:
+
+```json
+{
+  "Tokens": {
+    "SigningSecret": "s3cr3t-photodrop-key-2026"
+  },
+  "ConnectionStrings": {
+    "Photos": "Server=tcp:photodrop-sql.example;Database=photos;User Id=app;Password=Hunter2!"
+  }
+}
+```
+
+This is the same mistake in a different file. `appsettings.json` is committed with the project, so the secret ends up in Git history exactly like a constant in code. The file is fine for settings that are not secret (log levels, feature switches, the name of the database server). Secret values belong somewhere else, and the next sections show where.
+
+### In logs
+
+Logs are copied widely: to log files, to a monitoring service, into support tickets, onto the screens of whoever is debugging. Secrets reach logs in a few predictable ways:
+
+- **Logging configuration at startup**, "for debugging", including the connection string.
+- **Logging whole HTTP requests**, including the `Authorization` header that carries a token or API key.
+- **Exception messages** that include the failing connection string or URL with a key in its query string.
+
+Once a secret is in a log, everyone with access to the logs has it, and log retention can be months. Logging libraries can redact known fields, but the safer rule is never to pass a secret into a log call in the first place.
+
+### Anywhere the client can see
+
+Anything shipped to a browser or a mobile app is readable by its user. JavaScript bundles can be opened in Edge DevTools; mobile apps can be unpacked. A secret placed in front-end code is not a secret. This matters especially for HS256 tokens in Part 15: the signing secret must stay on the server.
+
+### And the human channels
+
+Chat messages, emails, wiki pages, screenshots and tickets all end up searchable and long-lived. If a secret has to be shared between people, it should be shared through a secrets tool, not pasted into a conversation.
+
+<Callout label="Watch out">If a secret has ever been committed, logged or pasted somewhere public, treat it as leaked. Rewriting Git history or deleting the log does not un-leak it. The only fix is to replace the secret (rotation, below) and then clean up.</Callout>
+
+## Where keys live instead: configuration from outside the code
+
+The fix for all of the above is the same idea: **the code says which secret it needs by name; the value is supplied from outside**, by the environment the code runs in.
+
+ASP.NET Core is built for this. Its configuration system reads from several **providers**, in order, and a later provider overrides an earlier one for the same key name:
+
+```text
+1. appsettings.json                     (committed; no secrets)
+2. appsettings.{Environment}.json       (committed; no secrets)
+3. User secrets                         (only when Environment = Development)
+4. Environment variables
+5. Command-line arguments
+```
+
+The code reads a value the same way regardless of where it came from:
+
+```csharp
+var builder = WebApplication.CreateBuilder(args);
+string signingSecret = builder.Configuration["Tokens:SigningSecret"]
+    ?? throw new InvalidOperationException("Tokens:SigningSecret is not configured.");
+```
+
+The colon in `Tokens:SigningSecret` is the configuration system's way of writing nested names. `appsettings.json` can then hold the shape without the value, or leave the key out entirely.
+
+### Environment variables
+
+An **environment variable** is a name and value that the operating system hands to every process it starts. ASP.NET Core reads them automatically. Because colons are not allowed in variable names on every platform, a double underscore stands in for the colon:
+
+```powershell
+$env:Tokens__SigningSecret = 'value-for-this-shell-only'
+dotnet run
+```
+
+That variable exists only in this PowerShell window and the processes it starts. In Azure App Service, the **Environment variables** page of the app (under **Settings**) sets the same kind of value for the running app, so `Tokens__SigningSecret` set there reaches `builder.Configuration["Tokens:SigningSecret"]`.
+
+Environment variables keep secrets out of Git, but they are plain text to anyone who can inspect the process or the server's configuration. They are a step up, not the end of the road.
+
+### User secrets, for development
+
+On a developer's own machine, the **Secret Manager** tool (run as `dotnet user-secrets`) is the standard place for development secrets. It stores them in a JSON file **in the user profile, outside the project folder**, so they cannot be committed by accident.
+
+From the project folder:
+
+```powershell
+dotnet user-secrets init
+dotnet user-secrets set "Tokens:SigningSecret" "dev-only-secret-not-used-anywhere-else"
+dotnet user-secrets list
+```
+
+```text
+Set UserSecretsId to '3f1c9a52-7d0e-4b8a-9b61-2a5e7c4d1f08' for MSBuild project 'C:\src\PhotoDrop.Api\PhotoDrop.Api.csproj'.
+Successfully saved Tokens:SigningSecret to the secret store.
+Tokens:SigningSecret = dev-only-secret-not-used-anywhere-else
+```
+
+`init` adds a `UserSecretsId` element to the project file. That id is not secret; it only names the folder where the values are kept:
+
+```text
+%APPDATA%\Microsoft\UserSecrets\3f1c9a52-7d0e-4b8a-9b61-2a5e7c4d1f08\secrets.json
+```
+
+In Visual Studio, right-clicking the project and choosing **Manage User Secrets** opens the same file.
+
+When the app runs with the environment set to `Development` (the default for `dotnet run` from a new template), `WebApplication.CreateBuilder` adds user secrets as a configuration provider automatically, and the code above finds the value.
+
+Two limits matter. The file is **not encrypted**; it is just kept out of the repository. And it is for **development only**: production secrets should never be on a developer laptop, and development secrets should never be used in production.
+
+## Azure Key Vault: where production keys live
+
+**Azure Key Vault** is Azure's service for storing secrets, keys and certificates. A vault is a resource with its own address, such as `https://photodrop-kv.vault.azure.net/`. Access is controlled by Microsoft Entra ID and Azure role assignments, every access can be logged, and deleted items are kept for a recovery period (soft delete) instead of vanishing at once.
+
+Key Vault stores three kinds of **objects**, and the difference between them is the most important thing to understand about it.
+
+| Object | What it holds | What the application can do |
+| --- | --- | --- |
+| **Secret** | Any value up to a size limit: a password, a connection string, an HMAC secret | Read the value back, in full |
+| **Key** | A cryptographic key: RSA, elliptic curve, or (in Managed HSM) symmetric | Ask Key Vault to **use** it: sign, verify, encrypt, decrypt, wrap. The private part **cannot be read out** |
+| **Certificate** | An X.509 certificate (Part 12) plus its key pair, with renewal settings | Read the public certificate; use the key through Key Vault; optionally download the full certificate if marked exportable |
+
+### Secrets: stored values
+
+A secret is the simple case. The application, once authorized, reads the value and uses it in memory. That is right for things that have to be presented as-is to someone else: a database password, an API key for a third-party service, or an HMAC secret the app must hold to compute HMAC itself.
+
+With the Azure CLI (`az`, Microsoft's cross-platform command-line tool for Azure):
+
+```powershell
+az keyvault secret set --vault-name photodrop-kv --name Tokens--SigningSecret --value "a-long-random-value"
+az keyvault secret show --vault-name photodrop-kv --name Tokens--SigningSecret --query value -o tsv
+```
+
+Each `set` creates a new **version** of the secret. The old versions stay available by their version id until disabled or deleted, which is what makes rotation possible later.
+
+Secret names may contain letters, digits and dashes but not colons, so the .NET Key Vault configuration provider treats `--` in a secret name as the `:` separator. `Tokens--SigningSecret` in the vault becomes `Tokens:SigningSecret` in configuration.
+
+### Keys: the app never sees the private key
+
+A key object is different in kind. When Key Vault creates an RSA or EC key, the private part stays inside Key Vault. There is no "show me the private key" operation for a non-exportable key. Instead, the application sends data **to** the key and gets a result back.
+
+For signing, recall from Part 10 that a signature is computed over a **hash** of the message. Key Vault's sign operation takes that hash (called the **digest**) and returns the signature:
+
+```text
+ PhotoDrop API                                   Azure Key Vault
+ -------------                                   ---------------
+ 1. Build the data to sign
+ 2. SHA-256 it (Part 5)  -> 32-byte digest
+ 3. "Sign this digest with key 'token-signing',
+     algorithm RS256"          ---------------->
+                                                 4. Uses the private key,
+                                                    which never leaves
+                               <----------------  5. Returns the signature
+ 6. Attach the signature to the data
+```
+
+The Azure CLI shows the same operation:
+
+```powershell
+az keyvault key create --vault-name photodrop-kv --name token-signing --kty RSA --size 2048
+az keyvault key sign --vault-name photodrop-kv --name token-signing --algorithm RS256 --digest "rsBwZF/lPuOzdjBZN2E08FjMM3JHyXit0Xi2zN+wAZ8="
+```
+
+The `--digest` value is the 32-byte SHA-256 hash, written in Base64 (Part 2). The response contains the signature, and anyone with the public key can verify it exactly as in Part 10. `az keyvault key download` fetches only the **public** part, which can be published freely.
+
+Why go to this trouble? Because if the private key never exists in the application's memory, an attacker who fully compromises the application server still cannot copy it. They could ask Key Vault to sign things while they control the server, and that is bad, but the moment their access is removed, so is their power. A copied private key, by contrast, works forever, from anywhere.
+
+### Software keys and HSM-protected keys
+
+Key Vault offers two levels of protection for key objects:
+
+- **Software-protected** keys are protected by Key Vault's own software and encryption at rest.
+- **HSM-protected** keys live inside a **hardware security module** (HSM): a dedicated, tamper-resistant device designed so that keys can be used inside it but never extracted in plain form. In the CLI, `--kty RSA-HSM` or `--protection hsm` asks for one.
+
+HSM-protected keys are available in the Premium tier of Key Vault and in **Azure Key Vault Managed HSM**, a separate single-tenant offering for organizations with strict compliance requirements. For learning purposes, the important idea is the same for both levels: the application uses the key through Key Vault and does not hold it.
+
+### Certificates: a key plus a name, with renewal
+
+A certificate object combines a key pair with an X.509 certificate that binds a name to the public key (Part 12 explains certificates in full). When a certificate is created in Key Vault, Key Vault also creates an addressable **key** and **secret** with the same name: the key is used for signing operations, and the secret is how the full certificate (with private key, if exportable) can be retrieved. Key Vault can also renew certificates automatically with supported certificate authorities, and services such as App Service can import certificates straight from a vault.
+
+### The portal view
+
+In the Azure portal, a key vault's left-hand menu has **Objects**, with **Keys**, **Secrets** and **Certificates** pages. Opening an item shows its **versions**, each with its own id, enabled flag, activation date and expiry date. The **Access control (IAM)** page holds role assignments such as **Key Vault Secrets User** (read secret values) and **Key Vault Crypto User** (use keys for crypto operations).
+
+## Reaching Key Vault without a password
+
+There is an obvious catch. The application needs to authenticate to Key Vault, and if that needed a password, the password would be one more secret to store, which is the problem Key Vault was meant to solve.
+
+Azure answers this with **managed identities**. A managed identity is an identity in Microsoft Entra ID that Azure attaches to a resource such as an App Service app or a virtual machine. Azure itself handles the credentials behind it and never shows them to anyone. Code running on that resource asks the local Azure platform for a token, and Azure issues one for the identity. The vault's role assignments then say what that identity may do. In .NET, the `Azure.Identity` library's `DefaultAzureCredential` tries a managed identity when running in Azure and the developer's own sign-in (Visual Studio or `az login`) when running locally, so the same code works in both places:
+
+```csharp
+builder.Configuration.AddAzureKeyVault(
+    new Uri("https://photodrop-kv.vault.azure.net/"),
+    new DefaultAzureCredential());
+```
+
+(The `AddAzureKeyVault` extension comes from the `Azure.Extensions.AspNetCore.Configuration.Secrets` package.) With that line, every secret in the vault appears in configuration, and the application holds no password at all. The Azure Identity topic covers how these tokens are issued and how to grant the roles.
+
+## Rotation: replacing keys on purpose
+
+**Rotation** means replacing a key with a new one and retiring the old one. There are several reasons to do it routinely, not only after an incident:
+
+- **A leak may have happened without anyone noticing.** Regular rotation puts an upper limit on how long a quietly stolen key stays useful.
+- **People and systems change.** Someone who once had access leaves; a server that once held the key is decommissioned.
+- **Less data under one key.** The less material protected by a single key, the less is exposed if that key is ever broken or leaked.
+- **Practice.** An organization that rotates every few months knows its rotation works. One that has never rotated discovers the gaps during an emergency.
+
+### The overlap trick
+
+The hard part of rotation is that keys are used in two places, for example a signer and many verifiers, and they cannot all switch at the same instant. The answer is to **overlap**: for a while, both the old and new keys are accepted.
+
+For a **signing key pair**, such as the one an identity provider uses to sign tokens:
+
+```text
+time  ------------------------------------------------------------------->
+
+old key:  [ signs ]................[ verifies only ]......| retired
+new key:            [ published ]  [ signs ................................
+
+          1          2              3                     4
+1. Only the old key exists. It signs; verifiers know its public key.
+2. A new key pair is created. Its PUBLIC key is published next to the old one.
+   Nothing is signed with it yet. Verifiers fetch the list and now know both.
+3. The signer switches to the new private key. New tokens verify with the new
+   public key; tokens signed earlier still verify with the old one.
+4. Once every token signed with the old key has expired, the old public key
+   is removed from the list.
+```
+
+For a **shared secret**, such as an HMAC secret held by both sides, the same idea applies with one wrinkle: whoever verifies must try both the old and new secret during the overlap, then drop the old one.
+
+### Rotation in Key Vault
+
+Because Key Vault keeps versions, rotation is "create a new version, move consumers to it, disable the old one". For keys, `az keyvault key rotate` creates a new version, and a **rotation policy** can do it on a schedule. For secrets, each `az keyvault secret set` makes a new version, an expiry date can be set on each version, and Key Vault can publish events (through Azure Event Grid) when a secret is close to expiring, so an automated job or a person can act.
+
+## Key ids and key sets: how verifiers find the right public key
+
+Overlap creates a practical question. If a verifier knows two public keys, which one should it use for a given token? Trying each in turn would work but is wasteful, and with many keys it gets silly.
+
+The answer is a **key id**, usually written **`kid`**: a short name for each key. The signer writes the `kid` of the key it used next to the signature. In a JWT, it goes in the header, as the JWT topic shows:
+
+```json
+{ "alg": "RS256", "typ": "JWT", "kid": "Xqtg30yHerhLh5UO88-4NMblzWA" }
+```
+
+The verifier looks up that `kid` in its list of public keys and uses that one.
+
+### JSON Web Key and JSON Web Key Set
+
+The list itself has a standard format. A **JSON Web Key** (JWK, defined in RFC 7517) is a public (or private) key written as JSON. A **JSON Web Key Set** (JWKS) is simply a JSON object with a `keys` array of JWKs. Identity providers publish their JWKS at a public URL so that anyone can fetch the current public keys.
+
+Microsoft Entra ID publishes its signing keys at:
+
+```text
+https://login.microsoftonline.com/common/discovery/v2.0/keys
+```
+
+That address is not something a verifier has to hard-code. Entra also publishes a **discovery document** (at `https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration`), a JSON file listing its endpoints, and the `jwks_uri` field in it points to the keys. The OpenID Connect topic covers discovery properly.
+
+### Hands-on: fetch Entra's public keys
+
+`Invoke-RestMethod` sends an HTTP request and, when the response is JSON, turns it into PowerShell objects:
+
+```powershell
+$jwks = Invoke-RestMethod https://login.microsoftonline.com/common/discovery/v2.0/keys
+$jwks.keys.Count
+$jwks.keys | Format-Table kid, kty, use, issuer -AutoSize
+```
+
+```text
+7
+
+kid                         kty use issuer
+---                         --- --- ------
+Xqtg30yHerhLh5UO88-4NMblzWA RSA sig https://login.microsoftonline.com/{tenantid}/v2.0
+xH9DJH3N086Ags8JL6IQzeQh1p8 RSA sig https://login.microsoftonline.com/{tenantid}/v2.0
+i65MunI1gao7pz6iN-vOMXkb6HM RSA sig https://login.microsoftonline.com/{tenantid}/v2.0
+...
+```
+
+The number of keys and their ids change over time; that is rotation, happening in public. Microsoft's documentation says these keys roll over periodically, possibly at short notice in an emergency, and that applications must handle it automatically rather than hard-coding a key.
+
+Now look at one key in full:
+
+```powershell
+$key = $jwks.keys[0]
+$key | Format-List kty, use, kid, x5t, e
+$key.n.Length
+$key.x5c[0].Substring(0, 40) + '...'
+```
+
+```text
+kty : RSA
+use : sig
+kid : Xqtg30yHerhLh5UO88-4NMblzWA
+x5t : Xqtg30yHerhLh5UO88-4NMblzWA
+e   : AQAB
+
+342
+MIIC/jCCAeagAwIBAgIJAJAlveq3tNs2MA0GCSqG...
+```
+
+Each field, connected to earlier parts:
+
+| Field | Meaning |
+| --- | --- |
+| `kty` | **Key type**: `RSA` here. Elliptic-curve keys say `EC` and carry `crv`, `x` and `y` instead of `n` and `e`. |
+| `use` | What the key is for: `sig` for signatures, `enc` for encryption. |
+| `kid` | The key id that tokens put in their header. |
+| `n` | The RSA **modulus**, one of the two numbers that make up an RSA public key (Part 9), written in Base64URL (Part 2). 342 characters of Base64URL is 256 bytes, which is 2,048 bits: a 2048-bit RSA key. |
+| `e` | The RSA **public exponent**. `AQAB` is Base64URL for the bytes `01 00 01`, the number 65,537, which nearly every RSA key uses. |
+| `x5c` | An X.509 **certificate chain** containing this public key, as an array of certificates in standard Base64 (not Base64URL). Part 12 explains certificates. |
+| `x5t` | The certificate's **thumbprint**: a SHA-1 hash of the certificate (Part 5), in Base64URL. Here it equals the `kid`, which is how Entra chooses its key ids. |
+| `issuer` | An Entra-specific addition (not part of the JWK standard) saying which token issuers may use this key. |
+
+As a preview of Part 12, the certificate inside `x5c` can be decoded with .NET's `X509Certificate2` class:
+
+```powershell
+$cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+    [Convert]::FromBase64String($key.x5c[0]))
+$cert | Format-List Subject, Issuer, NotAfter, Thumbprint
+```
+
+```text
+Subject    : CN=accounts.accesscontrol.windows.net
+Issuer     : CN=accounts.accesscontrol.windows.net
+NotAfter   : 2031-10-21 9:02:45 AM
+Thumbprint : 5EAB60DF4C877AB84B87950EF3CFB834C6E5CD60
+```
+
+The thumbprint in hexadecimal, `5EAB60DF...`, is the same 20 bytes as `Xqtg30yH...` in Base64URL. Two encodings, one value, exactly as Part 1 described.
+
+### How a verifier uses the set
+
+A well-behaved verifier, such as ASP.NET Core's JWT bearer handler, does roughly this:
+
+1. Downloads the JWKS once at startup and **caches** it.
+2. For each incoming token, reads the `kid` from the header and picks the matching key from the cache.
+3. If the `kid` is unknown, refreshes the JWKS (but not more often than every few minutes, so a flood of junk tokens cannot make it hammer the identity provider).
+4. Refreshes in the background periodically anyway.
+
+Combined with the overlap trick, this makes rotation invisible: a new public key appears in the set before any token uses it, and the old one disappears only after its last token has expired.
+
+## When a key leaks: revocation
+
+Rotation on a schedule is calm. Rotation after a leak is the same steps, done quickly and in a slightly different order, because the old key must stop working **now**:
+
+1. **Create the replacement** key or secret (a new Key Vault version).
+2. **Switch the signers or users** to the new key and deploy.
+3. **Revoke the old one** right away rather than waiting for the overlap: disable the Key Vault version, remove the public key from the JWKS, or revoke the credential at the third-party service. Anything signed or encrypted with the leaked key should now be treated as untrustworthy. For signed tokens this means users signed in with old tokens get signed out, which is the right trade.
+4. **Find out how it leaked** and close that path (the commit, the log statement, the misconfigured storage).
+5. **Clean up** the leaked copy where possible: rewrite Git history, purge logs. This step comes last because it does not undo the leak, it only reduces future exposure.
+
+For certificates there is a formal revocation system, covered in Part 12. For JWKS-based token signing, "revocation" is simply removing the public key from the set: once verifiers refresh, every token signed with it fails.
+
+## Hands-on summary
+
+The tools from this part, in one place:
+
+```powershell
+# Development secrets, outside the project folder
+dotnet user-secrets init
+dotnet user-secrets set "Tokens:SigningSecret" "dev-only-value"
+dotnet user-secrets list
+
+# Production secrets and keys in Key Vault (needs az login and the right roles)
+az keyvault secret set  --vault-name photodrop-kv --name Tokens--SigningSecret --value "..."
+az keyvault secret show --vault-name photodrop-kv --name Tokens--SigningSecret --query value -o tsv
+az keyvault key create  --vault-name photodrop-kv --name token-signing --kty RSA --size 2048
+az keyvault key list-versions --vault-name photodrop-kv --name token-signing -o table
+
+# A real published key set
+$jwks = Invoke-RestMethod https://login.microsoftonline.com/common/discovery/v2.0/keys
+$jwks.keys | Format-Table kid, kty, use
+```
+
+In the Azure portal, open a key vault and look at **Objects** (Keys, Secrets, Certificates) and the versions of each object.
+
+## Further reading
+
+- [Safe storage of app secrets in development in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/app-secrets) (Microsoft Learn)
+- [Azure Key Vault keys, secrets and certificates overview](https://learn.microsoft.com/en-us/azure/key-vault/general/about-keys-secrets-certificates) (Microsoft Learn)
+- [az keyvault key command reference](https://learn.microsoft.com/en-us/cli/azure/keyvault/key) (Microsoft Learn)
+- [Managed identities for Azure resources](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/overview) (Microsoft Learn)
+- [Signing key rollover in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/signing-key-rollover) (Microsoft Learn)
+- [RFC 7517: JSON Web Key (JWK)](https://datatracker.ietf.org/doc/html/rfc7517)
+
+## Common questions
+
+**If appsettings.json is a bad place for secrets, is appsettings.Development.json fine?**
+No, for the same reason: it is committed with the project. The `Development` in the name only controls when the file is loaded, not whether it is shared. Use user secrets for values on a developer machine, and keep both JSON files free of anything secret.
+
+**Are user secrets encrypted?**
+No. They are stored as plain JSON in the user profile. Their only job is to keep development values out of the project folder and therefore out of Git. That is why they are for development only, with development-only values.
+
+**Should a connection string be a Key Vault secret?**
+If it contains a password, yes, or better, remove the password altogether. Azure SQL, Storage and many other services accept Microsoft Entra authentication, so the app's managed identity can connect with no password in the connection string at all. A connection string with no secret in it can live in ordinary configuration.
+
+**Why can't the private key of a Key Vault key be downloaded?**
+Because that is the feature. A non-exportable key is designed so that it can be used through Key Vault but never copied out. If an application server is compromised, the attacker cannot take the key with them. If a scenario really needs a portable private key, a certificate marked exportable, or a secret, is the right object type, with the risks that come with it.
+
+**How often should keys be rotated?**
+There is no single right number; it depends on the key's blast radius and any compliance rules that apply. Many teams rotate secrets and signing keys every few months and always after any suspected leak. The more important property is that rotation is automated and tested, so the interval can be shortened at any time without an outage.
+
+**Why does the JWKS contain several keys if only one signs at a time?**
+Because of overlap. During rotation, the next key is published before it is used, and the previous key stays until its last tokens expire. Some providers also use different keys for different purposes or clouds. A verifier should accept any key in the set, chosen by `kid`, and never assume the first key is the current one.
+
+**Is it safe that the JWKS URL is public?**
+Yes. A JWKS contains only public keys, which by design cannot create signatures (Part 9). Publishing them is what lets any API verify tokens without a shared secret. What matters is that the verifier fetches the set from the right issuer, over HTTPS, so nobody can substitute their own keys.
+
+**What is the difference between `kid` and `x5t`?**
+`kid` is a free-form name the key's owner chooses so verifiers can find the key. `x5t` has a fixed meaning: the SHA-1 thumbprint of the key's certificate. Entra happens to use the thumbprint as the `kid`, so the two match there, but other providers use GUIDs or other strings as `kid`. Verifiers should match on `kid`.

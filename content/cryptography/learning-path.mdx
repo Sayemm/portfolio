@@ -1,0 +1,105 @@
+---
+title: "Learning path: cryptography for developers"
+date: 2026-12-05
+status: written
+minutes: 9
+order: 0
+lead: "The ordered path through the cryptography a working developer actually meets: bytes and encodings, randomness, hashes, HMAC, encryption, key pairs, signatures, certificates, TLS and finally a JWT assembled by hand. Every part is tied to three goals (keep it secret, prove it unchanged, prove who sent it), so each new tool has an obvious place to go."
+---
+
+This is the map for learning cryptography as a developer, not as a mathematician. Nothing here asks you to invent an algorithm or prove a theorem. The aim is narrower and more useful: to know what each building block does, which problem it solves, which problem it does **not** solve, and how to use the .NET version of it correctly.
+
+Words such as "encoded", "hashed", "encrypted", "signed" and "token" are easy to use loosely. Mixing them up is one of the most common sources of security bugs: a password "protected" with Base64, a token "secured" with a plain hash, a payload assumed private because it looks like noise. So each word is built from zero, and each part ends with the questions a beginner usually asks at that point, answered properly.
+
+The same two rules as every series in this notebook apply. **No forward references**: no part leans on a term an earlier part has not built. And **no permanent black boxes**: when a part says "the library does X", a later part opens X at least once.
+
+## Read this first
+
+This topic assumes you have read **HTTP and the Web**, or already know the material in it: requests and responses, headers, cookies, the `Authorization` header and what HTTPS looks like from the outside. Part 11 of that topic, "HTTPS from the outside", deliberately treats TLS as a black box: the padlock appears, the traffic is protected, and the details wait. This topic opens that box. By Part 13 here, every step of the TLS handshake uses a tool you have already built.
+
+No mathematics beyond counting in binary is needed. Part 1 covers that too.
+
+## The spine: three goals
+
+Almost everything in practical cryptography serves one of three goals:
+
+| Goal | The question it answers | PhotoDrop example |
+| --- | --- | --- |
+| **Confidentiality** | Can anyone else read this? | A photo in a private album must not be readable by other users or by someone watching the network |
+| **Integrity** | Has this been changed? | An uploaded photo must arrive exactly as it left the phone, not altered on the way |
+| **Authenticity** | Did this really come from who it claims? | An email saying "from PhotoDrop: reset your password" must be provably from PhotoDrop |
+
+Part 3 explains the three goals properly, and builds a table: one row per goal, one column per tool. The parts after it fill in that table one tool at a time. When a new tool appears, the first question is always "which goal does this reach, and which does it not?"
+
+## The running example: PhotoDrop
+
+PhotoDrop is a fictional photo-upload service used across this notebook. Users sign in, create albums and upload photos. It has a web app at `photodrop.example` and an API at `api.photodrop.example`.
+
+PhotoDrop needs nearly every tool in this topic. It stores passwords, so it needs password hashing. It emails reset links, so it needs unguessable random tokens. It checks that uploads arrived intact, so it needs hashes. It issues sign-in tokens, so it needs HMAC or signatures. It keeps private photos in storage, so it needs encryption and somewhere safe to keep the keys. And it serves everything over HTTPS, so it needs certificates.
+
+<Diagram title="How the pieces build on each other">
+  <DiagramRow>
+    <DiagramNode title="Foundations" sub="Parts 1-4" items="bytes, Base64, the three goals, randomness" />
+    <DiagramArrow label="feed" />
+    <DiagramNode title="Integrity tools" sub="Parts 5-7" items="SHA hashes, password hashing, HMAC" />
+    <DiagramArrow label="then" />
+    <DiagramNode title="Secrecy and identity" sub="Parts 8-13" items="AES, key pairs, signatures, keys, certificates, TLS" />
+    <DiagramArrow label="assemble" />
+    <DiagramNode title="A JWT" sub="Parts 14-15" items="built by hand, then used in an app" />
+  </DiagramRow>
+</Diagram>
+
+## The parts
+
+**Part 1: Bytes, text and encoding.** What a bit and a byte are, why developers write bytes in hexadecimal, and how text becomes numbers: ASCII, Unicode code points and UTF-8, including why "é" takes two bytes. Then the distinction the whole topic depends on: encoding, encryption and hashing are three different things. Finally, why raw bytes cannot travel safely through systems built for text, such as JSON strings, HTTP headers and email.
+
+**Part 2: Base64 and Base64URL.** The 64-character alphabet and the trick of turning 3 bytes into 4 characters, worked by hand. Padding with `=` and why it exists, why Base64 makes data a third bigger rather than faster, the URL-safe variant that JWTs use, and the most important fact: anyone can decode Base64, so it hides nothing.
+
+**Part 3: The three goals: secret, unchanged, from the right sender.** Confidentiality, integrity and authenticity, each shown with a PhotoDrop scenario, plus non-repudiation in a line. The table of goals and tools that the rest of the topic fills in, why "it's encoded" and "it's hashed" do not answer "is it secret?", Kerckhoffs's principle (the secret is the key, not the algorithm) and why you should not invent your own cryptography.
+
+**Part 4: Randomness, and how to make a secret token.** Why predictable numbers break security, `System.Random` versus `RandomNumberGenerator`, entropy in plain words, why 128 or 256 bits is enough, how to generate a token with a recognisable prefix, and why a GUID is not a secret.
+
+**Part 5: Hashing: SHA-1, SHA-256 and SHA-512.** What a hash function is and the properties that make it useful: deterministic, fast, one-way, the avalanche effect and collision resistance. Why SHA-1 is retired, where hashes are used every day (downloads, Git, deduplication, storing a fingerprint of a token) and what a hash does not give you.
+
+**Part 6: Hashing passwords.** Why a plain SHA-256 of a password is not enough, what a salt is, why password hashes are deliberately slow (PBKDF2, bcrypt, Argon2), and how ASP.NET Core Identity's password hasher stores and checks passwords.
+
+**Part 7: HMAC: a hash with a secret.** Combining a message with a secret key to produce a code that only key holders can make or check. HMAC-SHA256 step by step, where it is used (webhooks, signed URLs, tokens), and why the comparison must take the same time whether the codes match or not.
+
+**Part 8: Symmetric encryption.** Encryption with one shared key, using AES. What a nonce is and why reusing one is a disaster, and why modern code uses **authenticated** encryption (AES-GCM), which keeps data secret and detects tampering at the same time.
+
+**Part 9: Key pairs: public and private keys.** The idea of two linked keys, one shared openly and one kept secret. The two different things a key pair can do, encrypting and signing, and why they are easy to confuse.
+
+**Part 10: Digital signatures.** Signing with a private key and checking with a public key, using RSA and ECDSA. How a signature differs from an HMAC, and why it matters when many parties need to check but only one should be able to sign.
+
+**Part 11: Keys in real life: storage, rotation and key sets.** Where keys live (Azure Key Vault rather than configuration files), why keys are rotated, how a key id lets old and new keys work side by side, and the JSON Web Key Set format used to publish public keys.
+
+**Part 12: Certificates and the chain of trust.** How a browser knows a public key really belongs to `photodrop.example`: certificates, certificate authorities, the chain from a site's certificate up to a trusted root, and the certificate stores on your own machine.
+
+**Part 13: Inside the TLS handshake.** HTTPS opened up. Every step of the handshake, from the first message to encrypted traffic, explained with the tools of the earlier parts: key exchange, certificates, signatures and symmetric encryption.
+
+**Part 14: A JWT built from these pieces.** A JSON Web Token assembled by hand from a JSON header, a JSON payload, Base64URL and HMAC-SHA256, then checked by hand. Nothing in it is new: it is Parts 2, 5 and 7 glued together with dots.
+
+**Part 15: The JWT flow in an app, and its limits.** How an app issues a JWT at sign-in and checks it on each request, what a JWT cannot do (it cannot easily be cancelled, and it is readable by anyone), and the questions that lead into the separate **JWT** and **OAuth** topics.
+
+## Tools used across the topic
+
+Each part introduces its tools properly when they first appear. This is the full kit, so nothing is a surprise.
+
+| Tool | What it is | Why it is here |
+| --- | --- | --- |
+| **PowerShell and .NET classes** | PowerShell can call any .NET class directly, such as `[System.Text.Encoding]` or `[System.Security.Cryptography.SHA256]` | Every concept can be tried in one line, with the same classes your C# code uses |
+| **CyberChef** | A free browser tool from GCHQ, the UK's signals intelligence agency, for encoding, decoding, hashing and more, by chaining "recipes" | Seeing each step visually. It runs entirely in the browser, and can be downloaded to run offline: use the offline copy for anything real or secret |
+| **jwt.ms** | Microsoft's token decoder, which runs in the browser | Reading the header and payload of a token (Parts 14-15) |
+| **`Get-FileHash`** | A PowerShell cmdlet that computes a file's hash, SHA-256 by default | Checking downloads and understanding integrity (Part 5) |
+| **`certmgr.msc`** | The Windows certificate manager for your user account | Looking at the trusted root certificates on your machine (Part 12) |
+| **`dotnet dev-certs`** | A .NET SDK command that creates and trusts a local HTTPS certificate | Understanding why `https://localhost` works in development (Parts 12-13) |
+| **Wireshark** | A free network capture tool that shows every packet | Watching a real TLS handshake (Part 13) |
+| **Azure Key Vault** | Azure's managed service for storing secrets, keys and certificates | Where real keys live, and how rotation works (Part 11) |
+
+Two PowerShell versions exist on Windows. **Windows PowerShell 5.1** is built in and runs on the older .NET Framework. **PowerShell 7** (the `pwsh` command) is a separate free install that runs on modern .NET. A few of the newer .NET helpers used in this topic, such as `[Convert]::ToHexString`, exist only in PowerShell 7. Each part says when that matters and shows a 5.1 alternative.
+
+<Callout label="Watch out">Online tools are convenient for learning, but anything you paste into a website could be logged. Practise with made-up values. For real tokens, keys or passwords, use a tool that runs locally: PowerShell, or an offline copy of CyberChef.</Callout>
+
+## Where this leads
+
+This is the third and last topic of the foundations phase, after Networking and HTTP and the Web. The next phase builds directly on it: the **JWT** topic goes deeper into claims, validation, RS256 and key sets, and the **OAuth** and **OpenID Connect** topics explain how tokens are issued in the first place. Every one of those assumes the vocabulary built here.

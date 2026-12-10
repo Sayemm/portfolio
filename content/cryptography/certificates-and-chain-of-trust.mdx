@@ -1,0 +1,319 @@
+---
+title: "Certificates and the chain of trust"
+date: 2026-12-05
+status: written
+minutes: 19
+order: 12
+lead: "A public key can check a signature, but it cannot say whose key it is. Certificates solve that: a trusted third party signs a statement binding a name to a public key. This part takes an X.509 certificate apart field by field, follows a real chain from a website up to a root that Windows already trusts, and explains expiry, revocation, development certificates and where the private key lives."
+---
+
+Part 10 ended on a strong promise: if a signature verifies with a public key, the message was signed by whoever holds the matching private key, and it was not changed. That promise has a gap, and it is a big one. **Whose public key is it?**
+
+Picture the PhotoDrop web app connecting to `api.photodrop.example`. The server sends its public key and signs something with the private key. The browser verifies the signature. Fine. But an attacker sitting on the network between them (on a café Wi-Fi network, say) could intercept the connection, send **their own** public key, and sign with **their own** private key. The signature verifies perfectly. The browser has proved that it is talking to *somebody* with a key pair, which is no proof at all.
+
+What is missing is a trustworthy link between a **name** (`api.photodrop.example`) and a **public key**. A certificate is that link.
+
+## The idea: a signed statement about a key
+
+A passport is a good comparison. A passport binds a name to a photo, and you believe it not because the holder says so but because a government you trust issued it, with security features that are hard to forge. Border officers do not know every traveller; they know what a genuine passport looks like.
+
+A **certificate** binds a name to a public key, and is believable because a **certificate authority** (CA) signed it. A CA is an organization whose job is to check that whoever asks for a certificate really controls the name, and then sign a statement saying so. Browsers and operating systems do not know every website's key; they know a few hundred CAs' keys, and trust what those CAs sign.
+
+In cryptographic terms, a certificate is just Part 10 applied to a specific message:
+
+```text
++-----------------------------------------------------------+
+|  The statement (the "to be signed" part)                  |
+|    Subject:     api.photodrop.example                     |
+|    Public key:  (the server's public key)                 |
+|    Valid:       from 2026-11-01 to 2027-05-20             |
+|    Issuer:      Example TLS CA 2                          |
+|    ...                                                    |
++-----------------------------------------------------------+
+|  Signature algorithm: ECDSA with SHA-384                  |
+|  Signature: (the CA's signature over everything above,    |
+|              made with the CA's private key)              |
++-----------------------------------------------------------+
+```
+
+Anyone holding the CA's public key can verify that signature. If it verifies, the statement is exactly what the CA signed: that public key belongs to that name, for that period. Changing a single byte (a different name, a different key, a later expiry date) breaks the signature, as Part 10 showed.
+
+The standard format for certificates on the internet is **X.509**, defined for the web in RFC 5280. The statement is encoded in a binary format called DER, which is why certificate files are often shown in Base64 (Part 2) between `-----BEGIN CERTIFICATE-----` lines. That text form is called **PEM**.
+
+## The fields of an X.509 certificate
+
+| Field | What it holds | In plain words |
+| --- | --- | --- |
+| **Version** | Almost always 3 | Version 3 added extensions, which modern certificates depend on |
+| **Serial number** | A number unique within the issuing CA | Lets the CA refer to this exact certificate, for instance when revoking it |
+| **Signature algorithm** | For example SHA-256 with RSA, or ECDSA with SHA-384 | How the CA signed it (Parts 5 and 10) |
+| **Issuer** | The CA's name, e.g. `CN=Example TLS CA 2, O=Example Trust` | Who vouches for this certificate |
+| **Validity** | `notBefore` and `notAfter` dates | The period during which the statement holds |
+| **Subject** | A name, e.g. `CN=api.photodrop.example` | Who the certificate is about (historically; see SAN below) |
+| **Subject public key info** | The algorithm and the public key itself | The key being vouched for |
+| **Extensions** | Extra, labelled fields | Where most of the important rules live today |
+
+`CN` stands for **common name**; `O` for organization, `C` for country. A subject such as `CN=learn.microsoft.com, O=Microsoft Corporation, L=Redmond, S=WA, C=US` is a list of these name parts.
+
+### The extensions that matter most
+
+- **Subject Alternative Name (SAN).** The list of names the certificate is valid for: DNS names like `photodrop.example` and `www.photodrop.example`, and sometimes IP addresses. Browsers check the requested host name against the SAN list and **ignore the common name** for this purpose. A SAN can be a **wildcard**: `*.photodrop.example` matches `api.photodrop.example` and `cdn.photodrop.example`, but only one label deep, so not `a.b.photodrop.example` and not `photodrop.example` itself.
+- **Key usage** and **extended key usage (EKU).** What the key may be used for. A website certificate has the EKU **server authentication** (object identifier `1.3.6.1.5.5.7.3.1`). A certificate for a client proving its identity (mutual TLS, Part 13) has **client authentication**. A certificate for signing code has code signing. A verifier rejects a certificate used for the wrong purpose.
+- **Basic constraints.** Says whether this certificate belongs to a CA (`CA=TRUE`, allowed to sign other certificates) or not. A website certificate says `CA=FALSE`. Without this check, any website owner could use their own certificate to issue certificates for other people's sites.
+- **Authority information access** and **CRL distribution points.** Web addresses where a client can fetch the issuer's certificate and check whether this certificate has been revoked (covered below).
+- **Signed certificate timestamps.** Proof that the certificate was logged publicly, covered under Certificate Transparency below.
+
+### The thumbprint is not a field
+
+Windows tools show a **thumbprint** for every certificate, a value like `5EAB60DF4C877AB84B87950EF3CFB834C6E5CD60`. It is not stored in the certificate. It is a **hash** of the whole certificate (Part 5), computed by whoever is looking at it. Windows shows SHA-1 thumbprints by default, which are 20 bytes, 40 hex characters. Because a hash changes completely when anything changes, the thumbprint is a convenient, unique handle for one exact certificate. Part 11 met it as the `x5t` field in Entra's key set.
+
+## The chain of trust
+
+If every certificate has to be signed by a CA, who signs the CA's certificate? Another CA, and eventually one that signs its own.
+
+### Roots, intermediates and leaves
+
+- A **root certificate** is **self-signed**: its issuer and subject are the same, and it is signed with its own private key. A self-signature proves nothing about who owns it; a root is trusted only because it is already installed on the device in a **trust store**.
+- An **intermediate certificate** is a CA certificate signed by a root (or by another intermediate). It has `CA=TRUE` and does the day-to-day signing.
+- A **leaf certificate** (also called an end-entity certificate) is the one for the actual website or service, signed by an intermediate. It has `CA=FALSE`.
+
+Why not have roots sign websites directly? Because a root's private key is enormously valuable: if it leaked, every certificate that chains to it would be suspect, and replacing a root means updating trust stores on billions of devices. So root keys are kept offline, in HSMs (Part 11) in secured facilities, and used rarely, mainly to sign intermediates. If an intermediate's key is compromised, the root can revoke that one intermediate and sign a new one.
+
+<Diagram title="A certificate chain">
+  <DiagramRow>
+    <DiagramNode title="Root CA" sub="self-signed, already in the trust store" items="CA=TRUE, key kept offline" />
+    <DiagramArrow label="signs" />
+    <DiagramNode title="Intermediate CA" sub="sent by the server" items="CA=TRUE, signs daily" />
+    <DiagramArrow label="signs" />
+    <DiagramNode title="Leaf" sub="api.photodrop.example" items="CA=FALSE, server authentication" />
+  </DiagramRow>
+</Diagram>
+
+### How a client checks a chain
+
+During the TLS handshake (Part 13), the server sends its leaf certificate and the intermediates. It does not need to send the root, because the client must already have it. The client then works upward:
+
+1. **Build the chain.** Starting at the leaf, find the certificate whose subject matches the leaf's issuer; then that certificate's issuer; and so on until reaching a certificate that is in the trust store. (If an intermediate is missing, Windows can fetch it from the authority information access address, but a correctly configured server sends it.)
+2. **Verify every signature.** The leaf's signature must verify with the intermediate's public key, and the intermediate's with the root's public key. This is Part 10, done once per link.
+3. **Check the dates.** Every certificate in the chain must be inside its validity period, by the client's clock.
+4. **Check the name.** The host name the client asked for must match a SAN entry in the leaf.
+5. **Check the purpose.** The leaf must allow server authentication; every certificate above it must say `CA=TRUE`.
+6. **Check revocation**, where the client is configured to.
+
+If any step fails, the connection fails. In a browser this is the full-page warning ("Your connection isn't private"), and in .NET it is an `AuthenticationException` from `HttpClient`.
+
+### Trust stores
+
+The **trust store** is the list of root certificates a device trusts. On Windows it is part of the **certificate store**, which has two main locations:
+
+- **Current User**: certificates for the signed-in user only.
+- **Local Machine**: certificates for the whole computer, including services.
+
+Each location has folders such as **Trusted Root Certification Authorities** (roots), **Intermediate Certification Authorities**, and **Personal** (certificates for which this user or machine has the private key). Windows keeps its roots up to date through the **Microsoft Trusted Root Program**, downloading roots on demand. Browsers also run root programs of their own and decide which roots they accept. A root is removed from these programs if the CA behind it misbehaves, which is the ultimate sanction in this system.
+
+## Hands-on: look at real certificates on Windows
+
+### The certificate manager consoles
+
+Windows has two graphical tools, both started from the Run box (Win+R):
+
+- `certmgr.msc` opens the **Current User** store.
+- `certlm.msc` opens the **Local Machine** store (it needs administrator rights to change anything).
+
+Expand **Trusted Root Certification Authorities**, then **Certificates**, to see the roots this machine trusts. Double-click one, such as **ISRG Root X1** (the root behind Let's Encrypt) or a **DigiCert** root, and look at the **General**, **Details** and **Certification Path** tabs.
+
+### The certificate drive in PowerShell
+
+PowerShell exposes the same stores as a drive called `Cert:`:
+
+```powershell
+(Get-ChildItem Cert:\CurrentUser\Root).Count
+Get-ChildItem Cert:\LocalMachine\Root |
+    Where-Object Subject -like '*ISRG Root X1*' |
+    Format-List Subject, Issuer, NotBefore, NotAfter, Thumbprint
+```
+
+```text
+50
+
+Subject    : CN=ISRG Root X1, O=Internet Security Research Group, C=US
+Issuer     : CN=ISRG Root X1, O=Internet Security Research Group, C=US
+NotBefore  : 2015-06-04 5:04:38 AM
+NotAfter   : 2035-06-04 5:04:38 AM
+Thumbprint : CABD2A79A1076A31F21D253635CB039D4329A5E8
+```
+
+Subject and issuer are identical: a self-signed root. Its validity is twenty years, much longer than any website certificate. The count of roots varies from machine to machine, because Windows adds roots as they are first needed.
+
+### A real chain in Edge
+
+Open any HTTPS site in Edge, for example `https://learn.microsoft.com`. Click the icon to the left of the address, choose **Connection is secure**, then the certificate icon (**Show certificate**). The certificate viewer has two tabs:
+
+- **General**: who it was issued to and by, the validity period, and SHA-256 fingerprints.
+- **Details**: a **Certificate Hierarchy** at the top showing the chain, and below it every field and extension. Clicking each level of the hierarchy shows that certificate's fields.
+
+### The same chain from PowerShell
+
+.NET's `SslStream` class can open a TLS connection and hand back the server's certificate, and `X509Chain` builds the chain the same way Windows does for a browser:
+
+```powershell
+$hostName = 'learn.microsoft.com'
+$tcp  = [System.Net.Sockets.TcpClient]::new($hostName, 443)
+$ssl  = [System.Net.Security.SslStream]::new($tcp.GetStream())
+$ssl.AuthenticateAsClient($hostName)
+
+$cert  = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($ssl.RemoteCertificate)
+$chain = [System.Security.Cryptography.X509Certificates.X509Chain]::new()
+[void]$chain.Build($cert)
+
+"Subject : $($cert.Subject)"
+"Issuer  : $($cert.Issuer)"
+"Valid   : $($cert.NotBefore.ToString('u')) to $($cert.NotAfter.ToString('u'))"
+$chain.ChainElements | ForEach-Object { "  chain: $($_.Certificate.Subject)" }
+($cert.Extensions | Where-Object { $_.Oid.FriendlyName -eq 'Subject Alternative Name' }).Format($false)
+
+$ssl.Dispose(); $tcp.Dispose()
+```
+
+Output at the time of writing (certificates change, so yours will differ):
+
+```text
+Subject : CN=learn.microsoft.com, O=Microsoft Corporation, L=Redmond, S=WA, C=US
+Issuer  : CN=Microsoft TLS G2 ECC CA OCSP 06, O=Microsoft Corporation, C=US
+Valid   : 2026-09-21 18:23:13Z to 2027-04-07 18:23:13Z
+  chain: CN=learn.microsoft.com, O=Microsoft Corporation, L=Redmond, S=WA, C=US
+  chain: CN=Microsoft TLS G2 ECC CA OCSP 06, O=Microsoft Corporation, C=US
+  chain: CN=Microsoft TLS ECC Root G2, O=Microsoft Corporation, C=US
+  chain: CN=DigiCert Global Root G3, OU=www.digicert.com, O=DigiCert Inc, C=US
+DNS Name=learn.microsoft.com, DNS Name=www.learn.microsoft.com
+```
+
+Reading it from the bottom up: a DigiCert root that Windows trusts vouches for a Microsoft root, which vouches for a Microsoft intermediate, which vouches for the leaf. Each "vouches for" is a signature check. The SAN list holds the two names the leaf is valid for, and `learn.microsoft.com` is one of them, so the name check passes. The leaf is valid for about six and a half months.
+
+## Expiry and renewal
+
+Every certificate has a `notAfter` date, and after it the certificate is rejected, however good the signature. Expiry exists because a CA's checks are a snapshot: the domain might change hands, the organization might close, the private key might quietly leak. An expiry date forces the checks to be repeated.
+
+Lifetimes for public website certificates have been shrinking for years, from several years to about thirteen months, and the browser and CA industry has agreed further steps down, to around 200 days in 2026 and shorter later. Shorter lifetimes limit the damage of an undetected problem, but they make manual renewal impractical. The practical consequence for developers is simple: **renewal must be automated**. An expired certificate is one of the most common causes of a site suddenly going down, precisely because the date was a year away when someone last thought about it.
+
+## Revocation, and Certificate Transparency
+
+Sometimes a certificate must stop being trusted before it expires: its private key leaked, or it was issued by mistake. That is **revocation**, and there are two classic mechanisms:
+
+- A **certificate revocation list** (CRL): the CA publishes a signed list of serial numbers it has revoked, at the address in the CRL distribution points extension. Clients download it and check.
+- The **Online Certificate Status Protocol** (OCSP): the client asks the CA's OCSP service "is serial number X still good?" and gets a signed answer. With **OCSP stapling**, the server fetches that signed answer itself and attaches it to the handshake, saving the client a trip.
+
+Both have practical weaknesses (lists get large; OCSP adds a request and reveals which sites a user visits; if the check fails to answer, many clients carry on anyway). Browsers therefore increasingly rely on compact revocation lists they distribute themselves, and on short certificate lifetimes, which shrink the window in which revocation matters.
+
+**Certificate Transparency** (CT) tackles a different risk: a CA issuing a certificate it should not have, by mistake or under attack. Under CT, every publicly trusted certificate must be recorded in public, append-only **logs** before browsers will accept it, and the log's signed receipt (a signed certificate timestamp) is embedded in the certificate. Anyone can watch the logs. A domain owner can monitor them (search tools such as crt.sh make this easy) and spot any certificate issued for their names that they did not request.
+
+## Self-signed and development certificates
+
+A **self-signed certificate** is one where the subject signed its own certificate, exactly like a root, but with no root program behind it. Anyone can make one in a second, for any name. That is why browsers reject them: a self-signature proves only that whoever made it has the private key, which an attacker also has for their own forgery.
+
+Self-signed certificates are still useful in two situations: on a developer's own machine, and inside closed systems where both ends are configured to trust one specific certificate. The trust has to be added deliberately, by placing the certificate in the trust store.
+
+### Why dotnet dev-certs asks to trust a certificate
+
+ASP.NET Core projects run on `https://localhost:port` during development. For that, Kestrel needs a certificate for the name `localhost`, and no public CA will issue one (nobody can prove they own `localhost`). So the .NET SDK makes a self-signed **ASP.NET Core HTTPS development certificate**:
+
+```powershell
+dotnet dev-certs https --check --trust
+```
+
+```text
+A trusted certificate was found: 9A41C0E7D3B25F6A8E1D7C40B92F3E58A6D10C2B - CN=localhost - Valid from 2026-05-25 13:27:43Z to 2027-05-25 13:27:43Z - IsHttpsDevelopmentCertificate: true - IsExportable: true
+```
+
+If no certificate exists, `dotnet dev-certs https` creates one in the Current User **Personal** store. It is not trusted yet, so browsers would warn. `dotnet dev-certs https --trust` adds it to the Current User **Trusted Root Certification Authorities** store, and Windows shows a security warning asking for confirmation, because adding a root is a powerful act: any certificate signed by that key would now be trusted by this user's browsers and apps. For the development certificate that is acceptable, because its private key exists only on this machine and it is only valid for local names. `dotnet dev-certs https --clean` removes it.
+
+### Making one yourself, with care
+
+PowerShell's `New-SelfSignedCertificate` creates a self-signed certificate with a new key pair:
+
+```powershell
+$cert = New-SelfSignedCertificate -DnsName 'photodrop.example' `
+    -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(30)
+$cert | Format-List Subject, Issuer, NotAfter, Thumbprint, HasPrivateKey
+```
+
+```text
+Subject       : CN=photodrop.example
+Issuer        : CN=photodrop.example
+NotAfter      : 2027-01-04 10:15:02 AM
+Thumbprint    : 0C7E2B9D41A6F35E8B2D90C14F7A6E3B5D28C9F1
+HasPrivateKey : True
+```
+
+Subject equals issuer, and the private key is in the store with it. This is fine for experiments. Two cautions: do **not** copy such a certificate into a Trusted Root store "to make the warning go away" unless the private key is as well protected as a CA's would be, and **clean up** afterwards:
+
+```powershell
+Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)"
+```
+
+## How a real certificate is issued
+
+For a public site, the steps are:
+
+1. The server operator (or a tool acting for them) **generates a key pair**. The private key stays on the server.
+2. They create a **certificate signing request** (CSR): the public key and the requested names, signed with the private key to prove possession.
+3. The CA **validates** that the requester controls the names. For ordinary **domain-validated** (DV) certificates, this means a challenge: put a specific file at a specific URL on the domain, or create a specific DNS record.
+4. The CA issues the certificate, logs it to Certificate Transparency, and returns it with the intermediate certificates.
+
+**Let's Encrypt** is a free, nonprofit CA that does all of this automatically through a protocol called **ACME**: a client on the server proves control of the domain through those challenges and requests and renews certificates without human involvement.
+
+In Azure, **App Service managed certificates** do the same job for apps on App Service: a free certificate for a custom domain, issued by DigiCert, renewed automatically by the platform. They have limits (no wildcards, not exportable), and for other cases certificates can be bought, uploaded, or imported from Key Vault, where Part 11's certificate objects can renew themselves with supported CAs.
+
+## Where the private key lives: .pfx versus .cer
+
+A certificate is public. It is sent to every client on every connection. The **private key** that matches it is the secret, and it stays with the server. File formats reflect this:
+
+| Extension | Contains | Share it? |
+| --- | --- | --- |
+| `.cer`, `.crt` | The certificate only (public key, names, CA signature), in DER or PEM form | Yes. It is public |
+| `.pem` | Text format; may hold certificates, a private key, or both. Check what is inside | Only if it holds no private key |
+| `.key` | A private key, usually PEM | No |
+| `.pfx`, `.p12` | The certificate **and its private key** (and often the chain), in one password-protected file (PKCS #12) | No. Treat it like a password |
+
+PowerShell has one command for each kind of export, which makes the difference concrete:
+
+```powershell
+Export-Certificate    -Cert $cert -FilePath .\photodrop.cer                       # public part only
+Export-PfxCertificate -Cert $cert -FilePath .\photodrop.pfx -Password (Read-Host -AsSecureString)  # includes the private key
+```
+
+When App Service asks for a `.pfx` with a password to secure a custom domain, it is asking for the private key, because it will terminate TLS on your behalf. When it asks for a `.cer`, it only wants something to trust.
+
+## Further reading
+
+- [RFC 5280: Internet X.509 Public Key Infrastructure Certificate and CRL Profile](https://datatracker.ietf.org/doc/html/rfc5280)
+- [dotnet dev-certs command](https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-dev-certs) (Microsoft Learn)
+- [How It Works](https://letsencrypt.org/how-it-works/) (Let's Encrypt)
+- [Install a TLS/SSL certificate for your app in Azure App Service](https://learn.microsoft.com/en-us/azure/app-service/configure-ssl-certificate) (Microsoft Learn)
+- [Transport Layer Security (TLS)](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Transport_Layer_Security) (MDN Web Docs)
+
+## Common questions
+
+**Does a certificate encrypt anything?**
+No. A certificate is a signed statement that a public key belongs to a name. The public key inside it is used during the TLS handshake (Part 13) to prove the server's identity; the actual data is encrypted with symmetric keys agreed in that handshake.
+
+**What is the difference between a certificate and a public key?**
+A public key is just the key. A certificate wraps the public key together with a name, a validity period, usage rules and a CA's signature over all of it. The certificate is what lets a stranger trust that the key really belongs to that name.
+
+**If the server sends its own certificate, what stops it from lying?**
+The CA's signature. The server can send any certificate it likes, but it cannot forge a CA's signature, and a client accepts only a chain that ends in a root it already trusts. The server must also prove, during the handshake, that it holds the private key matching the certificate, so copying someone else's certificate does not help.
+
+**Why does a browser warn about a self-signed certificate but trust a company's internal sites on company laptops?**
+Organizations often run their own private CA and push its root certificate into the trust store of every company device through device management. To those devices the internal root is as trusted as a public one; to a personal laptop it is unknown, so the same site shows a warning there.
+
+**What happens when a root certificate expires?**
+Certificates that chain only to that root stop validating. CAs plan for this years ahead by creating new roots, getting them into trust stores, and cross-signing (having an old root sign the new one) so that both old and new devices can build a valid chain during the transition.
+
+**Is the thumbprint secret?**
+No. It is a hash of the public certificate, which anyone can compute. It is a convenient identifier for one exact certificate, used for example to pick a certificate from a store or to pin which certificate an app expects.
+
+**Can one certificate cover several domains?**
+Yes. The SAN extension can list many names, and a wildcard entry such as `*.photodrop.example` covers every name one level below that domain. Whether a CA will issue such a certificate, and how it validates each name, depends on the CA and the certificate type.
+
+**Why do certificates expire so quickly now?**
+Because checks age. A CA verified domain control on one day; the domain might be sold the next. Short lifetimes force frequent re-validation and limit how long a mis-issued or compromised certificate can be used, especially since revocation checking is unreliable in practice. Automation such as ACME and App Service managed certificates makes short lifetimes painless.

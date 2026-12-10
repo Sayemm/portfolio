@@ -1,0 +1,361 @@
+---
+title: "Key pairs: public and private keys"
+date: 2026-12-05
+status: written
+minutes: 20
+order: 9
+lead: "Symmetric encryption needs both sides to share a secret first, which is impossible between strangers on the internet. Public-key cryptography solves that with a pair of linked keys: one you can publish to the whole world, one you never show anyone. This part explains the idea with a padlock, compares RSA and elliptic curves, shows why real systems use key pairs mostly to protect a symmetric key, and opens up the PEM and JWK files where keys actually live."
+---
+
+Part 8 ended with a wall. AES is fast and strong, but both sides need the same secret key before they can use it, and there is no safe way to deliver that key to someone you have never met. Part 7 hit the same wall from another direction: with HMAC, anyone who can check a message can also forge one, because checking and creating use the same key.
+
+Both problems have one solution, found in the 1970s and now underneath almost every secure connection on the internet: **key pairs**.
+
+## The key distribution problem, once more
+
+Picture a browser connecting to `https://photodrop.example` for the first time. The two have never communicated. Everything they send crosses networks owned by other people: the café Wi-Fi, the internet provider, routers in between (the networking series traces that path). Anyone along the way can read every byte.
+
+The browser and server want to agree on an AES key so that the rest of the conversation is secret. But any message they send to agree on it can be read by everyone in the middle. If the server sends "let's use key 3f9a...", every eavesdropper now has the key too. It seems impossible: to share a secret privately, you seem to need a private channel, and to get a private channel, you seem to need a shared secret.
+
+## The padlock idea
+
+Imagine you want people to send you private letters, but you cannot meet any of them to hand out keys. So you do something different. You buy a large supply of identical **padlocks** that you alone have the key to, and you leave them, **open**, in a basket on the street for anyone to take.
+
+Now anyone who wants to send you something private:
+
+1. Takes one of your open padlocks.
+2. Puts their letter in a box and **snaps the padlock shut**. Snapping it shut needs no key.
+3. Sends the box. Once it is locked, not even the sender can open it again.
+
+Only you can open the box, because only you have the key to your padlocks. Anyone watching the street saw open padlocks being picked up and locked boxes being sent, and none of that helps them open anything.
+
+Notice what happened: you never needed to send anyone a secret. You gave away the **ability to lock** freely and kept the **ability to unlock** to yourself.
+
+That is public-key cryptography, also called **asymmetric cryptography** because the two keys do different jobs:
+
+- The **public key** is the open padlock. You publish it: on your website, in a certificate, in a key set at a well-known URL. Copying it does no harm.
+- The **private key** is the key that opens the padlock. It never leaves you.
+
+<Diagram title="Encrypting to the owner of a key pair">
+  <DiagramRow>
+    <DiagramNode title="Sender" sub="anyone" items="has the public key, writes the message" />
+    <DiagramArrow label="locked with the public key" />
+    <DiagramNode title="The network" sub="anyone can watch" items="sees only ciphertext" />
+    <DiagramArrow label="delivered" />
+    <DiagramNode title="Owner" sub="PhotoDrop" items="unlocks with the private key" />
+  </DiagramRow>
+</Diagram>
+
+## Two keys, made together
+
+A key pair is not two random values that happen to be put together. The two keys are generated **together**, in one operation, from a large random number, and they are linked mathematically: what one key does, only the other can undo.
+
+The link only works in one direction. Computing the public key from the private key is easy and is part of generating the pair. Computing the private key from the public key is designed to be infeasible: not merely slow, but beyond all the computers on Earth for longer than the universe has existed. Mathematicians call such a thing a **trapdoor function**: easy to go through one way, practically impossible to go back without a secret.
+
+Two families of trapdoor are in everyday use. You do not need the mathematics, but a one-paragraph picture of each removes the black box.
+
+**RSA** (named after its inventors Rivest, Shamir and Adleman, 1977) rests on multiplying and factoring. Multiplying two large prime numbers together is quick, even for numbers hundreds of digits long. Going the other way, taking the product and finding the two primes that made it, is extraordinarily hard: nobody knows a fast method. An RSA private key is built from the two primes; the public key contains only their product (called the **modulus**, `n`) and a small number called the **public exponent**, almost always 65537 (`e`). Anyone can use `n` and `e` to lock; unlocking needs the primes.
+
+**Elliptic curve cryptography** (ECC) rests on a different hard problem. An elliptic curve here is a set of points defined by a simple equation, over which a special kind of "addition" of points is defined. Starting from an agreed point, you can "add it to itself" an enormous number of times very quickly using shortcuts, landing on some new point. The private key is the number of times; the public key is the point you land on. Given only the start and end points, working out how many steps were taken is the hard direction. Elliptic curves achieve the same security as RSA with much smaller keys.
+
+## Two uses of a key pair
+
+A key pair can be used in two opposite directions, and they solve different problems:
+
+| | Encrypt to the owner | Sign as the owner |
+| --- | --- | --- |
+| Who uses the **public** key | The sender, to lock a message | Anyone, to check a signature |
+| Who uses the **private** key | The owner, to unlock it | The owner, to create the signature |
+| What it gives | **Secrecy**: only the owner can read it | **Proof of origin and integrity**: only the owner could have produced it |
+| Fixes which earlier problem | Key distribution (Part 8) | Anyone-who-verifies-can-forge (Part 7) |
+
+This part covers the first column. Part 10 covers the second, digital signatures, which turn out to be the more common use on the web: every HTTPS certificate and every token from an identity provider relies on them.
+
+Not every algorithm does both. RSA can encrypt and sign. Elliptic curve keys are used to sign (**ECDSA**, the Elliptic Curve Digital Signature Algorithm) and to agree on a shared key (**ECDH**, Elliptic Curve Diffie-Hellman, explained below), but not to encrypt data directly.
+
+## RSA in practice
+
+**Key size** for RSA means the size of the modulus `n` in bits. It needs to be large because factoring methods keep improving:
+
+- **2048 bits** is the minimum accepted today. Microsoft Entra's token-signing keys are 2048-bit RSA (the hands-on section shows how to check).
+- **3072 bits** is recommended for keys that must stay safe well into the 2030s; it gives roughly the same strength as a 128-bit AES key.
+- 1024-bit keys are considered broken and are refused by modern software.
+
+Doubling an RSA key does not double its strength the way adding bits to an AES key does; RSA needs thousands of bits to match a 128-bit symmetric key.
+
+Two practical limits shape how RSA is used:
+
+- **It can only encrypt small amounts of data**, less than the key size. A 3072-bit key (384 bytes) can encrypt a few hundred bytes at most, after the padding. And the ciphertext is always the full key size: encrypting the five bytes `hello` with a 3072-bit key produces 384 bytes.
+- **It is slow.** The hands-on measurements show an RSA-3072 private-key operation taking a few milliseconds, against well under a microsecond for an AES or HMAC operation on similar data. Public-key operations (encrypting, verifying) are much faster than private-key ones, but still far slower than symmetric crypto.
+
+RSA encryption also needs **padding**, a structured way of filling the block with random bytes before encrypting. Without it, RSA is insecure (the same message always encrypts the same way, among other problems). The modern scheme is **OAEP**; in .NET you pass `RSAEncryptionPadding.OaepSHA256`. The older PKCS#1 v1.5 encryption padding has a long history of attacks and should not be used for new designs.
+
+## Elliptic curves in practice
+
+For elliptic curves, the key size is tied to the **curve**, a named, published set of parameters that everyone agrees on. You choose a curve, not a number of bits. The most widely used is **P-256**, also known as `secp256r1` or `prime256v1` (and `nistP256` in .NET):
+
+- A P-256 private key is just a 32-byte number. The public key is a point with two 32-byte coordinates, `x` and `y`.
+- P-256 gives roughly the security of RSA-3072, with keys about a tenth of the size.
+- Creating signatures is much faster than with RSA of similar strength.
+
+| | RSA-3072 | ECC P-256 |
+| --- | --- | --- |
+| Approximate strength | about 128-bit | about 128-bit |
+| Public key, raw | 384-byte modulus plus exponent | two 32-byte coordinates |
+| Public key as PEM | about 620 characters | about 180 characters |
+| Signature size | 384 bytes | 64 bytes |
+| Private-key operation (one laptop) | about 3 ms | about 0.15 ms |
+| Can encrypt data directly | Yes (small amounts, with OAEP) | No; used for signing and key agreement |
+
+Other curves you will meet: **P-384** and **P-521**, larger NIST curves; and **Curve25519**, a newer design used for key agreement (**X25519**) and signatures (**Ed25519**), common in SSH and modern protocols.
+
+## What key pairs are really used for: hybrid encryption
+
+Given RSA's limits and the fact that elliptic curve keys do not encrypt data at all, how does anyone encrypt a 5 MB photo to a public key? They do not, directly. They combine the two kinds of cryptography, using each for what it is good at. This is **hybrid encryption**:
+
+1. The sender generates a fresh, random **AES key** for this one message (Part 4, Part 8).
+2. The sender encrypts the actual data with AES-GCM, using that key. Fast, any size.
+3. The sender protects the small AES key with the recipient's **public key**.
+4. The sender sends both: the encrypted data and the protected AES key.
+5. The recipient uses their **private key** to recover the AES key, then decrypts the data with it.
+
+There are two ways to do step 3:
+
+- **Key wrapping.** Encrypt the AES key with RSA-OAEP. A 32-byte AES key fits comfortably inside one RSA operation. This is how many file and email encryption tools work, and how Azure Key Vault's **wrap key** and **unwrap key** operations work: services such as Azure Storage, when you choose customer-managed keys (Part 8), keep the key that actually encrypts your data wrapped by a key in your Key Vault. That arrangement, a data key protected by a key-encryption key, is called **envelope encryption**.
+- **Key agreement.** With **Diffie-Hellman** key exchange (named after Whitfield Diffie and Martin Hellman, 1976), usually its elliptic curve form **ECDH**, each side generates a key pair and sends the other its public key. Each side then combines **its own private key** with **the other's public key**, and the mathematics guarantees both arrive at the **same** shared secret. An eavesdropper who saw both public keys cannot compute it. That shared secret is then turned into AES keys. Nothing secret ever crossed the network.
+
+Key agreement is exactly what solves the browser problem at the start of this part. A modern HTTPS connection begins with a Diffie-Hellman exchange (usually the elliptic curve kind) that gives the browser and the server a shared secret nobody in the middle can work out, and then everything else is encrypted with fast symmetric ciphers such as AES-GCM. Part 13 walks through that handshake step by step. One question remains open there: how does the browser know the public key it received really belongs to `photodrop.example` and not to an attacker in the middle? That is what certificates and digital signatures answer, in Parts 10 and 12.
+
+## Guard the private key
+
+All of the security of a key pair sits in the private key. If it leaks, an attacker can:
+
+- **decrypt** anything ever encrypted to the matching public key, including recorded traffic, unless the protocol used fresh keys for each session (as modern TLS does);
+- **sign** as you: issue tokens, sign code, or impersonate your server, and every system trusting your public key will believe them.
+
+So the rules are strict:
+
+- **Never share it**, never email it, never paste it into a chat or a support ticket, never commit it to source control. Secret scanners on code hosts look for exactly the PEM headers shown below.
+- **Keep it where it cannot be copied** when possible. Azure Key Vault and hardware security modules (HSMs) can generate a key pair and perform private-key operations on your behalf without ever releasing the private key. Your app sends "please sign this" and gets back a signature.
+- **Plan for replacement.** Keys are rotated on a schedule and immediately if a leak is suspected. Part 11 covers storage and rotation.
+
+The public key needs no protection from being *read*. It does need protection from being *swapped*: if an attacker can replace your published public key with theirs, people will lock messages for the attacker. That integrity problem is what certificates solve (Part 12).
+
+## Where keys live: PEM and JWK
+
+Keys are just numbers, but they need standard file formats so different tools can exchange them.
+
+### PEM
+
+The most common format is **PEM**: the key's binary structure (encoded in a standard called **DER**), then Base64-encoded (Part 2), wrapped at 64 characters per line, between a header and a footer line:
+
+```text
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcYsuszU6wV3NOPQ+mQmcb3nlbgbW
+crL7HmoMyjRbip3kpNPD2yj9pkkVyaqyMN1kmxzfvTplGsqPfAoPkR49Cg==
+-----END PUBLIC KEY-----
+```
+
+That is a complete P-256 public key. The label in the header tells you what is inside:
+
+| Header | Contains | Share it? |
+| --- | --- | --- |
+| `BEGIN PUBLIC KEY` | A public key in the standard **SubjectPublicKeyInfo** structure (RSA or EC) | Yes |
+| `BEGIN PRIVATE KEY` | A private key in the standard **PKCS#8** structure (RSA or EC) | Never |
+| `BEGIN ENCRYPTED PRIVATE KEY` | A PKCS#8 private key encrypted with a password | Never |
+| `BEGIN RSA PRIVATE KEY` | An older RSA-only private key format (PKCS#1) | Never |
+| `BEGIN CERTIFICATE` | A certificate: a public key plus identity information, signed (Part 12) | Yes |
+
+The rule of thumb: if the header says **PRIVATE**, it must never leave its owner.
+
+Files with extensions such as `.pem`, `.key` and `.crt` usually contain PEM text. `.der` and `.cer` files may be the raw binary form. `.pfx` and `.p12` files bundle a certificate with its private key, protected by a password; Windows and Azure use them a lot.
+
+### JWK
+
+Web standards use a JSON format instead, the **JSON Web Key** (JWK, RFC 7517). The same kind of public key as JSON looks like this, with each number written in Base64URL (Part 2):
+
+```json
+{
+  "kty": "EC",
+  "crv": "P-256",
+  "x": "wiSN4MBO35SbSUK4qDSNuJtx21IpuDPQLko_ehhKiPU",
+  "y": "TED1LoShIV9LTNPRcs4qSZNLOnQRqO1iWKFvhhYtWFw"
+}
+```
+
+`kty` is the key type (`EC` or `RSA`); `crv` names the curve; `x` and `y` are the point's two coordinates. An RSA public key has `"kty": "RSA"`, `n` (the modulus) and `e` (the exponent, almost always `AQAB`, which is 65537 in Base64URL). Keys usually also carry a `kid` (key id) and `use` (`sig` for signing).
+
+Identity providers publish their public keys as a **JWK Set**: a JSON document with a `keys` array, at a well-known URL. That is how an API finds the public key needed to check a token, which Parts 11 and 14 build on.
+
+### Fingerprints
+
+Public keys are long, so people compare short **fingerprints** instead: a hash (Part 5) of the encoded key. When SSH asks whether you trust a server's key, or Windows shows a certificate's **thumbprint**, you are looking at a fingerprint. Equal fingerprints mean equal keys.
+
+## Hands-on: generate and inspect key pairs
+
+### RSA and ECDSA in C#
+
+In a console app (`dotnet new console`, .NET 8 or later), replace `Program.cs` with:
+
+```csharp
+using System.Security.Cryptography;
+using System.Text;
+
+// RSA: generate, export the public key, encrypt to it, decrypt with the private key
+using RSA rsa = RSA.Create(3072);
+Console.WriteLine(rsa.ExportSubjectPublicKeyInfoPem());
+
+byte[] secret = Encoding.UTF8.GetBytes("hello");
+byte[] encrypted = rsa.Encrypt(secret, RSAEncryptionPadding.OaepSHA256);
+Console.WriteLine($"RSA ciphertext: {encrypted.Length} bytes");
+Console.WriteLine(Encoding.UTF8.GetString(rsa.Decrypt(encrypted, RSAEncryptionPadding.OaepSHA256)));
+
+// Elliptic curve: generate a P-256 key pair and look at the public part
+using ECDsa ec = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+Console.WriteLine(ec.ExportSubjectPublicKeyInfoPem());
+
+ECParameters pub = ec.ExportParameters(includePrivateParameters: false);
+Console.WriteLine($"x: {pub.Q.X!.Length} bytes, y: {pub.Q.Y!.Length} bytes, key size: {ec.KeySize} bits");
+```
+
+```text
+-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA5m6QWqEmGAR8VZNZUf7K
+dqQGgA/kPDrknb+yk/D8Aahxrlnt...
+(about 620 characters in total)
+-----END PUBLIC KEY-----
+
+RSA ciphertext: 384 bytes
+hello
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcYsuszU6wV3NOPQ+mQmcb3nlbgbW
+crL7HmoMyjRbip3kpNPD2yj9pkkVyaqyMN1kmxzfvTplGsqPfAoPkR49Cg==
+-----END PUBLIC KEY-----
+
+x: 32 bytes, y: 32 bytes, key size: 256 bits
+```
+
+What to notice:
+
+- **Five bytes in, 384 bytes out.** RSA ciphertext is always the size of the key. That is one reason RSA protects small keys, not data.
+- **The EC public key is a fraction of the size** of the RSA one, for similar strength.
+- **`ExportSubjectPublicKeyInfoPem` exports only the public half.** It is safe to print, log or publish. The private half has separate, explicitly named methods (`ExportPkcs8PrivateKeyPem`, for example), so you cannot export it by accident.
+- **Each run produces new keys.** `RSA.Create` and `ECDsa.Create` generate fresh pairs from the system's secure random source. In real systems keys are generated once, stored safely (Part 11), and loaded, not generated on every start.
+
+`ExportSubjectPublicKeyInfoPem` was added in .NET 7, so it is not available in Windows PowerShell 5.1, which runs on the older .NET Framework. It does work in PowerShell 7.
+
+### Build a JWK in PowerShell
+
+This runs in Windows PowerShell 5.1 as well as PowerShell 7. It generates a P-256 key pair and prints its public half as a JWK:
+
+```powershell
+function ConvertTo-Base64Url([byte[]] $bytes) {
+    [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+$ec = [System.Security.Cryptography.ECDsa]::Create(
+    [System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+$p = $ec.ExportParameters($false)   # $false: public part only
+
+[ordered]@{
+    kty = 'EC'
+    crv = 'P-256'
+    x   = ConvertTo-Base64Url $p.Q.X
+    y   = ConvertTo-Base64Url $p.Q.Y
+} | ConvertTo-Json
+```
+
+```text
+{
+    "kty":  "EC",
+    "crv":  "P-256",
+    "x":  "wiSN4MBO35SbSUK4qDSNuJtx21IpuDPQLko_ehhKiPU",
+    "y":  "TED1LoShIV9LTNPRcs4qSZNLOnQRqO1iWKFvhhYtWFw"
+}
+```
+
+The `+` in `ECCurve+NamedCurves` is how PowerShell refers to a class nested inside another class (`ECCurve.NamedCurves` in C#). Compare the result with the PEM above: same kind of key, different packaging.
+
+### Look at a real identity provider's public keys
+
+Microsoft Entra publishes the public keys it uses to sign tokens as a JWK Set. Anyone can download it:
+
+```powershell
+$jwks = Invoke-RestMethod https://login.microsoftonline.com/common/discovery/v2.0/keys
+$jwks.keys.Count
+$jwks.keys | Select-Object -First 2 kty, use, kid, e, @{ n = 'n length'; e = { $_.n.Length } }
+```
+
+```text
+6
+
+kty      : RSA
+use      : sig
+kid      : Xqtg30yHerhLh5UO88-4NMblzWA
+e        : AQAB
+n length : 342
+
+kty      : RSA
+use      : sig
+kid      : xH9DJH3N086Ags8JL6IQzeQh1p8
+e        : AQAB
+n length : 342
+```
+
+Several RSA signing keys, each with its own `kid`. The modulus `n` is 342 Base64URL characters, which decodes to 256 bytes: 2048-bit RSA. The exact keys and their number change over time as Microsoft rotates them. Publishing these is completely safe; they are public keys, and they only let you *check* Entra's signatures (Part 10), never create them.
+
+### Generate a key pair with ssh-keygen
+
+Windows includes the OpenSSH client, and with it `ssh-keygen`, the standard tool for making the key pairs used to sign in to servers and to Git hosts over SSH:
+
+```powershell
+ssh-keygen -t ecdsa -b 256 -f .\demo_ec -C demo
+Get-Content .\demo_ec.pub
+```
+
+It asks for a passphrase twice; for this throwaway demo, press Enter both times to leave it empty.
+
+```text
+Generating public/private ecdsa key pair.
+Your identification has been saved in .\demo_ec
+Your public key has been saved in .\demo_ec.pub
+The key fingerprint is:
+SHA256:PUXj7T2mNRY1s76bhVY+bToGYzITVO9+4zmr61ZbI5E demo
+
+ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBENxXBdrGSG28WlKSJQr22ALmDKM5ZLjXOzaqXy/rok6dINFoySQG2aCkDEiMdH4/5GBDDr7cHtdIZN9D334XGM= demo
+```
+
+Two files appear: `demo_ec` (the private key, in OpenSSH's own format starting `BEGIN OPENSSH PRIVATE KEY`) and `demo_ec.pub` (the public key, one line, which is what you paste into a server or a Git host). The fingerprint is a SHA-256 hash of the public key. A real SSH key should have a passphrase, which encrypts the private key file so that a copied file is useless on its own. Delete both demo files afterwards.
+
+## Further reading
+
+- [.NET cryptography model](https://learn.microsoft.com/en-us/dotnet/standard/security/cryptography-model): which .NET classes to use for key exchange, signatures and encryption
+- [AsymmetricAlgorithm.ExportSubjectPublicKeyInfoPem](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.asymmetricalgorithm.exportsubjectpublickeyinfopem): the PEM export used above
+- [RFC 7517: JSON Web Key (JWK)](https://datatracker.ietf.org/doc/html/rfc7517): the JWK and JWK Set formats
+- [Signing key rollover in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/signing-key-rollover): how Entra publishes and rotates its public keys
+
+## Common questions
+
+**If the public key is public, what stops someone using it to decrypt?**
+The mathematics. The public key can only perform the "lock" half of the operation. Undoing it requires the private key, and working out the private key from the public key is designed to take longer than the age of the universe with all the computers that exist.
+
+**Can the public key be derived from the private key?**
+Yes, and tools do it routinely; that is why a private key file is enough to restore the whole pair. The reverse, private from public, is the direction that must be infeasible.
+
+**Why not encrypt everything with RSA and skip AES?**
+RSA can only encrypt a few hundred bytes per operation, every ciphertext is the full key size, and it is thousands of times slower than AES. Hybrid encryption uses RSA or ECDH once, to protect or agree a symmetric key, and AES for the actual data.
+
+**Which is the better choice, RSA or elliptic curves?**
+For new designs, elliptic curves (P-256 or Ed25519) give smaller keys and faster signing for the same strength. RSA remains everywhere because of compatibility, and RSA-2048 or 3072 is still perfectly sound. Often the choice is made for you: an identity provider, a certificate authority or a protocol supports one or the other.
+
+**What happens if a private key leaks?**
+Anyone holding it can sign as you and decrypt what was encrypted to you. Replace the key pair immediately, publish the new public key, revoke or remove the old one (for certificates, revocation is covered in Part 12), and investigate how it leaked. Keeping private keys inside Key Vault or an HSM, where they cannot be exported, removes most leak paths.
+
+**Are a public key and a certificate the same thing?**
+No. A certificate contains a public key, plus information about who it belongs to (such as a domain name), and a signature from an authority vouching for that link. Part 12 explains certificates.
+
+**What does "2048-bit" mean for RSA when AES keys are only 256 bits?**
+They measure different things. For AES, the key size is the number of random bits an attacker would have to guess. For RSA, it is the size of the modulus, and attacks on RSA work far better than guessing, so RSA needs much longer keys for the same strength. RSA-3072 and AES-128 are roughly equivalent.
+
+**Will quantum computers break this?**
+A large enough quantum computer could break both RSA and today's elliptic curves, though no such machine exists yet. Symmetric algorithms such as AES-256 are much less affected. New **post-quantum** public-key algorithms have been standardized and are being rolled out alongside the existing ones, so the concepts in this part stay the same while the algorithms underneath change.

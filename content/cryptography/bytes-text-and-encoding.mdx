@@ -1,0 +1,347 @@
+---
+title: "Bytes, text and encoding"
+date: 2026-12-05
+status: written
+minutes: 16
+order: 1
+lead: "Every cryptographic tool takes bytes in and gives bytes out, so this part starts there: bits, bytes and hexadecimal, how text becomes numbers through ASCII, Unicode and UTF-8, and why encoding, encryption and hashing are three completely different things. It ends with the problem that the next part solves: raw bytes cannot travel safely through systems built for text."
+---
+
+A hash function does not take a string. Neither does an encryption algorithm, a signature algorithm or a random number generator. They all work on **bytes**, and they all produce bytes. A great deal of confusion in security code comes from the step before and after: turning text into bytes, and turning bytes back into something that can be printed, stored in JSON or sent in an HTTP header.
+
+So before any cryptography, this part builds the ground floor: what bytes are, how to read them, how text is turned into them, and the vocabulary that keeps "encoding", "encryption" and "hashing" apart.
+
+## Bits and bytes
+
+A **bit** is the smallest unit of information a computer stores: a single 0 or 1. On its own a bit can answer one yes-or-no question.
+
+Put bits side by side and the number of possible patterns doubles with each one:
+
+| Bits | Possible patterns | Example |
+| --- | --- | --- |
+| 1 | 2 | `0`, `1` |
+| 2 | 4 | `00`, `01`, `10`, `11` |
+| 4 | 16 | `0000` to `1111` |
+| 8 | 256 | `00000000` to `11111111` |
+| 128 | about 3.4 × 10^38 | a typical secret key size |
+
+A **byte** is 8 bits. Because 8 bits have 256 patterns, a byte can hold any whole number from 0 to 255. Memory, files and network packets are all measured in bytes, and almost every API that deals with raw data uses a byte array: `byte[]` in C#.
+
+### Reading a binary number
+
+Binary works like the decimal numbers you already know, but each position is worth double the one to its right instead of ten times. For a byte, the positions are worth 128, 64, 32, 16, 8, 4, 2 and 1. Add up the positions that hold a 1:
+
+```text
+bits:      0   1   0   0   1   0   0   0
+worth:   128  64  32  16   8   4   2   1
+                 64          + 8           = 72
+```
+
+So the byte `01001000` is the number 72. That is all the mathematics this topic needs.
+
+## Hexadecimal: a short way to write bytes
+
+Writing bytes as eight binary digits is long and error-prone. Writing them in decimal (72, 233, 15) hides their structure. Developers use **hexadecimal** ("hex") instead: base 16, with the digits 0-9 followed by A-F for ten to fifteen.
+
+The trick that makes hex so convenient: **one hex digit is exactly 4 bits**, so **one byte is exactly two hex digits**.
+
+| Binary | Hex | Decimal |
+| --- | --- | --- |
+| `0000` | `0` | 0 |
+| `1001` | `9` | 9 |
+| `1010` | `A` | 10 |
+| `1100` | `C` | 12 |
+| `1111` | `F` | 15 |
+
+To write a byte in hex, split it into two halves of 4 bits and look each half up:
+
+```text
+01001000  ->  0100 | 1000  ->  4 | 8  ->  0x48   (72 in decimal)
+11000011  ->  1100 | 0011  ->  C | 3  ->  0xC3   (195 in decimal)
+```
+
+The `0x` prefix is a common way of saying "this number is hex". Hex is the format you will see for hashes (`2CF24DBA...`), keys, certificate thumbprints and memory dumps. Uppercase and lowercase letters mean the same thing: `0xC3` and `0xc3` are the same byte.
+
+## Text is numbers
+
+A computer has no idea what a letter is. To store text, everyone has to agree on a table that maps each character to a number, and then on a way to store those numbers as bytes. That agreement is a **character encoding**.
+
+### ASCII: the first common table
+
+**ASCII** (American Standard Code for Information Interchange) is a table from the 1960s that gives numbers 0 to 127 to the English alphabet, digits, punctuation and a set of invisible **control characters** such as "new line" and "tab".
+
+| Character | Decimal | Hex |
+| --- | --- | --- |
+| `A` | 65 | `0x41` |
+| `H` | 72 | `0x48` |
+| `a` | 97 | `0x61` |
+| `0` | 48 | `0x30` |
+| `!` | 33 | `0x21` |
+| space | 32 | `0x20` |
+| new line | 10 | `0x0A` |
+
+So the text `Hi!` is the three numbers 72, 105, 33, or in hex `48 69 21`. ASCII needs only 7 bits per character, so it fits easily in one byte.
+
+ASCII's problem is obvious: 128 slots cannot hold "é", "ß", "ж", "你" or an emoji. For decades, different countries filled the unused top half of the byte (128-255) with their own letters, in incompatible ways. A file written with one table and read with another came out as garbage. That garbage has a name, **mojibake**, and you will see it in a moment.
+
+### Unicode: one number for every character
+
+**Unicode** is the modern answer: a single, worldwide table that gives every character in every writing system its own number, called a **code point**. Code points are written as `U+` followed by hex:
+
+| Character | Code point | Decimal |
+| --- | --- | --- |
+| `A` | `U+0041` | 65 |
+| `é` | `U+00E9` | 233 |
+| `你` | `U+4F60` | 20,320 |
+| 😀 | `U+1F600` | 128,512 |
+
+The first 128 code points are exactly ASCII, so `A` is 65 in both. Unicode has room for over a million code points (up to `U+10FFFF`).
+
+Unicode says *which number* each character is. It does not say *how to store* that number in bytes. A number like 128,512 does not fit in one byte. That second step is the job of an **encoding form**, and the one that matters most is UTF-8.
+
+### UTF-8: variable length, ASCII-compatible
+
+**UTF-8** stores each code point in 1, 2, 3 or 4 bytes, depending on how big the number is:
+
+| Code point range | Bytes | Bit pattern |
+| --- | --- | --- |
+| `U+0000` to `U+007F` (ASCII) | 1 | `0xxxxxxx` |
+| `U+0080` to `U+07FF` | 2 | `110xxxxx 10xxxxxx` |
+| `U+0800` to `U+FFFF` | 3 | `1110xxxx 10xxxxxx 10xxxxxx` |
+| `U+10000` to `U+10FFFF` | 4 | `11110xxx 10xxxxxx 10xxxxxx 10xxxxxx` |
+
+The `x` positions carry the code point's bits. The fixed bits at the start of each byte tell a reader how long the sequence is: a byte starting `0` is a whole character on its own, a byte starting `110` begins a two-byte character, and a byte starting `10` is a continuation of the previous one.
+
+Two consequences make UTF-8 the default encoding of the web, of JSON and of most modern systems:
+
+- **Plain ASCII text is already valid UTF-8**, byte for byte. Old English-only files keep working.
+- **Every character costs only as many bytes as it needs.** English stays compact; other scripts still fit.
+
+### Why "é" is two bytes
+
+Take `é`, code point `U+00E9`, which is 233 in decimal. It is above 127, so it does not fit the one-byte pattern. It is below `U+07FF`, so it uses two bytes.
+
+```text
+233 in binary (11 bits):        000 1110 1001
+split into 5 + 6 bits:          00011 | 101001
+fill the two-byte pattern:      110xxxxx 10xxxxxx
+                                11000011 10101001
+in hex:                         C3       A9
+```
+
+So `café` is 5 bytes in UTF-8, not 4: `63 61 66 C3 A9`. The emoji 😀 is above `U+FFFF`, so it takes four bytes: `F0 9F 98 80`.
+
+<Callout label="Watch out">A string's length in characters and its length in bytes are different things. Code that assumes "one character is one byte" breaks the moment a user types an accent or an emoji. When something must fit a byte limit (a database column, a header, a key size), measure the bytes after encoding, not the string.</Callout>
+
+### A side note on C# strings
+
+Inside .NET, a `string` is not stored as UTF-8. It is a sequence of 16-bit `char` values in an encoding called **UTF-16**. Most characters are one `char`; characters above `U+FFFF`, such as most emoji, take two (a "surrogate pair"). That is why `"😀".Length` is 2 in C#.
+
+You rarely need to care about the internal form. What you do need is the habit: **before hashing, encrypting or signing text, convert it to bytes with an explicit encoding, almost always UTF-8**, and when turning bytes back into text, use the same encoding. If the sender hashes the UTF-8 bytes and the receiver hashes the UTF-16 bytes of the same string, the hashes will not match, and the bug will be very confusing.
+
+## Three different things: encoding, encryption and hashing
+
+The word "encoding" has just been used for turning characters into bytes. The same word is used for any reversible change of format that needs no secret, and it is constantly confused with two other operations. Keeping them apart is the single most useful idea in this part.
+
+| | Encoding | Encryption | Hashing |
+| --- | --- | --- | --- |
+| **Purpose** | Change the format so data fits somewhere (text into bytes, bytes into safe text) | Keep data secret from anyone without the key | Produce a short, fixed-size fingerprint of data |
+| **Needs a secret?** | No. The rules are public | Yes, a key | No |
+| **Reversible?** | Yes, by anyone | Yes, but only with the key | No. You cannot get the input back |
+| **Output size** | Related to the input size | About the same as the input, plus a little | Always the same size, whatever the input |
+| **Examples** | UTF-8, Base64, hex, URL encoding | AES, RSA encryption | SHA-256, SHA-512 |
+| **Protects confidentiality?** | **No** | Yes | No (Part 5 explains why) |
+| **Covered in** | Parts 1-2 | Parts 8-9 | Parts 5-6 |
+
+A quick test when you meet one in code or documentation: **can a stranger with no key turn it back?** If yes, it is encoding, and it hides nothing. If only a key holder can, it is encryption. If nobody can, but anyone can recompute it from the same input to compare, it is a hash.
+
+Part 3 comes back to this with the question every security review asks: "is it secret?". Encoded data is never secret, however unreadable it looks.
+
+## Why bytes cannot travel safely through text systems
+
+Cryptography produces bytes that look random: a hash, a key, an encrypted photo, a signature. Any of the 256 byte values can appear anywhere. Now try to put those bytes somewhere that expects text, and problems start.
+
+**Many byte sequences are not valid text.** UTF-8 has rules. A byte like `0x89` on its own, or `0xFF` anywhere, is not a valid UTF-8 sequence. When software decodes such bytes as text, it either fails or replaces each bad sequence with the **replacement character** `U+FFFD` (shown as �). Turn that text back into bytes and you get different bytes from the ones you started with. The data is silently corrupted.
+
+**Some bytes have special meanings.** Byte `0x00` ends a string in C and in many older systems. Bytes `0x0A` and `0x0D` are line breaks, which split HTTP headers and email lines. A `"` or `\` inside a JSON string must be escaped.
+
+**Some channels only allow a subset of characters.**
+
+- **JSON** strings must be valid Unicode text. There is no JSON type for "raw bytes".
+- **HTTP headers** are meant to carry visible ASCII characters. Arbitrary bytes, and even many non-ASCII characters, are not safe there.
+- **Email** was designed for 7-bit ASCII text with limited line lengths. Attachments have always had to be converted to text first.
+- **URLs** reserve characters such as `/`, `?`, `&`, `+` and `=` for structure.
+
+So a developer who needs to put a hash in a JSON response, a key in a configuration file, a token in an `Authorization` header or a signature in a URL needs a way to turn **any bytes** into **safe, plain text**, and back, without loss. Hex is one way: every byte becomes two characters from `0-9A-F`. It is simple and readable, but it doubles the size. The next part covers the other, more compact way, Base64.
+
+<Diagram title="Where text-to-bytes conversion happens">
+  <DiagramRow>
+    <DiagramNode title="Text" sub="what people type" items="'café', a password, JSON" />
+    <DiagramArrow label="UTF-8 encode" />
+    <DiagramNode title="Bytes" sub="what crypto works on" items="hash, encrypt, sign" />
+    <DiagramArrow label="hex or Base64" />
+    <DiagramNode title="Safe text" sub="what systems carry" items="JSON, headers, URLs, config" />
+  </DiagramRow>
+</Diagram>
+
+## Hands-on: look at real bytes
+
+Open PowerShell. Everything below works in Windows PowerShell 5.1 unless marked as PowerShell 7.
+
+### Text to bytes and back
+
+PowerShell can call any .NET class by writing its name in square brackets. `[Text.Encoding]::UTF8` is the UTF-8 encoder from .NET, the same one C# code uses.
+
+```powershell
+$bytes = [Text.Encoding]::UTF8.GetBytes("café")
+$bytes.Length
+$bytes -join ' '
+```
+
+```text
+5
+99 97 102 195 169
+```
+
+Five bytes, as worked out above: 99, 97 and 102 are `c`, `a` and `f`, and 195 169 (hex `C3 A9`) is `é`. Compare with the length of the string itself:
+
+```powershell
+"café".Length
+```
+
+```text
+4
+```
+
+Going back is `GetString`:
+
+```powershell
+[Text.Encoding]::UTF8.GetString($bytes)
+```
+
+```text
+café
+```
+
+### Mojibake on purpose
+
+Decode the same bytes with the wrong table, the old Windows Western European code page 1252, and see what happens:
+
+```powershell
+[Text.Encoding]::GetEncoding(1252).GetString($bytes)
+```
+
+```text
+cafÃ©
+```
+
+Code page 1252 treats each byte as one character, so `C3` becomes `Ã` and `A9` becomes `©`. If you have ever seen `Ã©` on a web page where `é` should be, this is exactly what happened: UTF-8 bytes were read as a single-byte encoding.
+
+### A hex dump with Format-Hex
+
+`Format-Hex` is a built-in PowerShell cmdlet that shows bytes the way developers usually read them: offsets on the left, hex in the middle and a character view on the right.
+
+```powershell
+$bytes = [Text.Encoding]::UTF8.GetBytes("café 😀")
+Format-Hex -InputObject $bytes
+```
+
+```text
+           00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F
+
+00000000   63 61 66 C3 A9 20 F0 9F 98 80                    cafÃ© ð
+```
+
+Ten bytes for six visible characters: one each for `c`, `a`, `f` and the space, two for `é` and four for the emoji. The character column on the right shows each byte separately, so multi-byte characters appear as mojibake there. The layout differs a little in PowerShell 7, but the bytes are the same.
+
+### Bytes as hex in one call
+
+.NET 5 added `Convert.ToHexString`, which turns a byte array into a hex string. It is available in **PowerShell 7**, which runs on modern .NET:
+
+```powershell
+# PowerShell 7
+[Convert]::ToHexString([Text.Encoding]::UTF8.GetBytes("café"))
+```
+
+```text
+636166C3A9
+```
+
+Windows PowerShell 5.1 runs on .NET Framework, which does not have that method. The older equivalent uses `BitConverter`, which puts dashes between bytes:
+
+```powershell
+# Windows PowerShell 5.1
+[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes("café"))
+```
+
+```text
+63-61-66-C3-A9
+```
+
+Add `-replace '-', ''` to remove the dashes.
+
+### Watching bytes get corrupted by a text round trip
+
+Here are the first 8 bytes of every PNG image file, its "signature". Pretend some code wrongly treats them as UTF-8 text and then turns the text back into bytes:
+
+```powershell
+$original = [byte[]](0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+$asText   = [Text.Encoding]::UTF8.GetString($original)
+$back     = [Text.Encoding]::UTF8.GetBytes($asText)
+
+[BitConverter]::ToString($original)
+[BitConverter]::ToString($back)
+```
+
+```text
+89-50-4E-47-0D-0A-1A-0A
+EF-BF-BD-50-4E-47-0D-0A-1A-0A
+```
+
+The first byte, `0x89`, is not valid UTF-8 on its own. The decoder replaced it with `U+FFFD`, and encoding that back produced three bytes, `EF BF BD`. Eight bytes went in and ten came out. That image is now broken. This is precisely why binary data needs a proper bytes-to-text encoding before it goes anywhere text-only.
+
+## The same thing in C#
+
+The PowerShell calls map directly onto C#:
+
+```csharp
+using System.Text;
+
+byte[] bytes = Encoding.UTF8.GetBytes("café");   // 5 bytes
+string text  = Encoding.UTF8.GetString(bytes);   // "café"
+string hex   = Convert.ToHexString(bytes);       // "636166C3A9" (.NET 5+)
+```
+
+`Encoding.UTF8` is the one to reach for by default. Avoid `Encoding.Default` in security code: on .NET Framework it means the machine's local code page, which differs between computers.
+
+## Further reading
+
+- [Introduction to character encoding in .NET](https://learn.microsoft.com/en-us/dotnet/standard/base-types/character-encoding-introduction): code points, UTF-16, UTF-8 and how `string`, `char` and `Rune` relate to them
+- [Convert.ToHexString](https://learn.microsoft.com/en-us/dotnet/api/system.convert.tohexstring): the .NET 5+ hex helper
+- [RFC 4648: The Base16, Base32, and Base64 Data Encodings](https://datatracker.ietf.org/doc/html/rfc4648): the standard behind hex and Base64, read in the next part
+
+## Common questions
+
+**Is a byte always 8 bits?**
+In everything you will meet as an application developer, yes. Some very old machines used other sizes, which is why network standards sometimes say "octet" to mean exactly 8 bits. When an RFC says octet, read byte.
+
+**Why do developers use hex instead of decimal for bytes?**
+Because one hex digit is exactly 4 bits, every byte is exactly two hex digits, and you can see the bit pattern at a glance. In decimal, bytes take one to three digits and the structure is hidden. Hex also makes long values such as hashes line up neatly.
+
+**What is the difference between Unicode and UTF-8?**
+Unicode is the table that gives every character a number (a code point). UTF-8 is one way of storing those numbers as bytes. UTF-16 and UTF-32 are other ways. "Save as Unicode" in some older Windows tools actually means UTF-16, which adds to the confusion.
+
+**Why not just use UTF-16 or UTF-32 everywhere, since they are simpler?**
+UTF-32 uses four bytes for every character, which wastes space for most text. UTF-16 is not compatible with ASCII and has byte-order issues between machines. UTF-8 is ASCII-compatible, compact for most text and has no byte-order problem, which is why the web, JSON and most network protocols use it.
+
+**If a string is hashed in C# and in JavaScript, will the results be the same?**
+Only if both sides turn the string into the same bytes first. Hash functions work on bytes, not strings. Agree on UTF-8 on both sides and convert explicitly, and the hashes will match. Whitespace and line endings count too: `"hello"` and `"hello\n"` are different bytes.
+
+**Is hex encoding a kind of encryption?**
+No. Hex is an encoding: public rules, no key, and anyone can reverse it. A long hex string may look meaningless, but a stranger can turn it back into the original bytes in one line.
+
+**What is a BOM, and does it matter?**
+A byte order mark is an optional sequence at the start of a text file that says which encoding it uses. For UTF-8 it is `EF BB BF`. Some Windows tools add it, and some other tools treat it as content. It matters in cryptography because a hash of a file with a BOM differs from the hash of the same text without one.
+
+**What does "binary data" actually mean?**
+Any bytes that are not meant to be read as text: images, compressed files, keys, hashes, encrypted data. The word "binary" here does not mean the data is special; it means any byte value can appear, so it cannot be assumed to be valid text.

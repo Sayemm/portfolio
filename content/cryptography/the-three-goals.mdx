@@ -1,0 +1,234 @@
+---
+title: "The three goals: secret, unchanged, from the right sender"
+date: 2026-12-05
+status: written
+minutes: 16
+order: 3
+lead: "\"Is it secure?\" is too vague to answer. Cryptography answers three precise questions instead: can anyone else read it, has it been changed, and did it really come from who it claims? This part explains each goal with a PhotoDrop scenario, builds the table of goals and tools that the rest of the topic fills in, and ends with two rules every developer should know: the secret is the key, not the algorithm, and you should not invent your own cryptography."
+---
+
+"Is it secure?" is the question everyone asks, and it has no useful answer. Secure against what? Someone reading it? Someone changing it? Someone pretending to be you? A system can be perfectly protected against one of those and wide open to another.
+
+Cryptography splits "secure" into separate goals, and each tool in the kit reaches some of them and not others. Once you think in these goals, most security mistakes become visible: they are a tool used for a goal it was never designed to reach.
+
+## Three kinds of attacker
+
+It helps to picture who the protection is against. Imagine PhotoDrop's data travelling from a user's phone to the API and then into storage. Three different people might be interested.
+
+- **The eavesdropper** can **read** data but not change it: someone on the same café Wi-Fi capturing traffic, an employee with read access to a database backup, a log file that ended up somewhere public.
+- **The tamperer** can **change** data as it passes: a compromised proxy, malicious software on a network device, or someone with write access to storage.
+- **The impostor** can **send** data of their own and claim it came from someone else: a phishing email, a forged API request, a fake webhook.
+
+Each attacker matches one goal. The same data often needs protection against all three.
+
+## Goal 1: confidentiality (keep it secret)
+
+**Confidentiality** means that only the intended people can read the data. Everyone else sees nothing useful.
+
+**The PhotoDrop scenario.** Alice uploads a photo to a private album. Three things must hold:
+
+- Someone on the same Wi-Fi network, capturing her traffic, must not be able to see the photo as it travels to `api.photodrop.example`.
+- If a backup of PhotoDrop's storage is stolen, the thief must not be able to open the photos in it.
+- Other PhotoDrop users must not be able to view it (that last one is an authorization rule in the application, not cryptography, but the other two are cryptography's job).
+
+**The tool: encryption.** Encryption scrambles data with a **key** so that only someone holding the right key can unscramble it. Without the key, the output looks like random bytes and reveals nothing about the content except roughly its size. Part 8 covers encryption with a single shared key, Part 9 covers key pairs, and Part 13 shows how HTTPS uses both to protect data on the network.
+
+Notice the two places data lives:
+
+| Where | Name | Typical protection |
+| --- | --- | --- |
+| Moving across a network | **In transit** | HTTPS (TLS), Parts 12-13 |
+| Sitting on a disk or in a database | **At rest** | Storage encryption, such as Azure Storage's built-in encryption, plus careful key management (Part 11) |
+
+In Azure, data written to a storage account is encrypted at rest automatically with 256-bit AES, and that cannot be turned off. That protects against a stolen disk. It does not protect against someone who can call the storage API with valid credentials, because the service decrypts data for anyone it lets in. Each protection answers one specific threat.
+
+## Goal 2: integrity (prove it unchanged)
+
+**Integrity** means you can detect whether data has been changed since it was created. Note the word *detect*: cryptography cannot stop someone flipping bits on a wire, but it can make sure the change is noticed and the data rejected.
+
+**The PhotoDrop scenario.** Alice's phone uploads `beach.jpg`. Somewhere between the phone and storage:
+
+- a flaky network or a faulty disk flips a few bits by **accident**, so the photo arrives corrupted; or
+- a tamperer **deliberately** swaps the photo for a different image, or edits the metadata so it lands in someone else's album.
+
+PhotoDrop wants to notice both and refuse the upload.
+
+**The tools, in increasing strength:**
+
+- A **hash** (Part 5) is a short fingerprint computed from the data. Change one bit of the data and the fingerprint changes completely. If the phone sends the fingerprint alongside the photo and the server recomputes it, accidental corruption is caught. But a deliberate tamperer can replace the photo **and** recompute the fingerprint, because anyone can compute a hash. So a hash alone only proves integrity against accidents, or when the fingerprint itself arrives by a channel the tamperer cannot touch (for example, published on a trusted HTTPS website).
+- An **HMAC** (Part 7) is a fingerprint that also mixes in a secret key. Only someone who holds the key can produce a matching code, so a tamperer who changes the data cannot fix the code. This proves integrity against deliberate change.
+- A **digital signature** (Part 10) does the same with a key pair: only the holder of the private key can sign, and anyone with the public key can check.
+
+The key insight: **integrity against a real attacker needs a secret somewhere.** Without one, the attacker can do everything the honest sender can.
+
+## Goal 3: authenticity (prove who sent it)
+
+**Authenticity** means you can be sure who created the data. It is closely tied to integrity: proving a message came from PhotoDrop is pointless if someone could have changed it afterwards, and the same tools usually deliver both.
+
+**The PhotoDrop scenario.** Alice receives an email: "From PhotoDrop: unusual sign-in detected, click here to reset your password." Is it really from PhotoDrop, or from an impostor who wants her password? A similar problem appears on the server side:
+
+- An API request arrives saying "I am Alice, delete album 42". Did Alice's app really send it?
+- A webhook arrives from PhotoDrop's payment provider saying "Alice has paid for extra storage". Did the provider really send it, or did someone post a fake message to the webhook URL?
+
+**The tools:**
+
+- An **HMAC** proves the message came from someone who holds the shared secret key. If only PhotoDrop and the payment provider know the key, a valid HMAC on a webhook proves it came from one of them. This is exactly how many webhook systems work.
+- A **digital signature** proves the message came from the one holder of a private key. Anyone can check it, but only that holder could have made it. This is how sign-in tokens from large identity providers and the certificates behind HTTPS work.
+
+Authenticity in cryptography is always "proof of who holds a key". Turning that into "proof of which person or company" needs one more step: something that ties a key to a name. For websites, that something is a **certificate**, and Part 12 explains it.
+
+### A fourth goal, in one line
+
+**Non-repudiation** means the sender cannot later deny having sent the message. Only digital signatures give it, because only one party holds the private key; with an HMAC, both sides share the key, so either could have produced the code.
+
+## The table this topic fills in
+
+Here is every tool in the topic against the goals. Some are only names so far; each later part opens one row and explains why the ticks fall where they do.
+
+| Tool | Confidentiality | Integrity | Authenticity | Part |
+| --- | --- | --- | --- | --- |
+| **Encoding** (UTF-8, hex, Base64) | No | No | No | 1-2 |
+| **Hash** (SHA-256) | No | Against accidents only, or when the hash arrives safely | No | 5 |
+| **Password hash** (PBKDF2, Argon2) | Protects stored passwords from being read back | n/a | n/a | 6 |
+| **HMAC** (HMAC-SHA256) | No | Yes | Yes, among holders of the shared key | 7 |
+| **Authenticated encryption** (AES-GCM) | Yes | Yes | Yes, among holders of the shared key | 8 |
+| **Digital signature** (RSA, ECDSA) | No | Yes | Yes, plus non-repudiation | 10 |
+| **TLS** (HTTPS) | Yes, in transit | Yes, in transit | Yes, of the server, via its certificate | 12-13 |
+
+Two things stand out already. Encoding reaches **no** goal at all; it is only a change of format. And no single tool reaches everything: a JWT, for example, uses a signature or HMAC for integrity and authenticity, but reaches no confidentiality, which is why its payload is readable (Part 14).
+
+## "It's encoded" and "it's hashed" do not mean "it's secret"
+
+Two phrases appear constantly in code reviews and design documents, and both are often used to answer a confidentiality question they cannot answer.
+
+**"It's encoded."** Encoding (Part 1) has public rules and no key. Base64, hex and URL encoding can be reversed by anyone in one line. Encoded data is exactly as secret as the original, which is to say not at all. A password in a Base64 cookie is a password in plain sight.
+
+**"It's hashed."** This one is more subtle. A hash cannot be run backwards, so it sounds secret. But anyone can compute a hash, which means anyone can **guess**: hash a likely input and compare. If the set of possible inputs is small or predictable, the hash gives the input away.
+
+Suppose PhotoDrop wants to share analytics with a partner without revealing users' email addresses, and decides to send SHA-256 hashes of the addresses instead. The partner receives:
+
+```text
+06BF49AC68979D50D14E203EEEE4724E247365C4897040D1AF89CBFB9736EBEB
+```
+
+The partner cannot reverse it. But they have a list of email addresses of their own, and they can hash each one and compare. The hands-on section below does exactly that. Email addresses, phone numbers, dates of birth and short passwords are all guessable inputs, and hashing them gives no confidentiality. Part 6 explains how password storage deals with this.
+
+So when someone says "it's encoded" or "it's hashed", the follow-up question is always: **"Who can turn it back into the original, and how?"**
+
+## Kerckhoffs's principle: the secret is the key
+
+In 1883, a Dutch-born linguist and cryptographer named Auguste Kerckhoffs wrote a set of rules for military ciphers. One of them has become the founding rule of modern cryptography: **a system should stay secure even if everything about it, except the key, is public.**
+
+In other words, the security must live entirely in the **key**, never in keeping the **method** secret. The reasons are practical:
+
+- **Methods leak.** Code is decompiled, documentation is shared, employees leave, and attackers can study the system's behaviour. .NET assemblies in particular are easy to decompile back into readable C#. If knowing the algorithm is enough to break your protection, it is already broken.
+- **Keys are easy to change; methods are not.** If a key leaks, you generate a new one (Part 11 covers rotation). If a secret method leaks, you have to redesign and redeploy the system.
+- **Public methods get examined.** AES, SHA-256 and the signature algorithms in this topic are published standards that the world's cryptographers have tried to break for decades. A home-made method has been examined by one person.
+
+Keeping a design private is not wrong in itself, and it can slow attackers down. The mistake is **relying** on it, a habit known as **security through obscurity**. "Nobody will guess that we XOR the data with our company name" is not protection.
+
+## Don't roll your own crypto
+
+The practical consequence of everything above is a rule repeated by security engineers everywhere: **don't roll your own crypto.** It means two things, and the second matters more for application developers.
+
+**Don't invent algorithms.** Designing a secure cipher or hash function takes specialists years, and most new designs from experts are broken anyway. Use the standard ones.
+
+**Don't assemble the standard pieces yourself unless you must.** Using AES is not enough to be safe. Real-world failures almost always come from how correct pieces are put together:
+
+- encrypting without detecting tampering (Part 8);
+- reusing a value that must be used only once (Part 8);
+- comparing an HMAC with ordinary `==`, which leaks timing information (Part 7);
+- hashing passwords with a fast hash instead of a slow one (Part 6);
+- generating "random" tokens with a predictable generator (Part 4);
+- trusting the algorithm name written inside a token (Part 15 and the JWT topic).
+
+Each of these is a single line of code that looks correct and passes every functional test. The fix is to use the highest-level, well-reviewed API that solves your actual problem:
+
+| Problem | Reach for |
+| --- | --- |
+| Storing user passwords | ASP.NET Core Identity's password hasher (Part 6) |
+| Protecting a cookie or a value that round-trips through the browser | ASP.NET Core Data Protection |
+| Issuing and checking tokens | The JWT handlers in `Microsoft.IdentityModel` and ASP.NET Core authentication |
+| Encrypting data at rest in Azure | The storage service's built-in encryption, with keys in Key Vault |
+| Data in transit | HTTPS everywhere |
+
+ASP.NET Core Data Protection is a good example of the idea. Its documentation describes it as a stack that is easy to use correctly and difficult to use incorrectly: it chooses the algorithms, generates and rotates the keys, and gives the developer two methods, `Protect` and `Unprotect`. You still need to understand what it does, which is the point of this topic, but you do not need to rebuild it.
+
+This topic shows lower-level APIs such as `SHA256.HashData` and `AesGcm` so that nothing remains a black box. Understanding how they work is how you choose and configure the high-level tools correctly. It is not an invitation to replace them.
+
+## Hands-on: un-hashing an email address by guessing
+
+This exercise shows why "it's hashed" does not mean "it's secret". It uses SHA-256, a hash function that Part 5 explains in detail; for now, all that matters is that it turns any input into a fixed 64-character fingerprint, the same input always gives the same fingerprint, and it cannot be run backwards.
+
+Define a small helper that hashes a string. It uses calls that work in both Windows PowerShell 5.1 and PowerShell 7:
+
+```powershell
+function Get-Sha256Hex([string] $text) {
+    $sha   = [System.Security.Cryptography.SHA256]::Create()
+    $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))
+    [BitConverter]::ToString($bytes) -replace '-', ''
+}
+```
+
+Pretend the partner received this "anonymous" value:
+
+```powershell
+$received = '06BF49AC68979D50D14E203EEEE4724E247365C4897040D1AF89CBFB9736EBEB'
+```
+
+The partner cannot reverse it, but they can guess. Here the guesses are a short list; in reality it would be millions of known email addresses, and a laptop can hash millions of values a second:
+
+```powershell
+$guesses = 'bob@photodrop.example', 'carol@photodrop.example', 'alice@photodrop.example'
+
+foreach ($guess in $guesses) {
+    if ((Get-Sha256Hex $guess) -eq $received) { "Match: $guess" }
+}
+```
+
+```text
+Match: alice@photodrop.example
+```
+
+The hash was never "decrypted". It was simply recomputed from a good guess. That is enough to break confidentiality whenever the inputs are guessable.
+
+### Sorting real examples into the three goals
+
+As a second exercise, decide which goal each of these PhotoDrop protections serves, and which tool would reach it. The answers follow.
+
+1. A photo in a private album must not be readable from a stolen backup.
+2. The server must refuse an upload whose bytes were damaged on the way.
+3. A "payment received" webhook must be rejected unless it truly came from the payment provider.
+4. Users must be able to check that a downloaded PhotoDrop desktop installer is the genuine one.
+5. A reset link sent by email must not be usable by anyone who merely guesses its address.
+
+Answers: (1) confidentiality, encryption at rest. (2) integrity against accidents, a hash; or, if deliberate changes matter too, HTTPS for the upload. (3) authenticity and integrity, an HMAC with a key shared with the provider. (4) integrity and authenticity: a published SHA-256 fingerprint on PhotoDrop's HTTPS site, or better, a code signature. (5) none of the three directly: it is unpredictability, which the next part covers.
+
+## Further reading
+
+- [Overview of encryption, signatures, and hash algorithms in .NET](https://learn.microsoft.com/en-us/dotnet/standard/security/cryptographic-services): Microsoft's own list of the goals (confidentiality, integrity, authentication, non-repudiation) and the primitives that reach them
+- [Azure Storage encryption for data at rest](https://learn.microsoft.com/en-us/azure/storage/common/storage-service-encryption): what "encrypted at rest" means in practice, and who manages the keys
+- [ASP.NET Core Data Protection overview](https://learn.microsoft.com/en-us/aspnet/core/security/data-protection/introduction): a high-level API designed so developers do not assemble the pieces themselves
+
+## Common questions
+
+**Isn't HTTPS enough? Why learn the rest?**
+HTTPS protects data in transit between two machines, and that is a large part of security. It does nothing for data at rest, for tokens that must be checked by a different server, for passwords in a database, for webhooks that arrive from third parties, or for anything once it has been decrypted at the other end. Each of those needs a different tool.
+
+**What is the difference between integrity and authenticity?**
+Integrity asks "has this changed?". Authenticity asks "who made this?". In practice they go together: a proof of origin is useless if the content could have been changed afterwards, so tools that give authenticity (HMAC, signatures) give integrity too. A plain hash is the case where you get some integrity without authenticity.
+
+**Does encryption also prove the data was not changed?**
+Not by itself. Some older ways of encrypting let an attacker change the encrypted bytes in ways that produce predictable changes after decryption, without knowing the key. Modern **authenticated encryption**, such as AES-GCM, adds a tamper check so that any change is detected. Part 8 explains this, and it is the reason to prefer AES-GCM.
+
+**If the algorithm is public, what stops an attacker?**
+The key. Good algorithms are designed so that knowing exactly how they work does not help without the key, and keys are long enough (Part 4) that guessing them is not feasible. That is Kerckhoffs's principle, and it is why public, heavily studied algorithms are trusted more than secret ones.
+
+**Is it ever acceptable to write crypto code from scratch?**
+For learning, yes: building a JWT by hand, as Part 14 does, is the best way to understand one. For production, use well-reviewed libraries and the highest-level API that fits. If you do have to combine primitives directly, follow published guidance exactly and have the design reviewed.
+
+**Where does authorization fit into this?**
+It sits on top. Cryptography can prove who sent a request (authenticity) and that it was not changed (integrity). Deciding whether that person may delete album 42 is an authorization rule in the application. A perfectly authentic request from Alice to delete Bob's album must still be refused.
+
+**Why is a hashed email address not anonymous?**
+Because anyone can hash candidate email addresses and compare. If the attacker has a list that includes the real address, the match reveals it. The same applies to phone numbers and any other input with a limited, guessable set of values.

@@ -1,0 +1,296 @@
+---
+title: "Randomness, and how to make a secret token"
+date: 2026-12-05
+status: written
+minutes: 16
+order: 4
+lead: "Every key, every reset link and every session id is only as strong as the random numbers behind it. This part shows why predictable numbers break security, explains the difference between System.Random and RandomNumberGenerator, makes entropy concrete, works out why 128 or 256 bits is enough, and builds a proper secret token with a recognisable prefix. It also explains why a GUID is an identifier, not a secret."
+---
+
+Part 3 ended with an odd one out. A password reset link must not be usable by anyone who merely guesses it. That is not confidentiality, integrity or authenticity. It is **unpredictability**, and it underpins all three: an encryption key that can be guessed protects nothing, and an HMAC key that can be guessed proves nothing. Before any key or token can be trusted, it has to come from a source of randomness that an attacker cannot predict.
+
+## The problem: a guessable reset link
+
+PhotoDrop lets users reset a forgotten password. Alice types her email address, and PhotoDrop emails her a link:
+
+```text
+https://photodrop.example/reset?token=XXXX
+```
+
+Whoever opens a link with a valid token can choose a new password for Alice's account. So the token is, for a short time, as powerful as her password. Now consider some ways a developer might generate it.
+
+| Approach | Why it fails |
+| --- | --- |
+| An incrementing number: `1001`, `1002`, `1003` | Request a reset for your own account, see `1002`, and Alice's is probably `1001` or `1003` |
+| The current time in seconds | An attacker who requests Alice's reset knows the time to within a few seconds, so only a handful of values are possible |
+| A hash of her email address | Anyone can compute the same hash (Part 3 showed this), and it never changes |
+| `new Random().Next()` | Looks random, but comes from a generator designed for speed and statistical spread, not unpredictability; it is the wrong tool, as the next section explains |
+| `RandomNumberGenerator.GetBytes(32)` | Correct: 256 bits from a cryptographic generator |
+
+The first three are obviously predictable. The fourth is the dangerous one, because its output **looks** random, passes casual inspection and works perfectly in every test.
+
+## How computers make "random" numbers
+
+A computer is built to be deterministic: the same instructions on the same input give the same result. So most "random" numbers in software come from a **pseudo-random number generator** (PRNG): an algorithm that starts from an initial value, called the **seed**, and produces a long sequence of numbers that look random by repeatedly scrambling an internal state.
+
+The crucial property: **the same seed always produces the same sequence.** That is a feature for simulations, games and tests, which want reproducible results. It is fatal for security. If an attacker can learn or guess the seed, or reconstruct the internal state from some outputs, they can compute every future value.
+
+### System.Random
+
+`System.Random` is .NET's general-purpose PRNG. Microsoft's documentation describes it as a pseudo-random number generator that produces numbers meeting "certain statistical requirements for randomness", and states that two `Random` objects created with the same seed produce the same series of numbers. It also says plainly that to generate a cryptographically secure random number, such as one suitable for a random password, you should use the `RandomNumberGenerator` class instead.
+
+Statistical randomness and unpredictability are different things. A sequence can be perfectly spread out, with every value equally common, and still be completely predictable to someone who knows how it was produced. `System.Random` is designed for the first property only. For many such generators, an attacker who sees enough consecutive outputs can work out the internal state and predict what comes next.
+
+`System.Random` is the right choice for shuffling a playlist, picking a random tip of the day, or generating test data. It is the wrong choice for anything an attacker would benefit from guessing.
+
+### Cryptographic random number generators
+
+A **cryptographically secure pseudo-random number generator** (CSPRNG) is held to a much stricter standard. Microsoft's overview of .NET cryptography states the requirement: its output must be computationally infeasible to predict with a probability better than one half. In plain words: even after seeing any amount of previous output, an attacker cannot guess the next bit better than by flipping a coin.
+
+A CSPRNG achieves this in two ways:
+
+- It is seeded from **real-world unpredictability** collected by the operating system: tiny variations in hardware timing, interrupts, dedicated hardware random sources in the processor, and so on. These are unpredictable even to someone who knows exactly how the computer works.
+- Its scrambling algorithm is built from cryptographic primitives, so that knowing past outputs does not reveal the internal state.
+
+In .NET, the CSPRNG is `System.Security.Cryptography.RandomNumberGenerator`. It asks the operating system's cryptographic random source for bytes. You never seed it and never need to create an instance: the documentation says that using its static members is the preferred way to generate random values.
+
+| | `System.Random` | `RandomNumberGenerator` |
+| --- | --- | --- |
+| Designed for | Speed and statistical spread | Unpredictability |
+| Seeded by | A number (yours, or a default) | The operating system's entropy sources |
+| Same seed, same output? | Yes, by design | There is no seed you can set |
+| Use for | Games, simulations, sampling, test data | Keys, tokens, salts, nonces, passwords, session ids |
+
+## Entropy in plain words
+
+**Entropy** is a measure of unpredictability, counted in **bits**. One bit of entropy is the uncertainty of one fair coin flip: two equally likely outcomes. Every extra bit doubles the number of equally likely possibilities an attacker must consider.
+
+| Secret | Possible values | Entropy |
+| --- | --- | --- |
+| One coin flip | 2 | 1 bit |
+| A 4-digit PIN chosen at random | 10,000 | about 13 bits |
+| A 6-digit code chosen at random | 1,000,000 | about 20 bits |
+| 16 random bytes | 2^128 | 128 bits |
+| 32 random bytes | 2^256 | 256 bits |
+
+Three subtleties trip people up.
+
+**Entropy comes from how a value was chosen, not how it looks.** `Summer2026!` is 11 characters with upper case, lower case, digits and a symbol, and it has very little entropy, because people choose passwords like it all the time and attackers try those first. A 6-digit code from a CSPRNG has a known, honest 20 bits.
+
+**Encoding does not add entropy.** 32 random bytes have 256 bits of entropy. Written in hex they become 64 characters, and in Base64URL 43 characters. The text is longer, but there are still exactly 2^256 possibilities, because the encoding is reversible (Part 1).
+
+**Hashing does not add entropy either.** Hashing a timestamp produces something that looks random, but there are still only as many possibilities as there were timestamps. Part 3's email example showed the same: the attacker guesses the input, not the hash.
+
+## How many bits is enough?
+
+Suppose an attacker tries to guess a 128-bit token offline (with no server limiting their attempts), using hardware that tests a trillion (10^12) guesses per second, which is far beyond any ordinary attacker.
+
+```text
+possible values:  2^128           ≈ 3.4 × 10^38
+guesses per sec:  10^12
+time to try all:  3.4 × 10^26 seconds
+                ≈ 1 × 10^19 years
+```
+
+That is about a billion times the age of the universe (roughly 1.4 × 10^10 years). On average the attacker finds the right value halfway through, which changes nothing meaningful.
+
+That is why **128 bits** is the widely accepted minimum for secrets that must resist guessing, and **256 bits** is common for keys and long-lived secrets. The extra margin costs only 16 more bytes, and it guards against future improvements in hardware and attacks. A useful rule for a developer: **generate 32 random bytes (256 bits) for any token or key unless a specification says otherwise.** It is never wrong, and it means never having to argue about whether 128 is enough.
+
+### What about short codes?
+
+Six-digit codes sent by text message or shown in authenticator apps have only about 20 bits. They are safe only because of what surrounds them: they expire within minutes, they are tied to one account and one sign-in attempt, and the server allows only a few wrong guesses before locking. Without those limits, a million possibilities can be tried quickly. Long random tokens, by contrast, stay safe even if an attacker can make unlimited guesses.
+
+### Uniqueness as a bonus
+
+Random tokens also need to be unique: two users must not receive the same reset token. With 128 or more random bits you do not need to check. Even after generating billions of tokens, the chance of any two matching is negligible. With a short or predictable format, collisions and guesses become real risks.
+
+## Making a secret token properly
+
+Here is the recipe PhotoDrop uses for reset tokens, API keys and anything similar.
+
+**1. Generate the bytes from the CSPRNG.** 32 bytes gives 256 bits.
+
+```csharp
+byte[] bytes = RandomNumberGenerator.GetBytes(32);   // .NET 6+
+```
+
+**2. Encode them as text** so they can go in a URL, a header or an email. Base64URL (Part 2) is compact and URL-safe; hex is longer but easy to read aloud and compare.
+
+```csharp
+string body = Base64Url.EncodeToString(bytes);        // .NET 9+, 43 characters
+// .NET 8: WebEncoders.Base64UrlEncode(bytes)
+// or:     Convert.ToHexString(bytes)                 // 64 characters
+```
+
+**3. Add a short prefix** that says what the token is.
+
+```csharp
+string token = "pd_reset_" + body;
+```
+
+**Why a prefix?** Secrets leak in predictable ways: pasted into a chat, committed to a repository, written to a log. **Secret scanning** tools search code and text for things that look like secrets, but a random string of letters looks like many other things, so scanners either miss tokens or raise false alarms. A fixed, distinctive prefix makes your tokens easy to spot with a simple pattern.
+
+GitHub is the best-known example. In 2021 it changed its tokens to start with prefixes such as `ghp_` for personal access tokens and `gho_` for OAuth access tokens. Its engineering blog explains that the old tokens were plain 40-character hex strings that looked like SHA hashes, which made scanning inaccurate, and that the prefixes were expected to cut the false-positive rate to about 0.5%. GitHub also added a checksum at the end so that scanners can rule out random look-alikes without contacting GitHub. A prefix also helps people: anyone who finds `pd_reset_...` in a log knows at once what it is and who to tell.
+
+The prefix adds no security and no entropy. It is a label on the outside of the box. All the strength is in the random part.
+
+**4. Treat it as a secret for its whole life.**
+
+- Send it only over HTTPS.
+- Store a **hash** of the token in the database, not the token itself, so a database leak does not hand out working reset links. (This works for random tokens because, unlike email addresses, they cannot be guessed; Part 5 explains why.)
+- Make it **single-use** and give it a short **expiry**. The OWASP Forgot Password Cheat Sheet recommends exactly this: tokens generated by a cryptographically secure random number generator, long enough to resist guessing, stored securely, invalidated after use, and expiring after a suitable period.
+
+<Diagram title="The life of a PhotoDrop reset token">
+  <DiagramRow>
+    <DiagramNode title="Generate" sub="CSPRNG" items="32 random bytes" />
+    <DiagramArrow label="encode" />
+    <DiagramNode title="Token" sub="sent once by email" items="pd_reset_ + Base64URL" />
+    <DiagramArrow label="hash" />
+    <DiagramNode title="Database" sub="never the token itself" items="SHA-256 of token, expiry, used flag" />
+  </DiagramRow>
+</Diagram>
+
+### Random numbers in a range, and random strings
+
+Sometimes you need a random number in a range (say, a 6-digit code) rather than raw bytes. A common mistake is to take a random number and use `%` (remainder) to squeeze it into the range. Unless the range divides the generator's output evenly, some results come up slightly more often than others, a flaw called **modulo bias**. `RandomNumberGenerator` has helpers that avoid it:
+
+```csharp
+int code = RandomNumberGenerator.GetInt32(0, 1_000_000);   // 0 to 999,999, unbiased
+string sixDigits = code.ToString("D6");                    // keeps leading zeros
+```
+
+.NET 8 added further helpers, such as `RandomNumberGenerator.GetHexString` and `RandomNumberGenerator.GetString`, which build a random string directly from a set of allowed characters.
+
+## Why a GUID is not a secret
+
+A **GUID** (globally unique identifier, also called a UUID) is a 128-bit value written like `65bf829a-4cb8-4dbf-9c98-bfa211c1f7dd`. It is tempting to use one as a token: it looks random, `Guid.NewGuid()` is one call away, and it is 128 bits long. Don't.
+
+Microsoft's documentation for `Guid.NewGuid` is explicit. It recommends that applications **not** use `NewGuid` for cryptographic purposes, for two reasons it gives:
+
+- A version 4 GUID, which is what `NewGuid` creates, has a **partially predictable bit pattern**. Some of its 128 bits are fixed to mark the version and variant, so it is not a uniformly random value.
+- It carries **at most 122 bits of entropy**, whatever the platform, and some security policies require 128 bits or more.
+
+The same page says how the randomness is produced, and that history matters too. On Windows, `NewGuid` calls an operating system function that provides 122 bits of strong entropy. On other platforms, only from .NET 6 onward is it guaranteed to use a cryptographically secure generator; in earlier versions, it was not. And it ends by pointing to `RandomNumberGenerator` for anything that needs cryptographic random data.
+
+There is also a design reason. GUIDs are meant to be **identifiers**: they are designed to be unique, not unguessable. Some GUID versions are deliberately partly predictable. Version 7 GUIDs, which .NET 9 can create with `Guid.CreateVersion7()`, start with a timestamp so that they sort in creation order, which is great for database indexes and the opposite of what a secret needs. Because GUIDs are identifiers, developers routinely put them in URLs, logs and error messages without a second thought. A value that is treated as public by habit should never be the thing that grants access.
+
+So: use GUIDs to **name** things (an album id, a photo id). Use `RandomNumberGenerator` to create anything that **grants access**.
+
+## Hands-on: random bytes and tokens in PowerShell
+
+### The same seed, the same "random" numbers
+
+First, see a PRNG's predictability for yourself. Create two `System.Random` objects with the same seed and ask each for five numbers between 0 and 99:
+
+```powershell
+$a = New-Object System.Random 42
+$b = New-Object System.Random 42
+(1..5 | ForEach-Object { $a.Next(0, 100) }) -join ', '
+(1..5 | ForEach-Object { $b.Next(0, 100) }) -join ', '
+```
+
+```text
+66, 14, 12, 52, 16
+66, 14, 12, 52, 16
+```
+
+The two lines are always identical. The exact numbers may differ between .NET versions, which Microsoft's documentation also warns about, but the two sequences always match each other. Anyone who knows or guesses the seed gets the same "random" numbers you do.
+
+### 32 bytes from the CSPRNG
+
+In **PowerShell 7**, one line gets 32 cryptographically random bytes:
+
+```powershell
+# PowerShell 7 (.NET 6+)
+$bytes = [System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
+$bytes.Length
+```
+
+```text
+32
+```
+
+The static `GetBytes(int)` method was added in .NET 6, so Windows PowerShell 5.1 does not have it. There, create a generator and fill an array:
+
+```powershell
+# Windows PowerShell 5.1
+$bytes = New-Object byte[] 32
+[System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+```
+
+Run either version twice and you get completely different bytes each time, with no seed to share.
+
+### Turning the bytes into a token
+
+Encode the same bytes three ways:
+
+```powershell
+$base64    = [Convert]::ToBase64String($bytes)
+$base64Url = $base64.TrimEnd('=').Replace('+', '-').Replace('/', '_')
+$hex       = ([BitConverter]::ToString($bytes) -replace '-', '').ToLower()
+
+$base64
+$base64Url
+$hex
+"pd_reset_$base64Url"
+```
+
+```text
+vzEyb5eggnumEoCn+7bpu3M1x4TocLPsu1GOYGJnj3U=
+vzEyb5eggnumEoCn-7bpu3M1x4TocLPsu1GOYGJnj3U
+bf31326f97a0827ba61280a7fbb6e9bb7335c784e870b3ecbb518e6062678f75
+pd_reset_vzEyb5eggnumEoCn-7bpu3M1x4TocLPsu1GOYGJnj3U
+```
+
+Your values will differ; these came from one real run. Notice the `+` in the Base64 version became `-` in the Base64URL one, and the padding disappeared. All four lines carry exactly the same 256 bits of entropy; only the spelling differs.
+
+### A token generator in C#
+
+Put together, a small, correct token generator for a .NET 8 web app looks like this:
+
+```csharp
+using System.Security.Cryptography;
+using Microsoft.AspNetCore.WebUtilities;
+
+static string CreateResetToken()
+{
+    byte[] bytes = RandomNumberGenerator.GetBytes(32);        // 256 bits from the CSPRNG
+    return "pd_reset_" + WebEncoders.Base64UrlEncode(bytes);  // URL-safe, no padding
+}
+```
+
+Two lines, and both matter: the first decides whether the token can be guessed, the second decides whether it survives being put in a link.
+
+## Further reading
+
+- [RandomNumberGenerator class](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.randomnumbergenerator): the static methods, including `GetBytes`, `GetInt32`, `GetHexString` and `GetString`
+- [System.Random class](https://learn.microsoft.com/en-us/dotnet/api/system.random): how seeds work, and the pointer to `RandomNumberGenerator` for security
+- [Guid.NewGuid](https://learn.microsoft.com/en-us/dotnet/api/system.guid.newguid): Microsoft's own explanation of why GUIDs should not be used for cryptographic purposes
+- [Behind GitHub's new authentication token formats](https://blog.github.com/engineering/platform-security/behind-githubs-new-authentication-token-formats/): token prefixes, checksums and entropy, explained by GitHub
+- [OWASP Forgot Password Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Forgot_Password_Cheat_Sheet.html): how reset tokens should be generated, stored and expired
+
+## Common questions
+
+**Is `new Random()` without a seed safe, since the seed is not fixed?**
+No. Not knowing the seed in advance is not the same as being unpredictable. `System.Random` is built for speed and statistical spread, not to resist someone deliberately trying to predict it. Microsoft's documentation points to `RandomNumberGenerator` for anything security-related, and that is the only safe choice.
+
+**Is `RandomNumberGenerator` slow?**
+It is slower than `System.Random`, but generating 32 bytes takes a tiny fraction of a millisecond. For tokens, keys and salts, its speed never matters. Use `System.Random` only where security is irrelevant and you need millions of values quickly.
+
+**Does hashing a token or encoding it twice make it stronger?**
+No. Neither adds entropy. A token is exactly as strong as the number of equally likely values it could have been, which is fixed when the random bytes are generated. To make it stronger, generate more random bytes.
+
+**Why 32 bytes and not 16?**
+Sixteen bytes (128 bits) is already far beyond guessing. Thirty-two bytes (256 bits) adds a generous safety margin for very little cost, and it matches the key size of common algorithms such as AES-256 and HMAC-SHA256. Choosing 32 everywhere removes a decision you might get wrong.
+
+**Is a GUID good enough for a password reset link?**
+No. Microsoft recommends against using `Guid.NewGuid` for cryptographic purposes: a version 4 GUID has some fixed, predictable bits and at most 122 bits of entropy, and older .NET versions on some platforms did not guarantee a cryptographic source. GUIDs are designed to be unique identifiers, not secrets. Use `RandomNumberGenerator`.
+
+**Does a token prefix make it easier for attackers to guess?**
+No. The prefix is fixed and public, so it adds nothing to guess and takes nothing away. All the security is in the random part. The prefix exists so that people and scanning tools can recognise a leaked token quickly.
+
+**Why store a hash of the reset token rather than the token itself?**
+So that someone who reads the database, through a backup, a leak or an injection bug, does not get working reset links. When the user clicks the link, the server hashes the token from the URL and looks up the hash. This is safe with random tokens because 256 random bits cannot be guessed, unlike email addresses or passwords. Part 5 covers the hash, and Part 6 explains why passwords need something stronger.
+
+**What is a nonce, and is it the same as a random token?**
+A nonce is a "number used once": a value that must never repeat within some context. Some nonces must be random and unpredictable, others only unique. They appear in encryption (Part 8) and in sign-in protocols. Generating them with `RandomNumberGenerator` is the safe default.

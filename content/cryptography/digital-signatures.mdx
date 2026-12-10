@@ -1,0 +1,264 @@
+---
+title: "Digital signatures"
+date: 2026-12-05
+status: written
+minutes: 17
+order: 10
+lead: "A digital signature is a code that only the holder of a private key can create and that anyone with the public key can check. It fixes HMAC's biggest weakness, that every verifier could also forge. This part explains how signing and verifying work, exactly what a signature proves and what it does not, compares HMAC and signatures side by side (the same choice as HS256 versus RS256 in tokens), and shows signatures at work in code signing, certificates and tokens from Microsoft Entra."
+---
+
+Part 7 ended with a problem. HMAC proves a message is unchanged and came from someone holding the secret key, but **everyone who can check an HMAC can also create one**, because checking and creating use the same key. Part 9 introduced the tool that breaks that symmetry: a key pair, where the private key and the public key do different jobs.
+
+Part 9 used a key pair in one direction: anyone locks with the public key, only the owner unlocks with the private key. This part uses it in the other direction: only the owner can **sign** with the private key, and anyone can **check** with the public key.
+
+## The idea: a seal only one person can make
+
+Before digital anything, important letters were closed with a wax seal pressed from a signet ring. Only the owner had the ring. Everyone knew what the owner's seal looked like, so anyone receiving a letter could check it. Knowing what the seal looked like did not help anyone make one.
+
+A **digital signature** works the same way:
+
+- Only the holder of the **private key** can produce a valid signature for a message.
+- Anyone with the matching **public key** can check that signature.
+- Holding the public key gives no ability to sign.
+
+Compare with HMAC, where the "ring" and the "picture of the seal" were the same object.
+
+## Signing, step by step
+
+Signing a message has two steps:
+
+1. **Hash the message** (Part 5). A message can be any size, from a 50-byte JSON document to a 100 MB installer, but signature algorithms work on a small fixed-size value. So the signer first computes, for example, the SHA-256 of the message: 32 bytes that stand in for the whole thing.
+2. **Run the hash through the signature algorithm with the private key.** The output is the **signature**: a block of bytes (64 bytes for ECDSA with P-256, 256 or 384 bytes for RSA-2048 or 3072).
+
+The signer then sends or publishes the message **together with** the signature. The signature does not replace or hide the message; it travels beside it.
+
+Verifying also has two steps:
+
+1. **Hash the message as received**, with the same hash function.
+2. **Run the verify algorithm** with the hash, the signature and the signer's **public key**. The answer is simply **valid** or **invalid**.
+
+<Diagram title="Signing and verifying">
+  <DiagramRow>
+    <DiagramNode title="Signer" sub="holds the private key" items="hash the message, sign the hash" />
+    <DiagramArrow label="message + signature" />
+    <DiagramNode title="Anyone" sub="holds the public key" items="hash the message, verify signature against the hash" />
+    <DiagramArrow label="valid or invalid" />
+    <DiagramNode title="Result" sub="if valid" items="unchanged, signed by the key holder" />
+  </DiagramRow>
+</Diagram>
+
+If even one bit of the message changed in transit, step 1 of verifying produces a different hash, and the signature, which was made for the original hash, no longer matches. If someone replaced the signature with one made by a different private key, it will not verify against this public key.
+
+### "Encrypting with the private key" is the wrong picture
+
+You will often read that "a signature is the hash encrypted with the private key, and verifying decrypts it with the public key". That description comes from textbook RSA, where the mathematics happens to look like that, and it is a reasonable first intuition for RSA. But it is not true in general. ECDSA, for example, involves no encryption at all: its signature is a pair of numbers computed from the hash, the private key and a fresh random value, and verifying is a separate calculation that checks a relationship between them. Even for RSA, real signature schemes add padding that makes "signing" and "encrypting" quite different operations.
+
+The accurate mental model is simpler: **sign** is an operation only the private key can do, **verify** is an operation anyone with the public key can do, and the two are designed to agree only when nothing has changed.
+
+## What a signature proves
+
+When a signature verifies against a public key, you know two things:
+
+- **Integrity.** The message is exactly, byte for byte, what was signed.
+- **Origin.** It was signed by whoever holds the private key that matches this public key.
+
+Because only one party holds the private key (unlike an HMAC key, which both sides share), a signature also gives a degree of **non-repudiation**: the signer cannot easily claim someone else made it, since no one else could have. That is what makes signatures usable for contracts and legal documents, where a shared-secret scheme would not be: with HMAC, the receiver could have produced the code themselves.
+
+## What a signature does not prove
+
+These limits matter as much as the guarantees:
+
+- **It does not keep anything secret.** The message is right there next to the signature, fully readable. A signed JWT, for example, can be read by anyone who holds it. For secrecy, encrypt (Parts 8 and 9) or send over HTTPS.
+- **It does not prove who the key belongs to.** A signature proves "the holder of *this* key signed it". If an attacker gave you their public key while claiming it was PhotoDrop's, their signatures verify perfectly. Binding a public key to a real-world name is the job of certificates (Part 12) or of fetching the key from a trusted, well-known place (Part 11).
+- **It does not prove the message is recent.** A signed message stays valid forever. An attacker who captures one can replay it later, so signed data usually includes an expiry time or a unique id, as tokens do with their `exp` claim (Part 14).
+- **It does not prove the content is true or safe.** A signature on malware proves who signed the malware, not that it is harmless. Signing keys are stolen, and trusted parties make mistakes.
+
+## HMAC or signature?
+
+Both protect integrity and origin. The difference is who holds which key, and that decides when each is appropriate:
+
+| | HMAC (Part 7) | Digital signature |
+| --- | --- | --- |
+| Keys | One shared secret | A key pair: private and public |
+| Who can **create** a valid code | Anyone holding the secret | Only the private key holder |
+| Who can **verify** | Only those holding the same secret | Anyone with the public key |
+| Can a verifier forge? | **Yes**: verifying and creating use the same key | **No**: the public key cannot sign |
+| Key distribution | The secret must reach every verifier privately | The public key can be published openly |
+| Speed | Very fast (well under a microsecond) | Slower: tens of microseconds to milliseconds |
+| Size of the code | 32 bytes for HMAC-SHA256 | 64 bytes (P-256) to 384 bytes (RSA-3072) |
+| Proves which party signed | Only "one of the key holders" | Yes, the single private key holder |
+| Typical uses | Webhooks, storage signatures, tokens one service issues and checks itself | Certificates, code signing, signed documents, tokens checked by many services |
+
+The rule of thumb:
+
+- **Two parties who already share a secret, or one service checking its own data:** HMAC is simpler and faster.
+- **One issuer and many verifiers, or verifiers you do not fully trust, or no way to share a secret:** use signatures.
+
+This is exactly the choice JSON Web Tokens offer. A token header saying `"alg": "HS256"` means the token is protected with HMAC-SHA256: every API that checks it holds the issuer's secret, and so could mint its own tokens. `"alg": "RS256"` means an RSA signature with SHA-256: the issuer keeps the private key, publishes the public key, and any number of APIs can check tokens without being able to create them. Part 14 builds an HS256 token by hand; the later JWT topic goes into RS256 and key sets in depth.
+
+## The algorithms you will see
+
+Three signature schemes cover almost everything a developer meets:
+
+- **RSA with PKCS#1 v1.5 padding**, the oldest and most widely supported. It is deterministic: signing the same message with the same key always gives the same signature. In JWTs it is called `RS256` (with SHA-256). Its *encryption* padding has a history of attacks, but its signature padding remains in very wide, accepted use.
+- **RSA-PSS** (Probabilistic Signature Scheme), the modern RSA signature padding. It adds randomness, so each signature is different, and it has a stronger security proof. In JWTs it is `PS256`. In .NET you choose between them with `RSASignaturePadding.Pkcs1` and `RSASignaturePadding.Pss`.
+- **ECDSA**, signatures with elliptic curve keys (Part 9). With curve P-256 and SHA-256 it is called `ES256` in JWTs. Signatures are small (64 bytes) and signing is fast. Every ECDSA signature uses a fresh random number internally, so signing the same message twice gives two different signatures, both valid.
+
+That random number is ECDSA's one sharp edge: if it is ever reused, or is predictable, the private key can be calculated from two signatures. This has happened in real products, most famously a games console whose makers used the same value every time. Well-maintained libraries, including .NET's, handle it correctly (some generate it deterministically from the key and message to remove the risk). It is one more reason never to implement signature algorithms yourself.
+
+You may also see **EdDSA**, usually **Ed25519**, a newer elliptic curve signature scheme designed to be fast and hard to misuse; it is common in SSH keys and modern protocols.
+
+One .NET detail worth knowing: an ECDSA signature consists of two numbers, called `r` and `s`. .NET's `SignData` returns them, by default, simply concatenated at fixed size (64 bytes for P-256), which is also the layout JWTs use. Some other tools, such as OpenSSL, wrap the same two numbers in a structured DER encoding of about 70 to 72 bytes instead. If signatures from another system will not verify, the format is a common culprit; `SignData` and `VerifyData` have overloads that take a `DSASignatureFormat` to choose.
+
+## Where you meet signatures
+
+### Code signing
+
+When you download an installer on Windows, how does the system know it really comes from the publisher named in the prompt, and that nobody altered it on the way? **Authenticode**, Microsoft's code-signing format. The publisher signs a hash of the file with their private key and embeds the signature, along with their **certificate** (their public key plus their verified name, Part 12), inside the file itself. Windows verifies the signature before running the file, and the "Verified publisher" line in a User Account Control prompt comes from it. A file changed after signing, even by one byte, fails verification. The hands-on section checks signatures from PowerShell.
+
+The same idea protects much of a developer's supply chain: **NuGet packages** can be signed by their authors and by nuget.org, PowerShell can require signed scripts depending on its execution policy, and Git commits and tags can be signed so others can check who made them.
+
+### Signed documents
+
+PDF readers can show a "signed by" banner and warn if a document changed after signing. The document's hash is signed with the signer's private key, and the signer's certificate is embedded so readers can verify it and see who signed.
+
+### Certificates
+
+A certificate is itself a signed document. When PhotoDrop gets an HTTPS certificate, a **certificate authority** checks that PhotoDrop controls `photodrop.example`, then **signs** a statement saying "this public key belongs to `photodrop.example`, valid until this date". Browsers trust a small set of certificate authorities' public keys, so they can verify that signature and know the server's public key is genuine. This closes the gap left in the previous section: a signature proves who holds a key, and a certificate, by being signed by someone you already trust, tells you whose key it is. Part 12 explains certificates and the chain of trust in full, and Part 13 shows them in the TLS handshake.
+
+### Tokens from identity providers
+
+When you sign in to an app with **Microsoft Entra**, Entra issues tokens: JWTs (JSON Web Tokens) saying who you are and what the app may do. Microsoft's documentation describes the arrangement: Entra signs each token with the **private key** of a signing key pair, and applications verify the token's signature using the **public keys** Entra publishes, which they find through the tenant's OpenID Connect discovery document. Part 9's hands-on section downloaded those public keys as a JWK Set.
+
+This is the HMAC-versus-signature choice made at internet scale. Millions of applications check Entra tokens. With a shared secret, every one of them could forge tokens for every other. With signatures, they all hold only public keys, which are useless for forging. Entra rotates its signing keys periodically, and in an emergency immediately, and always publishes more than one; applications pick the right key using the token's `kid` (key id) header. Part 11 covers key sets and rotation; Part 14 takes a token apart.
+
+## Hands-on: sign, verify, tamper
+
+### ECDSA in C#
+
+Create a console app (`dotnet new console`) and replace `Program.cs` with:
+
+```csharp
+using System.Security.Cryptography;
+using System.Text;
+
+using ECDsa signer = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+
+byte[] message = Encoding.UTF8.GetBytes("Transfer album 'Holiday' to bob");
+byte[] signature = signer.SignData(message, HashAlgorithmName.SHA256);
+Console.WriteLine($"Signature ({signature.Length} bytes): {Convert.ToBase64String(signature)}");
+
+// A verifier only gets the public key
+string publicKeyPem = signer.ExportSubjectPublicKeyInfoPem();
+using ECDsa verifier = ECDsa.Create();
+verifier.ImportFromPem(publicKeyPem);
+
+Console.WriteLine($"Original message valid: {verifier.VerifyData(message, signature, HashAlgorithmName.SHA256)}");
+
+byte[] tampered = Encoding.UTF8.GetBytes("Transfer album 'Holiday' to eve");
+Console.WriteLine($"Tampered message valid: {verifier.VerifyData(tampered, signature, HashAlgorithmName.SHA256)}");
+
+byte[] secondSignature = signer.SignData(message, HashAlgorithmName.SHA256);
+Console.WriteLine($"Same message, same signature bytes? {signature.SequenceEqual(secondSignature)}");
+Console.WriteLine($"Second signature valid: {verifier.VerifyData(message, secondSignature, HashAlgorithmName.SHA256)}");
+
+try
+{
+    verifier.SignData(message, HashAlgorithmName.SHA256);
+}
+catch (CryptographicException ex)
+{
+    Console.WriteLine($"Signing with only the public key: {ex.Message}");
+}
+```
+
+```text
+Signature (64 bytes): QPX983X40SnSzftkE0cmQpIRVRYUZva0UTW1cZg5R2Q4rWUVh6bdmE8JoPLgJSjwOe4RJTQ+8l9OWo15n1O7og==
+Original message valid: True
+Tampered message valid: False
+Same message, same signature bytes? False
+Second signature valid: True
+Signing with only the public key: Key does not exist.
+```
+
+Every line demonstrates one point from this part:
+
+- **64 bytes**: an ECDSA P-256 signature, the two 32-byte numbers `r` and `s` side by side.
+- **The verifier never sees the private key.** It imports only the PEM public key, which is what an API receives when it downloads an identity provider's key set.
+- **`bob` changed to `eve` and verification fails.** The tampered message hashes differently, so the signature no longer fits. Producing a signature that fits needs the private key.
+- **Signing twice gives different bytes, and both verify.** That is ECDSA's per-signature randomness.
+- **The public key cannot sign.** The verifier object simply has no private key to use, so `SignData` throws. This is the property HMAC lacks.
+
+Also notice that the message itself was never hidden. The signature protects it from change, not from reading.
+
+### Check a signed file with Get-AuthenticodeSignature
+
+`Get-AuthenticodeSignature` is a built-in PowerShell cmdlet (Windows only) that verifies a file's Authenticode signature and reports the result. Try it on a Windows program:
+
+```powershell
+Get-AuthenticodeSignature C:\Windows\System32\notepad.exe |
+    Format-List Status, StatusMessage, SignatureType,
+        @{ n = 'Signer'; e = { $_.SignerCertificate.Subject } }
+```
+
+```text
+Status        : Valid
+StatusMessage : Signature verified.
+SignatureType : Catalog
+Signer        : CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US
+```
+
+`Valid` means the file's hash matches what was signed and the signer's certificate chains up to an authority this computer trusts (Part 12). `SignatureType : Catalog` is a Windows detail: instead of embedding a signature in every system file, Windows keeps signed **catalog** files that list the hashes of many files, and verifies against those. Programs you download usually show `Embedded`, with the signature inside the file.
+
+Now try the .NET runtime, then a file you just created:
+
+```powershell
+Get-AuthenticodeSignature 'C:\Program Files\dotnet\dotnet.exe'
+
+Set-Content -Path .\hello.ps1 -Value "'hello'"
+Get-AuthenticodeSignature .\hello.ps1 | Format-List Status, StatusMessage
+```
+
+```text
+SignerCertificate                         Status   Path
+-----------------                         ------   ----
+BB793DB742624269BB5F4515BBE9A3DF418F588D  Valid    dotnet.exe
+
+Status        : NotSigned
+StatusMessage : The file C:\demo\hello.ps1 is not digitally signed. ...
+```
+
+The long hexadecimal value under `SignerCertificate` is the signing certificate's **thumbprint**, a SHA-1 fingerprint of the certificate used to identify it (Part 9 introduced fingerprints). Your own script shows `NotSigned`. If you open a signed file in a hex editor and change a single byte, the status becomes `HashMismatch`: the signature is still there, but it no longer matches the content. You can also see the same information in File Explorer: right-click a signed `.exe`, choose **Properties**, and open the **Digital Signatures** tab.
+
+## Further reading
+
+- [Signing key rollover in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/signing-key-rollover): how Entra signs tokens and publishes its public keys
+- [ECDsa.SignData](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.ecdsa.signdata): the method used above, including signature formats
+- [Get-AuthenticodeSignature](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/get-authenticodesignature): checking Authenticode signatures from PowerShell
+- [.NET cryptography model](https://learn.microsoft.com/en-us/dotnet/standard/security/cryptography-model): `ECDsa` and `RSA` as the recommended signature classes
+
+## Common questions
+
+**Is a digital signature the same as an electronic signature, like a scanned handwritten one?**
+No. An "electronic signature" is a legal term for many things, including a typed name or a drawn squiggle, which prove nothing cryptographically. A digital signature is a mathematical value tied to the exact content and to a private key. Some electronic signature services use digital signatures underneath.
+
+**Does signing a message encrypt it?**
+No. The message stays fully readable; the signature travels next to it. If you need secrecy too, encrypt the message as well, or send it over HTTPS.
+
+**Why hash the message before signing instead of signing it directly?**
+Signature algorithms work on a small, fixed-size input, and they are slow. Hashing turns a message of any size into 32 bytes quickly, and then a single signature operation covers it. Because a good hash cannot feasibly be matched by a different message (Part 5), signing the hash is as good as signing the message.
+
+**Why does signing the same message twice with ECDSA give different signatures?**
+ECDSA mixes a fresh random number into each signature. Both signatures are valid for the same message and key. RSA with PKCS#1 v1.5 padding, by contrast, always gives the same signature for the same message and key.
+
+**If anyone can verify, how is that different from anyone being able to read?**
+Verifying answers one question, "was this signed by that key, and is it unchanged?". It gives no ability to create new signatures. Reading the message has nothing to do with the signature at all: the message was never hidden.
+
+**When should HMAC be used instead of a signature?**
+When the same party, or two parties who already share a secret, both create and check the codes: webhooks between two services, a service protecting its own cookies or links, storage requests to Azure with the account key. Use signatures when many parties must verify, when verifiers should not be able to forge, or when there is no safe way to share a secret.
+
+**What happens when a code-signing key is stolen?**
+The thief can sign anything, and it will verify as the real publisher. The publisher's certificate is then revoked, so that systems checking revocation stop trusting it, and a new key pair and certificate are issued. Timestamps added at signing time help systems decide which existing signatures were made before the theft. Part 12 covers revocation.
+
+**Can an app verify an Entra token's signature itself?**
+Yes, and the ASP.NET Core JWT bearer authentication handler does it for you: it downloads Entra's public keys from the discovery document, picks the one matching the token's `kid`, checks the signature, and then checks the claims. Doing it by hand is a good exercise for understanding (Parts 11 and 14), but production code should use the maintained library.
