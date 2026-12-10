@@ -1,0 +1,119 @@
+---
+title: "Learning path: OAuth 2.0 and OpenID Connect"
+date: 2026-12-10
+status: written
+minutes: 9
+order: 0
+lead: "The map for learning OAuth 2.0 and OpenID Connect properly: the problem they solve, every message of the authorization code flow, PKCE, the kinds of client, scopes and consent, the three tokens, the other flows, OpenID Connect, the security advice of OAuth 2.1, then a tiny authorization server built by hand and the same flows run against Microsoft Entra."
+---
+
+The [MCP series](/notes/mcp/learning-path) explained OAuth in three parts: [Part 7](/notes/mcp/oauth-from-the-beginning) gave the whole picture in one sitting, [Part 8](/notes/mcp/inside-a-token) opened a token, and [Part 9](/notes/mcp/oauth-for-mcp-servers) wired it into an MCP server. Those parts were the **overview**. They had to cover a lot of ground quickly, so each idea got a paragraph or a table and then the story moved on.
+
+This topic is the **full treatment**. Every idea from MCP Part 7 comes back with the time it deserves: the exact HTTP messages, the parameters and why each one exists, the attacks each rule stops, and code you can run. By the end you should be able to read any OAuth traffic in Edge DevTools and say what every line is doing, and build a small authorization server yourself.
+
+The same two rules as every series in this notebook apply. **No forward references**: no part leans on a term an earlier part has not built; when a later part covers something, the text only points at it. And **no permanent black boxes**: whenever a part says "the library does this", some part opens it up.
+
+## What you need first
+
+| Topic | Parts | What it gives this topic |
+| --- | --- | --- |
+| [HTTP](/notes/http/learning-path) | All, especially cookies and redirects | Every OAuth message is an ordinary HTTP request or redirect |
+| [Cryptography](/notes/cryptography/learning-path) | Base64URL, SHA-256, randomness, signatures | PKCE is a SHA-256 fingerprint; client assertions are signatures |
+| [JWT](/notes/jwt/anatomy-of-a-token) | The token format | Access tokens and ID tokens are usually JWTs; this topic does not re-teach the format |
+| [MCP Parts 7 to 9](/notes/mcp/oauth-from-the-beginning) | The overview | Helpful, not required: this topic starts from zero again |
+
+The [Azure Identity](/notes/azure-identity/oauth-2.0-and-tokens) and [Customer Identity](/notes/customer-identity/learning-path) topics set up real Microsoft Entra app registrations. This topic links to them for the portal steps instead of repeating them.
+
+## The running example
+
+The notebook's fictional photo service, **PhotoDrop**, plays the part of the service that holds the data:
+
+| Name | Address | Role in OAuth |
+| --- | --- | --- |
+| PhotoDrop sign-in server | `https://login.photodrop.example` | Authorization server |
+| PhotoDrop API | `https://api.photodrop.example` | Resource server |
+| PrintShop | `https://printshop.example` | A separate company that prints photo books: the classic OAuth client |
+| An AI assistant | on the user's machine | A second client, used where a public client matters |
+
+The demo user is **Asha Rahman** (`user-1042`). A second user, **Ben Okafor** (`user-2077`), appears when a part needs someone to attack or confuse. PhotoDrop's API defines four scopes: `albums.read`, `albums.write`, `photos.read` and `photos.write`.
+
+PrintShop's whole reason to exist in this topic is a single sentence: Asha wants PrintShop to read her albums so it can print a photo book, without giving PrintShop her password. Every part makes that sentence a little more precise.
+
+## The labs
+
+<Diagram title="Where the labs go">
+  <DiagramRow>
+    <DiagramNode title="Raw HTTP and small programs" sub="Parts 2 to 11" items="PowerShell, curl.exe, Edge DevTools, OAuthLab, Entra's public endpoints" />
+    <DiagramArrow label="then" />
+    <DiagramNode title="ToyAuth" sub="Part 12" items="a tiny authorization server at localhost:7300, for learning only" />
+    <DiagramArrow label="then" />
+    <DiagramNode title="Microsoft Entra" sub="Part 13" items="the same flows against a production identity platform" />
+  </DiagramRow>
+</Diagram>
+
+- **Raw HTTP first.** Part 2 reads a real authorization server's discovery document, and Part 3 traces each message of a sign-in by hand: an authorize URL built in PowerShell, the token request as a `.http` file, and deliberately broken requests sent to Microsoft Entra's publicly documented v2.0 endpoints to read the real errors. PhotoDrop does not exist, so these are templates until Part 12 gives them a real server.
+- **OAuthLab** is a small .NET 10 console app created in Part 4 and grown through Part 7: the PKCE pair, a loopback sign-in listener, client authentication, and classes that read the token response and manage a token set.
+- **Small programs in Parts 8 to 11**: a machine client that caches its token (Part 8), an ID token validator (Part 9), an API that introspects tokens (Part 10) and a DPoP proof builder (Part 11). Where one needs an authorization server that does not exist yet, Part 12 runs it against ToyAuth.
+- **ToyAuth** (Part 12) is a deliberately tiny authorization server in one ASP.NET Core minimal API at `https://localhost:7300`: discovery, a key set, a login and consent page for Asha or Ben, a token endpoint that insists on PKCE, refresh, client credentials, UserInfo, introspection and revocation. PowerShell drives it, and so does PrintShop as a small ASP.NET Core app at `https://localhost:7310`. Building it is the best way to understand what every check is for. It is a learning tool and must never be used for anything real.
+- **Microsoft Entra** (Part 13) runs the same flows against a production platform, with `Microsoft.Identity.Web`, so that the differences between "the standard" and "one real implementation" become visible.
+
+The [OAuth for MCP Servers](/notes/mcp-oauth/learning-path) topic extends ToyAuth later with dynamic registration, client ID metadata documents, resource indicators and token exchange.
+
+## The parts
+
+**Part 1: [The problem OAuth solves: delegation instead of passwords](/notes/oauth/the-problem-oauth-solves).** The password-sharing anti-pattern and exactly what is wrong with it, delegation as the alternative, why OAuth is about authorization and not authentication (and what goes wrong when it is used as a login), the history from OAuth 1.0 to 2.0 to the 2.1 draft, and a map of the RFCs that make up "OAuth" today.
+
+**Part 2: [Roles and channels: who talks to whom, and by which road](/notes/oauth/roles-and-channels).** The four roles (resource owner, client, authorization server, resource server) in depth, the three endpoints and how to find them on a real server, the front channel of browser redirects versus the back channel of direct HTTPS calls, what a client registration contains (client ID, redirect URIs, client type), and what each party trusts and checks.
+
+**Part 3: [The authorization code flow, request by request](/notes/oauth/authorization-code-flow).** One sign-in traced request by request in raw HTTP: the authorize request and each parameter, `state`, sign-in, consent, the redirect carrying a code, the token request, and the token response JSON. Then the same messages on Microsoft Entra, built in PowerShell and a `.http` file, captured in Edge DevTools, a real error from Entra, and why the flow returns a code before a token.
+
+**Part 4: [PKCE: making a stolen code worthless](/notes/oauth/pkce).** The code interception and code injection attacks, the code verifier and code challenge, S256 computed by hand in PowerShell and in C# and checked against the RFC's own example, why the `plain` method exists and should not be used, the downgrade attack, why confidential clients use PKCE too, and how a client knows a server supports it.
+
+**Part 5: [Public and confidential clients: who can keep a secret](/notes/oauth/clients-public-and-confidential).** Web server apps, single-page apps, desktop and mobile apps and command-line tools; loopback and custom-scheme redirects with a working loopback listener in C#; how a client proves who it is (`client_secret_basic`, `client_secret_post`, `private_key_jwt`, mutual TLS); and secrets versus certificates versus federated credentials.
+
+**Part 6: [Scopes and consent: asking for exactly enough](/notes/oauth/scopes-and-consent).** Designing scopes for an API, naming them by resource, how scope relates to audience, consent screens, administrator consent, incremental consent, least privilege, why the scopes granted can differ from the scopes requested, and enforcing scopes in the API.
+
+**Part 7: [Access, ID and refresh tokens: which token is for whom](/notes/oauth/access-id-and-refresh-tokens).** Which token is for whom, opaque versus JWT access tokens and the RFC 9068 profile, why an ID token must never be sent to an API, refresh tokens with rotation and reuse detection, `offline_access`, every field of the token response, and handling tokens in a C# client.
+
+**Part 8: [Machine and device flows: no person, or no browser](/notes/oauth/machine-and-device-flows).** Client credentials, where no person is present, with a token source that caches; the device authorization grant for TVs and command-line tools, with its `device_code`, polling and `slow_down`, tried against Microsoft Entra; and a pointer to token exchange.
+
+**Part 9: [OpenID Connect: the identity layer on top of OAuth](/notes/oauth/openid-connect).** The ID token claim by claim (`iss`, `sub`, `aud`, `nonce`, `auth_time`, `amr`, `acr`) and an ID token validator in C#, nonce versus state, the UserInfo endpoint, the discovery document field by field, `prompt`, `max_age` and `login_hint`, and signing out.
+
+**Part 10: [Introspection and revocation: asking about a token, and cancelling one](/notes/oauth/introspection-and-revocation).** Asking the authorization server about an opaque token (RFC 7662), caching introspection results in an ASP.NET Core API, cancelling a token (RFC 7009), what Microsoft Entra does instead, and when JWT access tokens are the better choice.
+
+**Part 11: [OAuth 2.1 and the security advice: what changed, and which attacks each rule stops](/notes/oauth/oauth-21-and-security-advice).** Why the implicit and password grants were removed, exact redirect matching, and the attacks in the security best current practice (RFC 9700): CSRF, code injection, mix-up, open redirectors, token leakage, refresh token theft and clickjacking; then audience restriction and sender-constrained tokens with DPoP and mutual TLS.
+
+**Part 12: [A toy authorization server: ToyAuth, built from scratch](/notes/oauth/a-toy-authorization-server).** Building ToyAuth step by step: discovery, the key set, `/authorize` with login and consent, `/token` with the PKCE check and single-use codes, client credentials and refresh, UserInfo, introspection and revocation. Then driving it from PowerShell, breaking it on purpose, and signing in to PrintShop as a small ASP.NET Core client using `AddOpenIdConnect`.
+
+**Part 13: [The real thing with Entra: the same flows against Microsoft's authorization server](/notes/oauth/the-real-thing-with-entra).** The same flows against Microsoft Entra: app registrations for PrintShop and the PhotoDrop API, `Microsoft.Identity.Web` for sign-in and calling the API, reading the traffic, what Entra adds on top of the standards, and where it differs from the advice in Part 11.
+
+**Part 14: [Common mistakes: reviewing a flawed OAuth integration, and the checklists](/notes/oauth/common-mistakes).** A review of a deliberately flawed OAuth integration, the checklists for clients, APIs and authorization servers, and where to go next.
+
+<NoteToSelf>"OAuth" is not one document. It is a core framework (RFC 6749) plus a family of later RFCs that fix, extend and tighten it, with OAuth 2.1 gathering the essentials into one draft. Whenever a part states a rule, it names the document the rule comes from, so you can check it yourself.</NoteToSelf>
+
+## Common questions
+
+**Is the MCP series required first?**
+No. This topic starts from zero. MCP Parts 7 to 9 are a faster overview of the same ground; if you have read them, the early parts here will feel familiar and then go much deeper.
+
+**Why build an authorization server that will never run in production?**
+Because most OAuth bugs are misunderstandings of what the server checks and why. Writing the checks once, in Part 12, makes the rules in the other parts concrete. ToyAuth is never meant to protect anything real.
+
+**Is this about Microsoft Entra or about OAuth?**
+About OAuth and OpenID Connect, the open standards. Entra appears as the main real-world example, because its endpoints are public and well documented, and Part 13 is entirely about it. The same ideas apply to any standards-based identity provider.
+
+**Is an Azure subscription needed?**
+Not for Parts 1 to 12. Reading Entra's public discovery document and sending a deliberately broken request need no account. Part 13, and the optional full sign-in mentioned in Part 3, need a Microsoft Entra tenant, which the Azure Identity topic shows how to get.
+
+**Which .NET version does the code use?**
+.NET 10, with the `dotnet` CLI. PowerShell examples run in Windows PowerShell 5.1 and in PowerShell 7.
+
+**Where does OAuth 2.1 fit?**
+OAuth 2.1 is an Internet-Draft that consolidates OAuth 2.0 with the security lessons learned since 2012. This topic teaches the 2.1 way from the start (PKCE everywhere, no implicit or password grants, exact redirect matching) and Part 11 explains each change.
+
+## Further reading
+
+- [RFC 6749: The OAuth 2.0 Authorization Framework](https://datatracker.ietf.org/doc/html/rfc6749)
+- [The OAuth 2.1 Authorization Framework (Internet-Draft)](https://datatracker.ietf.org/doc/draft-ietf-oauth-v2-1/)
+- [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html)
+- [OAuth 2.0 and OpenID Connect protocols on the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols)

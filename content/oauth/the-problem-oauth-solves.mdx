@@ -1,0 +1,228 @@
+---
+title: "The problem OAuth solves: delegation instead of passwords"
+date: 2026-12-10
+status: written
+minutes: 15
+order: 1
+lead: "Before OAuth, the way to let one service use your data on another was to hand over your password. This part takes that pattern apart, shows what delegation means instead, explains why OAuth is about authorization rather than login (and the real attack that follows from confusing the two), and walks through the history from OAuth 1.0 to the OAuth 2.1 draft with a map of the RFCs that make up OAuth today."
+---
+
+Asha Rahman keeps her photos on **PhotoDrop**. She wants **PrintShop**, a different company, to print a photo book from one of her albums. For that, PrintShop's servers need to read her albums from PhotoDrop's API.
+
+That is the entire problem. Everything in this topic, every parameter and every token, exists to make that one sentence safe: *PrintShop may read Asha's albums, for a while, and nothing else, and Asha can change her mind.*
+
+[MCP Part 7](/notes/mcp/oauth-from-the-beginning) told this story in a few paragraphs. This part slows it down, because the reasons behind each design choice are what make the rest of OAuth make sense.
+
+## The password anti-pattern
+
+The oldest solution is the obvious one. PrintShop shows a form: "Enter your PhotoDrop username and password". It stores them, signs in to PhotoDrop as Asha, and downloads the album. In the late 2000s many sites worked exactly like this, to import contacts from webmail or post to social networks. The technique even had a name, **screen scraping**, when the site then read the pages a person would see.
+
+The pattern is called an **anti-pattern**: a solution that looks reasonable and causes predictable harm. Here is the harm, one problem at a time.
+
+| Problem | What actually happens |
+| --- | --- |
+| **All or nothing** | PrintShop needs to read one album. With the password it can delete every photo, change the email address and close the account. Nothing limits it to the job |
+| **No end date** | The password keeps working until Asha changes it, years later perhaps |
+| **No selective withdrawal** | To stop PrintShop, Asha must change her password, which also breaks every other app she gave it to |
+| **The secret spreads** | The password now sits in PrintShop's database. A breach at PrintShop is a breach of Asha's PhotoDrop account, and of every other site where she reused it |
+| **PhotoDrop is blind** | Every request looks like Asha herself. PhotoDrop cannot show "apps with access", cannot rate-limit PrintShop separately and cannot tell Asha what happened |
+| **Stronger sign-in breaks it** | If PhotoDrop adds multifactor authentication or passkeys (see the [Passwords, MFA and Passkeys](/notes/passwords-mfa-passkeys/learning-path) topic), PrintShop's stored password stops working, so the pattern actively discourages better security |
+| **Users learn a bad habit** | People get used to typing one site's password into another site's form, which is exactly what a phishing page asks them to do |
+
+The last two rows are easy to miss and matter most. A design that only works if users hand passwords to third parties makes the whole web less safe, not just one integration.
+
+<Callout label="Why it matters">The password anti-pattern is not history. Any "connect your account" form that asks for another service's password, an API that accepts a user's username and password from a third-party app, or a script that stores a colleague's password to call a service is the same pattern. OAuth exists so that none of these are needed.</Callout>
+
+## What Asha actually wants: delegation
+
+Put Asha's wish precisely, and four separate properties appear:
+
+1. **Limited**: read albums, not delete photos.
+2. **Time-bound**: for a while, not forever.
+3. **Revocable on its own**: cancelling PrintShop's access must not affect anything else.
+4. **Password-free for the third party**: PrintShop never sees, stores or types her password.
+
+Granting someone a limited, revocable ability to act for you is called **delegation**. Humans do it all the time: a power of attorney limited to one property sale, a hotel key card that opens one room until checkout, a car's valet key that starts the engine but does not open the boot. In each case the holder gets a narrow **capability** (a right to do one kind of thing) rather than your identity.
+
+OAuth is a standard way to hand out that kind of capability on the web. In OAuth terms:
+
+- Asha is the **resource owner**: the person whose data it is.
+- PrintShop is the **client**: the application that wants access.
+- PhotoDrop runs an **authorization server**, which asks Asha and issues the capability, and a **resource server** (its API), which accepts it.
+- The capability itself is an **access token**: a string PrintShop sends with each API call, which carries a limited set of permissions called **scopes**, for a limited time.
+
+Part 2 takes each of those roles apart. For now, compare the two worlds directly:
+
+| Property | Password given to PrintShop | Access token given to PrintShop |
+| --- | --- | --- |
+| What it allows | Everything Asha can do | Only the scopes Asha approved, such as `albums.read` |
+| How long | Until the password changes | Minutes to an hour, renewable within limits Asha controls |
+| Withdrawing it | Change the password everywhere | Remove PrintShop in PhotoDrop's "connected apps" list; nothing else changes |
+| Where Asha types her password | On PrintShop's site | Only on PhotoDrop's own sign-in page |
+| What PhotoDrop sees | Asha, again and again | PrintShop, acting for Asha, with these scopes |
+| Effect of PhotoDrop adding MFA | PrintShop breaks | Nothing: Asha completes MFA on PhotoDrop's page |
+
+The last row deserves a moment. Because Asha signs in on PhotoDrop's own page, PhotoDrop is free to ask for a password, a passkey, a second factor or anything else, and PrintShop does not need to know. OAuth separates **how a person proves who they are** from **what an app may do**, and that separation is what lets each side improve independently.
+
+## Authorization, not authentication
+
+Two words are used loosely in everyday speech and precisely in security:
+
+- **Authentication** answers "who are you?". Typing a password, using a passkey or approving a sign-in on a phone are authentication.
+- **Authorization** answers "what may you do?". A permission check, a role, a scope are authorization.
+
+The [HTTP topic](/notes/http/proving-who-you-are-on-each-request) and [MCP Part 6](/notes/mcp/who-is-calling) both drew this line. OAuth sits firmly on the authorization side. RFC 6749, the OAuth 2.0 specification, describes itself as a framework that "enables a third-party application to obtain limited access to an HTTP service". It says how a client gets a token and how it presents it. It deliberately says nothing about how the user signs in at the authorization server, and nothing about how the client should learn who the user is.
+
+Authentication does still happen during an OAuth flow: Asha has to sign in to PhotoDrop before she can approve anything. But that is PhotoDrop authenticating Asha for its own purposes. The result handed to PrintShop is a statement about **access**, addressed to PhotoDrop's API, not a statement about **identity** addressed to PrintShop.
+
+### What goes wrong when OAuth is used as a login
+
+The difference sounds academic until you see the attack it causes. For years, many sites built "Sign in with X" on plain OAuth like this:
+
+1. Run an OAuth flow and receive an access token.
+2. Call the provider's API, for example `GET /me`, with the token.
+3. Whoever `/me` returns is the person now signed in to this site.
+
+Imagine PrintShop added "Sign in with PhotoDrop" this way. Now imagine a second, malicious app, **ShadyFilters**, that Asha also connected to PhotoDrop once, to try some photo filters. ShadyFilters legitimately holds an access token for Asha. Here is the attack:
+
+<Diagram title="Using an access token as a login">
+  <DiagramRow>
+    <DiagramNode title="1. Asha uses ShadyFilters" sub="a normal OAuth flow" items="ShadyFilters receives a genuine access token for Asha" />
+    <DiagramArrow />
+    <DiagramNode title="2. The attacker replays it" sub="at PrintShop" items="presents Asha's token to PrintShop's sign-in step" />
+    <DiagramArrow />
+    <DiagramNode title="3. PrintShop calls /me" sub="the token is genuine" items="PhotoDrop answers: this is Asha. PrintShop signs the attacker in as Asha" />
+  </DiagramRow>
+</Diagram>
+
+Nothing was forged. The token was real, signed, unexpired, issued by PhotoDrop for Asha. The flaw is that it was **issued to ShadyFilters**, and PrintShop never checked. An access token says "the bearer may call this API for Asha". It does not say "the bearer is Asha", and it does not say "this was issued to PrintShop". Any app that ever received a token for Asha could sign in to PrintShop as her.
+
+This is often called the **token substitution** or **confused login** problem, and it is the reason **OpenID Connect** exists. OpenID Connect, built on top of OAuth, adds an **ID token**: a signed statement about who signed in, whose audience is the client's own ID. PrintShop can check that the ID token was issued **to PrintShop**, so a token issued to ShadyFilters is refused. Part 9 covers OpenID Connect fully, and Part 7 explains why the ID token and the access token must never be swapped.
+
+<NoteToSelf>"OAuth login" is a common phrase and a misleading one. Plain OAuth proves that an app may do something; it does not prove to the app who the user is. "Sign in with..." buttons are OpenID Connect, which runs on top of OAuth and adds the ID token for exactly this reason.</NoteToSelf>
+
+## A short history
+
+OAuth's rules make more sense once you know what each version was reacting to.
+
+### OAuth 1.0: signatures on every request (2007 to 2010)
+
+OAuth began in 2006 and 2007, when developers at several web companies, each building their own "let this app access my account" scheme, decided to write one shared protocol. The community specification, **OAuth Core 1.0**, was finished in December 2007. A security flaw (a session fixation attack, where an attacker could start an authorization and trick a victim into finishing it) led to a revision, **OAuth 1.0a**, in 2009. The IETF published the protocol as **RFC 5849** in April 2010.
+
+OAuth 1.0 did not trust the network. Every API request had to be **signed** by the client, using a secret it shared with the server (with HMAC-SHA1, the [HMAC](/notes/cryptography/hmac) construction) or an RSA key, and had to carry a timestamp and a random **nonce** (a number used once) so that a captured request could not be replayed. The token alone was useless without the client's secret.
+
+That design was secure even without HTTPS, which mattered in 2007, when many APIs still ran over plain HTTP. It was also notoriously hard to get right. The signature covered a "base string" built from the HTTP method, the URL and every parameter, sorted and percent-encoded in a precise way. A single encoding difference between client and server produced a signature mismatch with no useful error. And clients that ran on users' devices could not keep the shared secret secret anyway.
+
+### OAuth 2.0: a framework built on TLS (2012)
+
+OAuth 2.0 was published in October 2012 as two RFCs:
+
+- **RFC 6749**, the authorization framework: roles, grant types, endpoints, errors.
+- **RFC 6750**, bearer token usage: how to send an access token, in the `Authorization: Bearer` header.
+
+The big change was dropping per-request signatures. OAuth 2.0 relies on **TLS** (the encryption behind HTTPS, covered in the [Cryptography topic](/notes/cryptography/inside-the-tls-handshake)) to protect tokens in transit, and uses **bearer tokens**: whoever holds the token may use it, with no further proof. That made OAuth 2.0 dramatically easier to implement, and it is why it won.
+
+The second change was calling itself a **framework**, not a protocol. RFC 6749 defines several ways to get a token (the **grants**), leaves many decisions to implementers, and expects extensions. That flexibility let OAuth 2.0 cover web apps, mobile apps, devices and servers. It also left room for unsafe choices, and the next decade was spent closing that room.
+
+### A decade of fixes and extensions (2012 to 2025)
+
+After 2012, the OAuth working group at the IETF published a long series of RFCs. Some add features, such as discovery and dynamic registration. Others fix weaknesses that only appeared in practice:
+
+- Mobile apps had their authorization codes stolen by other apps on the same phone, so **PKCE** (RFC 7636, 2015) was added. Part 4 covers it.
+- Tokens returned directly in the browser's address bar (the **implicit grant**) leaked through history and logs, so later guidance stopped recommending it.
+- Apps that collected the user's password and exchanged it for a token (the **resource owner password credentials grant**) reintroduced the anti-pattern this part began with, so later guidance forbade it.
+- Bearer tokens can be stolen and replayed, so mechanisms to bind a token to its rightful holder (**sender-constrained tokens**) were standardized.
+
+All these lessons were gathered in the **OAuth 2.0 Security Best Current Practice**, published as **RFC 9700** in January 2025. Among other things it says that public clients must use PKCE, that the implicit grant should not be used, and that the password grant must not be used.
+
+### OAuth 2.1: the consolidation (a draft)
+
+Reading OAuth 2.0 correctly in 2026 means reading RFC 6749 plus a stack of later documents that change parts of it. **OAuth 2.1** is an effort to fold the essentials into one document. It is an **Internet-Draft**, a working document of the IETF, not yet an RFC; the version current when this part was written is `draft-ietf-oauth-v2-1-17`, dated October 2026.
+
+The draft is not a new protocol. An OAuth 2.0 server that follows the best current practice is already very close to it. Its main differences from OAuth 2.0, as the draft and the oauth.net summary of it list them:
+
+| Change | Why |
+| --- | --- |
+| PKCE required for the authorization code grant | Stops stolen and injected codes (Part 4) |
+| Redirect URIs compared by exact string match | Loose matching let attackers redirect codes to pages they controlled (Part 11) |
+| Implicit grant removed | Tokens in the front channel leak (Part 11) |
+| Resource owner password credentials grant removed | It is the password anti-pattern |
+| Bearer tokens not allowed in URL query strings | URLs end up in logs and history |
+| Refresh tokens for public clients must be sender-constrained or rotated | A stolen refresh token must not work for long (Part 7) |
+| Public and confidential clients defined only by whether the client has credentials | A simpler, clearer rule (Part 5) |
+
+This topic teaches the 2.1 way from the beginning: when Part 3 traces the authorization code flow, Part 4 immediately adds PKCE, and the removed grants appear only in Part 11, to explain why they went.
+
+## The RFC map
+
+"OAuth" in practice means a family of documents. You do not need to read them all, but you do need to know which one to open when a question comes up. These are the ones this topic and the [OAuth for MCP Servers](/notes/mcp-oauth/learning-path) topic rely on, grouped by job.
+
+| Group | Document | What it defines | Covered in |
+| --- | --- | --- | --- |
+| Core | RFC 6749 | Roles, grants, endpoints, errors | Parts 2 to 8 |
+| Core | RFC 6750 | Sending bearer tokens; the `WWW-Authenticate` error header | Parts 6 and 7 |
+| Core | OAuth 2.1 draft | The consolidated, safer core | Part 11 |
+| Security | RFC 6819 | The original threat model | Part 11 |
+| Security | RFC 9700 | Security best current practice | Parts 4, 7 and 11 |
+| Security | RFC 7636 | PKCE | Part 4 |
+| Clients | RFC 8252 | OAuth for native apps: loopback and custom-scheme redirects | Part 5 |
+| Clients | RFC 7523 | JWTs as client credentials (`private_key_jwt`) | Part 5 |
+| Clients | RFC 8705 | Mutual TLS client authentication and certificate-bound tokens | Parts 5 and 11 |
+| Tokens | RFC 7519 | JSON Web Token | [JWT topic](/notes/jwt/anatomy-of-a-token) |
+| Tokens | RFC 9068 | A standard JWT format for access tokens | Part 7 |
+| Tokens | RFC 7662 | Token introspection | Part 10 |
+| Tokens | RFC 7009 | Token revocation | Part 10 |
+| Tokens | RFC 9449 | DPoP: proof of possession at the application layer | Part 11 |
+| More grants | RFC 8628 | Device authorization grant | Part 8 |
+| More grants | RFC 8693 | Token exchange | OAuth for MCP Servers |
+| Discovery | RFC 8414 | Authorization server metadata | Parts 2 and 12 |
+| Discovery | RFC 7591 | Dynamic client registration | OAuth for MCP Servers |
+| Discovery | RFC 8707 | Resource indicators | Part 6, OAuth for MCP Servers |
+| Identity | OpenID Connect Core 1.0 | ID tokens, UserInfo, sign-in | Part 9 |
+
+OpenID Connect is the odd one out: it is published by the OpenID Foundation, not the IETF, which is why it has no RFC number.
+
+### Reading an RFC without drowning
+
+RFCs look intimidating, but they follow a pattern that makes them quick to search.
+
+- **Section 1** explains the problem and usually has a diagram of the flow. Read it first.
+- Words in capitals have exact meanings, defined in RFC 2119: **MUST** and **MUST NOT** are absolute, **SHOULD** means "do this unless you have a good, understood reason not to", and **MAY** is genuinely optional. "The client SHOULD use `state`" and "the client MUST use `state`" are very different rules.
+- **Errata** (corrections published after the RFC) are linked from the top of the page on datatracker.ietf.org.
+- The header shows which later documents **update** it. RFC 6749's header lists several, which is itself a summary of the history above.
+
+A useful first exercise: open RFC 6749, read section 1.1 (the four roles) and section 1.2 (the abstract flow, a small text diagram). The whole protocol is in those two pages, in outline. Part 2 starts from exactly there.
+
+## Common questions
+
+**Is OAuth a way to log in?**
+No. OAuth lets an app obtain limited access to an API on a user's behalf. Sign-in happens along the way, but OAuth does not tell the app who the user is in a form it can safely rely on. OpenID Connect, built on OAuth, adds the ID token for that, and Part 9 covers it.
+
+**Why can't PrintShop just call PhotoDrop's API with Asha's password, if it promises to be careful?**
+Because a promise is not a limit. With the password, PrintShop has every power Asha has, forever, and its database becomes a target. With a token, PhotoDrop enforces the limits itself, and Asha can withdraw access without changing anything else.
+
+**What is the difference between OAuth 1.0 and OAuth 2.0 in one sentence?**
+OAuth 1.0 required the client to sign every request with a shared secret, so it was secure without HTTPS but hard to implement; OAuth 2.0 relies on HTTPS and bearer tokens, which is far simpler and is why it replaced 1.0.
+
+**Can OAuth 2.1 be used today?**
+Yes, in practice. It is still a draft, but it describes OAuth 2.0 as the current security advice says it should be used: PKCE always, no implicit or password grants, exact redirect matching. Building to those rules works with any up-to-date OAuth 2.0 server.
+
+**What does "bearer" mean in "bearer token"?**
+Whoever bears (holds) the token can use it, with no further proof of identity, like cash or a cinema ticket. That is why tokens must travel only over HTTPS, stay short-lived and never appear in URLs or logs.
+
+**Does OAuth define what a token looks like?**
+No. RFC 6749 treats the access token as a string whose format the authorization server and resource server agree on. Many are JSON Web Tokens, and RFC 9068 later standardized a JWT format for access tokens, but opaque random strings are equally valid. Part 7 compares the two.
+
+**Why are there so many RFCs?**
+Because OAuth 2.0 was designed as an extensible framework. The core defines the shape; later RFCs add features (discovery, device flows, token exchange) and fix weaknesses found in practice (PKCE, the security best current practice). OAuth 2.1 gathers the essential ones together.
+
+## Further reading
+
+- [RFC 6749: The OAuth 2.0 Authorization Framework](https://datatracker.ietf.org/doc/html/rfc6749)
+- [RFC 6750: Bearer Token Usage](https://datatracker.ietf.org/doc/html/rfc6750)
+- [RFC 5849: The OAuth 1.0 Protocol](https://datatracker.ietf.org/doc/html/rfc5849)
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://datatracker.ietf.org/doc/html/rfc9700)
+- [The OAuth 2.1 Authorization Framework (Internet-Draft)](https://datatracker.ietf.org/doc/draft-ietf-oauth-v2-1/)
+- [OAuth 2.1 overview at oauth.net](https://oauth.net/2.1/)
+- [RFC 6819: OAuth 2.0 Threat Model and Security Considerations](https://datatracker.ietf.org/doc/html/rfc6819)
+- [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html)

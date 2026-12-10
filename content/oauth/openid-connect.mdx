@@ -1,0 +1,380 @@
+---
+title: "OpenID Connect: the identity layer on top of OAuth"
+date: 2026-12-10
+status: written
+minutes: 22
+order: 9
+lead: "OAuth tells an app what it may do; it never says who signed in. OpenID Connect adds exactly that: the openid scope, the ID token, the UserInfo endpoint, discovery and sign-out. This part reads an ID token claim by claim, separates nonce from state, validates an ID token in C#, walks Microsoft Entra's real discovery document field by field, and explains prompt, max_age, login_hint and the three ways of signing out."
+---
+
+Part 1 made a point that is easy to agree with and easy to forget: OAuth is about **authorization**. An access token says "this client may read these albums". It does not say "Asha is at the keyboard", and the client is not even supposed to read it (Part 7).
+
+Yet "Sign in with PhotoDrop" is one of the most common things people build with OAuth. Before 2014, every large provider bolted its own identity layer onto OAuth 2.0, each slightly different, and several were insecure in the same way: a client would accept **any** access token as proof of sign-in, including one issued to a completely different app. If Asha had used a malicious quiz app with "Sign in with PhotoDrop", that app held a genuine PhotoDrop access token for her, and could present it to PrintShop's sign-in endpoint to be logged in as Asha.
+
+**OpenID Connect** (OIDC) fixed this by standardizing one identity layer. Its core specification, OpenID Connect Core 1.0, is published by the OpenID Foundation, not the IETF. It adds:
+
+| Addition | What it is for |
+| --- | --- |
+| The `openid` scope | Turns an OAuth request into an OpenID Connect request |
+| The **ID token** | A signed statement, addressed to the client, describing a sign-in |
+| The **UserInfo endpoint** | An API that returns claims about the signed-in person |
+| **Standard scopes and claims** | `profile`, `email`, `address`, `phone`, and fixed claim names |
+| **Discovery** | A JSON document describing the provider, at a well-known address |
+| **Session and sign-out** | Ways for apps and the provider to end sessions together |
+
+In OIDC vocabulary, the authorization server is an **OpenID Provider** (OP) and the client is a **Relying Party** (RP). They are the same parties as before, renamed for their identity jobs.
+
+## One extra scope changes the response
+
+An OIDC sign-in is the authorization code flow from Parts 3 and 4 with one more scope and one more parameter:
+
+```http
+GET /authorize?response_type=code
+  &client_id=printshop
+  &redirect_uri=https%3A%2F%2Fprintshop.example%2Fsignin-oidc
+  &scope=openid%20profile%20albums.read
+  &state=af0ifjsldkj
+  &nonce=n-0S6_WzA2Mj
+  &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+  &code_challenge_method=S256 HTTP/1.1
+Host: login.photodrop.example
+```
+
+- `scope` contains `openid`. Without it, OIDC Core says the request is plain OAuth and behaviour is unspecified.
+- `nonce` is new. It is explained below, next to `state`.
+
+The token response then carries one extra member, `id_token`, alongside the access token (Part 7 listed every field):
+
+```json
+{
+  "access_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6ImF0K2p3dCJ9...",
+  "token_type": "Bearer",
+  "expires_in": 600,
+  "scope": "openid profile albums.read",
+  "id_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InBob3RvZHJvcC0yMDI2LTEyIn0..."
+}
+```
+
+## The ID token, claim by claim
+
+The ID token is always a JWT (the JWT topic covers the format). Decoded, PhotoDrop's looks like this:
+
+```json
+{
+  "iss": "https://login.photodrop.example",
+  "sub": "user-1042",
+  "aud": "printshop",
+  "exp": 1796929377,
+  "iat": 1796929077,
+  "auth_time": 1796929070,
+  "nonce": "n-0S6_WzA2Mj",
+  "amr": ["pwd", "otp"],
+  "acr": "urn:photodrop:loa:2",
+  "azp": "printshop",
+  "name": "Asha Rahman"
+}
+```
+
+| Claim | Required? | Meaning | What the client checks |
+| --- | --- | --- | --- |
+| `iss` | Yes | Who issued it: the provider's exact issuer identifier | Equal, character for character, to the issuer from discovery |
+| `sub` | Yes | Who signed in: a stable identifier, unique within this issuer, never reassigned, at most 255 ASCII characters | Use `iss` plus `sub` as the user's key, never the email |
+| `aud` | Yes | Who it is for: the client ID (a string, or an array containing it) | Contains **this** client's ID, and no audience the client does not trust |
+| `exp` | Yes | When it stops being acceptable | Now is before `exp` (with a little clock skew) |
+| `iat` | Yes | When it was issued | Not unreasonably old |
+| `auth_time` | When requested | When the person **actually authenticated** (could be earlier than `iat` if a session was reused) | Compared with `max_age`, below |
+| `nonce` | If sent | The value from the authorization request | Equal to the value this client stored |
+| `amr` | Optional | Authentication **methods** used, as strings | Informational, or a policy check |
+| `acr` | Optional | Authentication **context class**: a named level of assurance | Compared with what was requested in `acr_values` |
+| `azp` | Optional | Authorized party: the client the token was issued to | Equals this client's ID when present |
+
+### `sub`, and why not the email
+
+`sub` exists because everything else about a person changes: name, email, phone. OIDC Core requires `sub` to be locally unique within the issuer and never reassigned, so the pair (`iss`, `sub`) is the only safe key for "this is the same person as last time". An email address can be changed, can be recycled when someone leaves an organization, and on some providers is not even verified.
+
+Some providers make `sub` **pairwise**: a different value for each client, so two apps cannot join their records about one person. Microsoft Entra does this: its ID token reference describes `sub` as unique to an application ID, and offers the `oid` claim when the same identifier is needed across apps in a tenant.
+
+### `amr` and `acr`: how the person signed in
+
+`amr` lists **methods**. RFC 8176 registers common values, such as `pwd` (password), `otp` (one-time code), `mfa` (multiple factors), `hwk` (proof of a hardware-held key) and `face` or `fpt` (biometrics). It answers "what did the person use?".
+
+`acr` names a **level**, defined by the provider or by a standard, such as "two factors, one of them phishing-resistant". It answers "how sure is the provider?". A client that needs a stronger sign-in for a sensitive action (PrintShop confirming a large order, for example) can request a level with `acr_values` and then check `acr` in the ID token it gets back. OIDC Core notes that an `acr` of `0` means the provider has no confidence the person is who they claim, and should never authorize anything of monetary value.
+
+The [Passwords, MFA and Passkeys topic](/notes/passwords-mfa-passkeys/learning-path) is about what those methods are. OIDC only carries the result.
+
+## Validating an ID token
+
+OIDC Core section 3.1.3.7 lists the checks. In order, for a token received from the token endpoint:
+
+1. `iss` matches the provider's issuer exactly.
+2. `aud` contains the client's ID; reject it if it lists audiences the client does not trust.
+3. If `azp` is present, it is the client's ID.
+4. The signature verifies with the provider's key, found by `kid` in the JWKS (JWT Parts 5 and 6). OIDC Core allows TLS to stand in for the signature when the token came straight from the token endpoint over HTTPS, but checking the signature anyway costs nothing and libraries always do it.
+5. `alg` is the expected algorithm (RS256 by default), never `none`.
+6. Now is before `exp`, and `iat` is not unreasonably old.
+7. `nonce` equals the value the client sent.
+8. `acr` and `auth_time` meet what was requested, if anything was.
+
+Steps 1, 2, 4, 5 and 6 are what a JWT validator already does (JWT Part 6). Step 7 is the one only the client can do, because only the client knows which nonce it sent.
+
+### Hands-on: an ID token validator in C#
+
+```powershell
+dotnet new console -n IdTokenCheck
+cd IdTokenCheck
+dotnet add package Microsoft.IdentityModel.Protocols.OpenIdConnect
+```
+
+`Program.cs`:
+
+```csharp
+using Microsoft.IdentityModel.JsonWebTokens;
+using Microsoft.IdentityModel.Protocols;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
+using Microsoft.IdentityModel.Tokens;
+
+// Usage: dotnet run -- <authority> <client_id> <id_token> <nonce you sent>
+string authority = args[0], clientId = args[1], idToken = args[2], expectedNonce = args[3];
+
+// 1. Discovery: the issuer name and the signing keys, from the provider itself.
+var configurationManager = new ConfigurationManager<OpenIdConnectConfiguration>(
+    $"{authority.TrimEnd('/')}/.well-known/openid-configuration",
+    new OpenIdConnectConfigurationRetriever(),
+    new HttpDocumentRetriever());
+OpenIdConnectConfiguration configuration = await configurationManager.GetConfigurationAsync(CancellationToken.None);
+
+// 2. Signature, iss, aud, exp and nbf, in one call.
+TokenValidationResult result = await new JsonWebTokenHandler().ValidateTokenAsync(idToken,
+    new TokenValidationParameters
+    {
+        ValidIssuer = configuration.Issuer,
+        ValidAudience = clientId,                       // an ID token is addressed to the client
+        IssuerSigningKeys = configuration.SigningKeys,
+        ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
+    });
+
+if (!result.IsValid)
+{
+    Console.WriteLine($"Rejected: {result.Exception.Message}");
+    return;
+}
+
+// 3. The nonce: the check that ties this token to the sign-in this client started.
+string? nonce = result.Claims.TryGetValue("nonce", out var value) ? value as string : null;
+if (nonce != expectedNonce)
+{
+    Console.WriteLine("Rejected: nonce does not match.");
+    return;
+}
+
+foreach (var (type, claimValue) in result.Claims)
+    Console.WriteLine($"{type,-10} {claimValue}");
+```
+
+`ConfigurationManager` downloads the discovery document, then the JWKS it points to, and caches both (JWT Part 5 covered why a validator must refresh keys when it meets an unknown `kid`). `JsonWebTokenHandler.ValidateTokenAsync` runs the signature, issuer, audience and lifetime checks. The nonce check is left to you.
+
+Part 12 builds ToyAuth and runs this program against a real ID token from it. Three runs show the three outcomes: the right client ID and nonce print the claims; the wrong client ID fails with `IDX10214: Audience validation failed`; the wrong nonce prints `Rejected: nonce does not match.`. Inside ASP.NET Core, `AddOpenIdConnect` performs all of this, including the nonce, without your code; Part 12 uses it for PrintShop.
+
+## Nonce versus state
+
+Both are random values the client invents, sends in the authorization request, and checks later. They protect different things:
+
+| | `state` (OAuth, Part 3) | `nonce` (OIDC) |
+| --- | --- | --- |
+| Comes back in | The **redirect** (query string) | The **ID token** (signed) |
+| Checked when | The browser arrives at the redirect URI | The ID token is validated, after the code exchange |
+| Protects against | Cross-site request forgery: a response the client never asked for being fed into the user's session | Replay and injection of an ID token from another sign-in |
+| Integrity | Travels unprotected through the browser | Inside a signed token, so it cannot be altered |
+| Where the client keeps its copy | Usually a cookie or server session tied to the browser | The same |
+
+The two overlap more than the table suggests. RFC 9700 (Part 11) accepts `nonce`, PKCE or `state` as CSRF protection under conditions, and PKCE also stops code injection. Real clients send all three, because each costs nothing and each covers a gap in the others. ASP.NET Core's OpenID Connect handler does exactly that, and Part 12 shows the three values on the wire.
+
+## The UserInfo endpoint
+
+The ID token is deliberately small. More about the person is available from the **UserInfo endpoint**, an ordinary OAuth-protected API on the provider. The client calls it with the **access token**:
+
+```http
+GET /userinfo HTTP/1.1
+Host: login.photodrop.example
+Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6ImF0K2p3dCJ9...
+```
+
+```json
+{
+  "sub": "user-1042",
+  "name": "Asha Rahman",
+  "email": "asha@photodrop.example",
+  "email_verified": true
+}
+```
+
+What it returns is controlled by scopes. OIDC Core defines four standard ones:
+
+| Scope | Claims |
+| --- | --- |
+| `profile` | `name`, `family_name`, `given_name`, `middle_name`, `nickname`, `preferred_username`, `profile`, `picture`, `website`, `gender`, `birthdate`, `zoneinfo`, `locale`, `updated_at` |
+| `email` | `email`, `email_verified` |
+| `address` | `address` |
+| `phone` | `phone_number`, `phone_number_verified` |
+
+One rule matters more than the rest: the `sub` in the UserInfo response **must** be compared with the `sub` in the ID token, and the response discarded if they differ. Otherwise a mix-up between two users' tokens would merge one person's profile into another's session.
+
+On Microsoft Entra the UserInfo endpoint is hosted on Microsoft Graph, at `https://graph.microsoft.com/oidc/userinfo`, so the access token for it is a Graph token. Most apps never call it, because the same claims can be put in the ID token.
+
+## Discovery, field by field
+
+OpenID Connect Discovery 1.0 defines a JSON document, the **provider configuration**, at the issuer plus `/.well-known/openid-configuration`. RFC 8414 later generalized the idea for plain OAuth servers (`/.well-known/oauth-authorization-server`), with mostly the same field names. Clients use it so they need to be configured with one address only.
+
+### Hands-on: read Microsoft Entra's document
+
+This needs no account. In PowerShell:
+
+```powershell
+$config = Invoke-RestMethod 'https://login.microsoftonline.com/organizations/v2.0/.well-known/openid-configuration'
+$config | Format-List issuer, authorization_endpoint, token_endpoint, device_authorization_endpoint,
+    end_session_endpoint, jwks_uri, userinfo_endpoint, response_types_supported, response_modes_supported,
+    scopes_supported, subject_types_supported, id_token_signing_alg_values_supported,
+    token_endpoint_auth_methods_supported, frontchannel_logout_supported
+```
+
+At the time of writing (December 2026), the response includes these fields:
+
+| Field | Entra's value | Meaning |
+| --- | --- | --- |
+| `issuer` | `https://login.microsoftonline.com/{tenantid}/v2.0` | The issuer. For the multi-tenant `organizations` and `common` documents it is a **template**: the real tokens carry the tenant's GUID in place of `{tenantid}`, so a multi-tenant app must check the issuer pattern, not a fixed string |
+| `authorization_endpoint` | `.../oauth2/v2.0/authorize` | Where the browser goes (Part 3) |
+| `token_endpoint` | `.../oauth2/v2.0/token` | Where codes, refresh tokens and credentials are swapped for tokens |
+| `device_authorization_endpoint` | `.../oauth2/v2.0/devicecode` | The device flow (Part 8) |
+| `end_session_endpoint` | `.../oauth2/v2.0/logout` | Where sign-out starts (below) |
+| `jwks_uri` | `.../discovery/v2.0/keys` | The public signing keys (JWT Part 5) |
+| `userinfo_endpoint` | `https://graph.microsoft.com/oidc/userinfo` | UserInfo, hosted on Graph |
+| `response_types_supported` | `code`, `id_token`, `code id_token`, `id_token token` | What may follow `response_type`. Only `code` belongs in a new app |
+| `response_modes_supported` | `query`, `fragment`, `form_post` | How the authorization response travels back (below) |
+| `scopes_supported` | `openid`, `profile`, `email`, `offline_access` | Only the OIDC scopes; API scopes are not listed |
+| `subject_types_supported` | `pairwise` | `sub` differs per app |
+| `id_token_signing_alg_values_supported` | `RS256` | The only algorithm to accept |
+| `token_endpoint_auth_methods_supported` | `client_secret_post`, `private_key_jwt`, `client_secret_basic`, `self_signed_tls_client_auth` | Client authentication methods (Part 5) |
+| `frontchannel_logout_supported` | `true` | Front-channel logout, below |
+| `claims_supported` | `sub`, `iss`, `aud`, `exp`, `iat`, `auth_time`, `acr`, `nonce`, `name`, `tid`, ... | Claims it can return |
+
+Two things are worth noticing. There is no `introspection_endpoint` or `revocation_endpoint` (Part 10 explains what that means). And there is no `code_challenge_methods_supported`, even though Entra supports PKCE with S256: discovery documents describe what a provider chose to advertise, which is not always everything it does. A client that refuses to proceed without that field would refuse Entra.
+
+### Response modes
+
+`response_mode` controls **how** the authorization response reaches the redirect URI:
+
+| Mode | How it travels | Notes |
+| --- | --- | --- |
+| `query` | `?code=...&state=...` on a GET | The default for `response_type=code` |
+| `fragment` | `#code=...` after the address | Never sent to the server; read by page script. Used by old implicit-flow apps |
+| `form_post` | An auto-submitted HTML form that POSTs to the redirect URI | Keeps values out of the address bar, history and `Referer` headers |
+
+ASP.NET Core's OpenID Connect handler requests `form_post` by default. Part 12 switches it to `query` because ToyAuth only supports that.
+
+## Asking for a particular kind of sign-in
+
+OIDC Core adds parameters to the authorization request that shape the sign-in experience:
+
+| Parameter | Values | Effect |
+| --- | --- | --- |
+| `prompt` | `none` | No UI at all. If the provider cannot complete the request silently (no session, consent missing), it returns an error such as `login_required`, `consent_required` or `interaction_required` to the redirect URI |
+| | `login` | Ask for credentials again, even if a session exists |
+| | `consent` | Show the consent screen again, even if consent was given |
+| | `select_account` | Let the person choose among signed-in accounts |
+| `max_age` | Seconds | The longest acceptable time since the person last **actively** authenticated. Older sessions must re-authenticate, and `auth_time` becomes required in the ID token. `max_age=0` behaves like `prompt=login` |
+| `login_hint` | An email or username | Pre-fills the sign-in page |
+| `id_token_hint` | A previous ID token | "This is who I think is signed in"; mostly used with `prompt=none` |
+| `acr_values` | Space-separated levels | The assurance levels requested, in order of preference; the result comes back in `acr` |
+| `ui_locales` | Language tags such as `fr-CA en` | Preferred language of the pages |
+
+`prompt=none` is how an app checks "is this person still signed in at the provider?" without showing anything; on an error it falls back to a normal, visible sign-in. `max_age` is how a sensitive page says "I need a sign-in from the last five minutes", and checking `auth_time` afterwards is the client's job: a provider that ignored `max_age` would otherwise go unnoticed.
+
+Microsoft Entra documents `login`, `none`, `consent` and `select_account` for `prompt`, supports `login_hint`, and adds its own `domain_hint` to skip the account-type discovery page.
+
+## Signing out
+
+Signing in creates **several** sessions: PrintShop's own cookie, the provider's session cookie (which is what makes the next sign-in instant), and perhaps sessions at other apps that used the same provider. Signing out properly means deciding which of those to end. OpenID Connect has three specifications for it.
+
+### RP-initiated logout
+
+The app asks the provider to end the provider's session. OpenID Connect RP-Initiated Logout 1.0 defines it: the client redirects the browser to the provider's `end_session_endpoint`:
+
+```http
+GET /logout?id_token_hint=eyJhbGciOiJSUzI1NiIs...
+  &post_logout_redirect_uri=https%3A%2F%2Fprintshop.example%2Fsigned-out
+  &state=x8Yk2 HTTP/1.1
+Host: login.photodrop.example
+```
+
+- `id_token_hint` (recommended) tells the provider which session to end, and proves the request comes from an app that received that ID token.
+- `post_logout_redirect_uri` is where to send the browser afterwards. Like a redirect URI, it **must** have been registered, and must match exactly; otherwise the logout endpoint would be an open redirector (Part 11).
+- Without a valid `id_token_hint`, the provider must ask the person to confirm, so a random link cannot sign someone out.
+
+The client also clears its **own** cookie. Doing only one of the two leaves the person half signed in: clear only the app cookie and the next visit silently signs them in again through the provider's session; end only the provider session and the app still shows them as signed in.
+
+### Front-channel logout
+
+When Asha signs out at the provider, other apps she used should hear about it. In **front-channel logout**, the provider's logged-out page loads each app's registered `frontchannel_logout_uri` in a hidden iframe, usually with `iss` and `sid` (a session identifier from the ID token) in the query string. Each app's page clears its own session.
+
+It is simple, but it runs in the browser, so it depends on the browser cooperating: an app's session cookie inside a third-party iframe is exactly what modern browsers' third-party cookie restrictions block. Treat it as best effort.
+
+### Back-channel logout
+
+In **back-channel logout**, the provider calls each app **server to server**: an HTTP POST to the app's registered `backchannel_logout_uri` with a form parameter `logout_token`. The logout token is a signed JWT, typed `logout+jwt`, containing `iss`, `aud`, `iat`, `exp`, `jti`, an `events` claim with the member `http://schemas.openid.net/event/backchannel-logout`, a `sub` or `sid` (or both), and **never** a `nonce`, so it can never be mistaken for an ID token. The app validates it like an ID token, ends the matching sessions, and returns 200.
+
+It does not depend on the browser at all, which makes it reliable, but the app needs server-side session storage it can look up by `sub` or `sid`, and must be reachable from the provider.
+
+| | RP-initiated | Front-channel | Back-channel |
+| --- | --- | --- | --- |
+| Who starts it | The app | The provider | The provider |
+| Travels through | The browser (redirect) | The browser (iframes) | Server to server |
+| Ends | The provider's session | Other apps' sessions | Other apps' sessions |
+| Weak point | Needs registered redirect URIs | Third-party cookie blocking | The app must store sessions and be reachable |
+
+Microsoft Entra supports RP-initiated logout at its `end_session_endpoint` (with `post_logout_redirect_uri` and a `logout_hint`) and single sign-out through front-channel logout: you set a **Front-channel logout URL** on the app registration, and Entra sends a GET to it. Its discovery document advertises `frontchannel_logout_supported` and no back-channel support.
+
+<NoteToSelf>"Logout revokes the tokens." It usually does not. Ending sessions stops **new** sign-ins from being silent; an access token that was already issued stays valid until it expires, because the API checks it on its own (Part 7, and JWT Part 9 on why logout is hard with JWTs). Refresh tokens may or may not be revoked, depending on the provider. Part 10 is about the tools for cutting tokens off early.</NoteToSelf>
+
+## A note on the hybrid and implicit flows
+
+Older material describes response types other than `code`. With `response_type=id_token` (the implicit flow for OIDC), the ID token came straight back in the redirect. With `response_type=code id_token` (the **hybrid flow**), the client got an ID token from the front channel **and** a code to redeem, and the ID token carried a `c_hash` (a hash of the code) so the client could check the code had not been swapped.
+
+Those designs existed because, before PKCE was widespread, the front-channel ID token was the client's way to detect code injection. Today, the authorization code flow with PKCE and `nonce` solves the same problem more simply, and OAuth 2.1 drops the implicit grant entirely (Part 11). You will still meet the hybrid flow in older ASP.NET apps and in Entra's portal, whose **ID tokens (used for implicit and hybrid flows)** checkbox exists only for them. A new app using the code flow does not need it.
+
+## Common questions
+
+**Can an API accept ID tokens instead of access tokens?**
+No. An ID token's audience is the client, not the API, and it says who signed in, not what the client may do. An API that accepts ID tokens can be fed any ID token issued to any client that trusts the same provider. Part 7 made this rule; OIDC is where the ID token comes from.
+
+**Is `nonce` still needed when PKCE is used?**
+For an OIDC client, yes, send it. PKCE protects the code exchange; `nonce` binds the ID token itself to this sign-in and is checked inside a signed value. Libraries send both by default, and a mismatch on either one stops the sign-in.
+
+**Why does the ID token not include everything about the person?**
+Tokens travel in browsers and logs, and large tokens slow everything down. The ID token carries what the client needs to start a session; anything more can come from the UserInfo endpoint or optional claims, requested only when needed.
+
+**Which claim should be the primary key for users?**
+The pair `iss` and `sub`. Never the email or the name, which can change or be reassigned. On Entra, `oid` together with `tid` is the stable identifier when several apps must agree on who a person is.
+
+**What does `prompt=none` return when the person is not signed in?**
+An error such as `login_required` to the redirect URI, with the `state` value. The app then starts a normal, interactive sign-in. It never shows a sign-in page itself.
+
+**Why is the issuer in Entra's `organizations` document not a real URL?**
+Because the document serves every tenant. The `{tenantid}` in it is a placeholder; each token's `iss` carries its own tenant's GUID. A single-tenant app should use its own tenant's document, which has a concrete issuer.
+
+**Does signing out of the app sign the person out of the provider?**
+Only if the app also sends the browser to the provider's `end_session_endpoint`. Clearing the app's cookie alone leaves the provider's session in place, and the next sign-in completes without a password.
+
+**Is OpenID Connect a different protocol from OAuth?**
+It is a layer on top of OAuth 2.0: the same endpoints, the same flows, the same tokens, plus the `openid` scope, the ID token and the extra endpoints and parameters described here. Every OIDC provider is also an OAuth authorization server.
+
+## Further reading
+
+- [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html): ID token, validation, `prompt`, `max_age`, UserInfo, standard claims
+- [OpenID Connect Discovery 1.0](https://openid.net/specs/openid-connect-discovery-1_0.html)
+- [OpenID Connect RP-Initiated Logout 1.0](https://openid.net/specs/openid-connect-rpinitiated-1_0.html)
+- [OpenID Connect Front-Channel Logout 1.0](https://openid.net/specs/openid-connect-frontchannel-1_0.html)
+- [OpenID Connect Back-Channel Logout 1.0](https://openid.net/specs/openid-connect-backchannel-1_0.html)
+- [RFC 8176: Authentication Method Reference Values](https://datatracker.ietf.org/doc/html/rfc8176)
+- [RFC 8414: OAuth 2.0 Authorization Server Metadata](https://datatracker.ietf.org/doc/html/rfc8414)
+- [OpenID Connect on the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc): endpoints, `prompt`, sign-out, front-channel logout
+- [ID token claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference): `sub` versus `oid`

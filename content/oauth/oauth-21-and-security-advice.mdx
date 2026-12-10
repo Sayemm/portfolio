@@ -1,0 +1,319 @@
+---
+title: "OAuth 2.1 and the security advice: what changed, and which attacks each rule stops"
+date: 2026-12-10
+status: written
+minutes: 21
+order: 11
+lead: "OAuth 2.0 was published in 2012. A decade of attacks later, the IETF wrote the lessons down twice: as a security best current practice (RFC 9700) and as a consolidated OAuth 2.1. This part explains why the implicit and password grants were removed, why redirect URIs must match exactly, and the attacks the advice is built around: CSRF, code injection, mix-up, open redirectors, token leakage, refresh token theft and clickjacking. It ends with sender-constrained tokens, DPoP and mutual TLS, and builds a DPoP proof in C#."
+---
+
+Every earlier part of this topic taught the **current** way: PKCE always, the authorization code flow for anything with a person, exact redirect URIs, refresh token rotation. This part explains where those rules came from. Each one exists because something went wrong in real deployments, and knowing the attack is what lets you recognize a variant the rule does not spell out.
+
+Two documents hold the advice:
+
+| Document | Status (December 2026) | What it is |
+| --- | --- | --- |
+| **RFC 9700**, OAuth 2.0 Security Best Current Practice | Published January 2025 as BCP 240 | The attacks, and what clients, authorization servers and APIs must do about them. It updates RFC 6749, RFC 6750 and RFC 6819 |
+| **OAuth 2.1** (`draft-ietf-oauth-v2-1`) | Still an Internet-Draft; version 17 is dated 31 October 2026 | OAuth 2.0 rewritten as one document with the best practices built in and the unsafe options removed |
+
+OAuth 2.1 is not a new protocol. A client that follows RFC 9700 against an OAuth 2.0 server is already doing almost everything 2.1 asks for.
+
+## What OAuth 2.1 changes
+
+| Change | OAuth 2.0 | OAuth 2.1 | Section below |
+| --- | --- | --- | --- |
+| PKCE | An extension (RFC 7636), for public clients | Required for the authorization code flow | Code injection |
+| Redirect URI matching | "Should" compare; partial matching was common | Exact string match, except the port of loopback addresses | Exact redirect matching |
+| Implicit grant (`response_type=token`) | Defined | Removed | Why implicit went away |
+| Resource owner password credentials grant | Defined | Removed | Why the password grant went away |
+| Bearer tokens in the query string | Allowed by RFC 6750 | Removed | Token leakage |
+| Refresh tokens for public clients | No special rule | Sender-constrained or one-time use (rotation) | Refresh token theft |
+| PKCE `plain` method | Allowed | Removed: only methods that hide the verifier, in practice `S256` | Code injection |
+| `redirect_uri` on the token request | Required if it was sent to `/authorize` | No longer sent: PKCE already binds the code to the client that started the flow | Exact redirect matching |
+
+Every row comes from the draft's own section 10, "Differences from OAuth 2.0". The last one surprises people. Servers that want to work with both kinds of client accept the token request either way: if `redirect_uri` is present, it must match; if absent, PKCE carries the binding. Part 12's ToyAuth does exactly that.
+
+## Why the implicit grant went away
+
+The **implicit grant** was designed in 2012 for JavaScript apps running entirely in the browser, at a time when browsers could not call another origin's token endpoint (CORS, from the HTTP topic, was not widely available). It skipped the code. The authorization server put the **access token** directly into the redirect, in the URL fragment:
+
+```http
+HTTP/1.1 302 Found
+Location: https://printshop.example/callback#access_token=2YotnFZFEjr1zCsicMWpAA&token_type=Bearer&expires_in=3600&state=xyz
+```
+
+Part 3 explained why the code exists: the front channel is the leaky one. The implicit grant put the most valuable thing on it:
+
+- The token sits in the address bar, in browser history and possibly in `Referer` headers sent by the next page.
+- Any script on the page, including injected ones, can read it from `location.hash`.
+- There is no client authentication and no PKCE: a token injected by an attacker into the redirect is indistinguishable from a genuine one (**token injection**).
+- There is no refresh token, so apps resorted to hidden iframes and long-lived tokens.
+
+RFC 9700 section 2.1.2 says clients **should not** use the implicit grant or any response type that returns an access token in the authorization response. OAuth 2.1 leaves it out. Browser apps now use the authorization code flow with PKCE, which CORS makes possible, or keep tokens on a server altogether (JWT Part 8's backend-for-frontend pattern).
+
+## Why the password grant went away
+
+The **resource owner password credentials grant** let the client collect the user's username and password and send them to the token endpoint:
+
+```http
+POST /token HTTP/1.1
+Host: login.photodrop.example
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=password&username=asha%40photodrop.example&password=correct-horse&client_id=printshop
+```
+
+It was meant as a migration path for apps that already stored passwords. It undoes the reason OAuth exists (Part 1): the client sees the password, the authorization server cannot show its own sign-in page, so there is no place for MFA, passkeys, consent or phishing-resistant sign-in, and users learn to type their PhotoDrop password into other companies' forms. RFC 9700 section 2.4 says it **must not** be used. Microsoft Learn's guidance agrees: Microsoft recommends not using it.
+
+## Exact redirect matching
+
+The redirect URI decides where the authorization server sends a code. If an attacker can make the server send a code to an address the attacker reads, the attacker gets the code. Early deployments made that easy by matching redirect URIs loosely:
+
+| Registered | Loose rule | Attacker's redirect URI that passes |
+| --- | --- | --- |
+| `https://printshop.example` | "starts with" | `https://printshop.example.attacker.example/callback` |
+| `https://*.printshop.example/callback` | wildcard subdomain | `https://abandoned-campaign.printshop.example/callback`, after taking over a forgotten subdomain |
+| `https://printshop.example/` | "same origin, any path" | `https://printshop.example/redirect?to=https://attacker.example`, through an open redirector (below) |
+
+RFC 9700 section 4.1.3 requires authorization servers to compare redirect URIs by **exact string matching**. The one exception is the **port** of a loopback redirect for a native app (`http://127.0.0.1:51234/callback`): such an app picks a free port when it starts, so the port cannot be known when it is registered (RFC 8252, and Part 5). Plain `http` is allowed only for those loopback addresses.
+
+ToyAuth (Part 12) implements exactly that: string equality, plus a loopback comparison that ignores the port.
+
+## Cross-site request forgery on the redirect
+
+Picture an attacker who starts a PrintShop connection **with their own PhotoDrop account**, stops at the redirect, and keeps the URL:
+
+```text
+https://printshop.example/callback?code=ATTACKERS_CODE
+```
+
+They then get Asha's browser to load that URL (an image tag on some page is enough). PrintShop, if it does not check anything, redeems the code and links **the attacker's** PhotoDrop account to **Asha's** PrintShop account. Asha's next photo book uploads go to the attacker's albums. This is **CSRF on the redirect URI**, sometimes called login CSRF.
+
+The defence is to tie the response to the browser that started the request. RFC 9700 section 2.1 lists the options:
+
+- A one-time `state` value, stored in Asha's browser session (Part 3), that the response must echo.
+- PKCE, if the client has confirmed the server supports it: the attacker's code was issued against the attacker's `code_challenge`, and PrintShop will send its own verifier for Asha's session, so the exchange fails.
+- In OpenID Connect, the `nonce` in the ID token (Part 9).
+
+Using all three is normal and costs nothing.
+
+## Authorization code injection
+
+A related attack goes the other way. The attacker has **stolen** a code issued to Asha (from a log, a `Referer` header or a malicious app on her phone) and injects it into **their own** session at PrintShop, hoping PrintShop will redeem it and give the attacker a session as Asha. Client authentication does not help: the code is redeemed by the real PrintShop, with its real secret.
+
+PKCE stops this: the stolen code is bound to the `code_challenge` from Asha's session, and the attacker's session holds a different verifier (Part 4). RFC 9700 requires clients to prevent code injection with PKCE (or, for OpenID Connect clients, `nonce`), requires authorization servers to support PKCE, and adds two server-side rules:
+
+- A `code_verifier` must be **rejected** if the authorization request had no `code_challenge`. Otherwise an attacker could strip the challenge from the request and skip the check (a **downgrade**).
+- Authorization codes must be **single-use**. A second use of a code is a sign it leaked, and RFC 6749 already suggests revoking the tokens issued from it.
+
+## Mix-up attacks
+
+A client that works with **more than one** authorization server (PrintShop offers "Connect PhotoDrop" and "Connect SnapVault") can be confused about which server a response came from. In a **mix-up attack**, an attacker controls one of those servers, or one that the client can be persuaded to use. Simplified:
+
+1. Asha clicks "Connect SnapVault" (the attacker's server, or a compromised one).
+2. The attacker's server redirects Asha's browser on to **PhotoDrop's** authorization endpoint, with PrintShop's real PhotoDrop client ID.
+3. Asha, seeing the familiar PhotoDrop page, signs in and approves. PhotoDrop sends a code to PrintShop's redirect URI.
+4. PrintShop still thinks this is the SnapVault flow, so it sends the PhotoDrop code (and possibly its secret) to **the attacker's** token endpoint.
+
+The fix is for every authorization response to say **who issued it**. RFC 9207 adds an `iss` parameter to the authorization response:
+
+```text
+https://printshop.example/callback?code=SplxlOBeZQQYbYS6WxSbIA&state=af0ifjsldkj&iss=https%3A%2F%2Flogin.photodrop.example
+```
+
+A server that sends it advertises `authorization_response_iss_parameter_supported: true` in its metadata. The client stores, per request, which issuer it started with, and rejects any response whose `iss` differs. RFC 9700 section 4.4.2 recommends this (or the `iss` claim of an ID token returned on the front channel), with distinct redirect URIs per authorization server only as a fallback. ToyAuth sends `iss`, and Part 12's PowerShell script checks it.
+
+## Open redirectors
+
+An **open redirector** is any endpoint that redirects to an address taken from the request, such as `https://printshop.example/go?to=...`. On their own they are a nuisance. Next to OAuth they become a way to carry codes and tokens out to an attacker, because a redirect URI that passes exact matching can still bounce onward. RFC 9700 section 4.11 says:
+
+- Clients must not expose open redirectors.
+- Authorization servers must not redirect automatically when the `client_id` and `redirect_uri` combination is invalid. They must show an error page instead.
+
+The second rule is easy to get wrong. If the server answered a bad `redirect_uri` with a redirect carrying `error=invalid_request`, the authorization endpoint itself would be an open redirector to any address an attacker typed. ToyAuth's `/authorize` checks `client_id` and `redirect_uri` **first**, and for those two failures only, renders an HTML error and never redirects.
+
+## Token leakage
+
+Codes and tokens leak through ordinary web mechanics:
+
+| Leak | How | Defence |
+| --- | --- | --- |
+| Browser history | Codes or tokens in addresses | Codes are short-lived and single-use; no tokens in URLs at all |
+| `Referer` header | The page at the redirect URI loads a third-party resource or link, and the browser sends the full address | No third-party content on the callback page; a `Referrer-Policy`; redirect away from the callback address immediately |
+| Server and proxy logs | Query strings are logged | `form_post` response mode (Part 9) |
+| Bearer tokens in URLs | `?access_token=...` on API calls | OAuth 2.1 removes this option; send tokens in the `Authorization` header only |
+
+## Refresh token theft
+
+A refresh token is the longest-lived credential a client holds. RFC 9700 section 4.14 requires that refresh tokens issued to **public** clients be either **sender-constrained** (bound to a key, below) or **rotated**: each use returns a new refresh token and invalidates the old one, and if an old one is ever presented again, the server cannot tell the thief from the real client, so it revokes the whole chain. Part 7 described the mechanism; Part 12 implements it in ToyAuth and shows the second use of a refresh token killing its replacement too.
+
+## Clickjacking the consent page
+
+If the authorization server's consent page can be loaded in an invisible frame on an attacker's site, a visitor can be tricked into clicking **Allow** while believing they clicked something else. RFC 9700 section 4.16 requires authorization servers to prevent this, recommending the `Content-Security-Policy` directive `frame-ancestors` (supplemented by `X-Frame-Options` for older browsers). ToyAuth leaves it out to stay short; Part 12 lists it among the things a real server adds.
+
+## Two smaller rules worth knowing
+
+- **Use 303, not 307, after a form post.** If the authorization server receives the person's password in a POST and then redirects with status 307, the browser repeats the POST, **including the password**, to the client's redirect URI. RFC 9700 section 4.12 forbids 307 for such redirects and recommends 303 See Other.
+- **Keep client IDs and user IDs apart.** In the client credentials grant, `sub` is the client (Part 8). If clients could choose their own client ID, a client called `user-1042` could get an app token whose `sub` looks like Asha's. RFC 9700 section 4.15 says the server should not let clients influence such values, or must give APIs another way to tell the two apart.
+
+## Audience restriction
+
+RFC 9700 section 2.3 says access tokens should be **audience-restricted** to one API or a small set, and that an API **must** reject a token not meant for it. Without that, a token PhotoDrop issued for its thumbnail service could be replayed against its billing API. The JWT topic's `aud` check (JWT Part 6), RFC 8707 resource indicators and Entra's one-resource-per-token rule all serve this requirement; the OAuth for MCP topic builds on it heavily.
+
+## Sender-constrained tokens
+
+Every token in this topic so far has been a **bearer** token (RFC 6750): whoever holds it can use it. Every leak above is serious because of that. A **sender-constrained** token is bound to a key held by the client, so a stolen copy is useless without that key. RFC 9700 says authorization servers and APIs **should** use one of two standard mechanisms.
+
+### DPoP (RFC 9449)
+
+**DPoP** (Demonstrating Proof of Possession, published September 2023) works at the application layer, so it fits browsers, mobile apps and anything else that makes HTTP requests.
+
+1. The client generates a key pair and keeps the private key, ideally non-exportable.
+2. With **every** request to the token endpoint or to an API, it sends a `DPoP` header containing a small JWT, the **DPoP proof**, signed with that private key. The proof's header carries the public key; its payload names the request:
+
+```json
+{ "typ": "dpop+jwt", "alg": "ES256", "jwk": { "kty": "EC", "crv": "P-256", "x": "...", "y": "..." } }
+```
+
+```json
+{ "jti": "1ef8f263-ed83-4dea-b72f-bd383c1efe0e", "htm": "GET", "htu": "https://api.photodrop.example/albums",
+  "iat": 1796929621, "ath": "4fjxn8wa3mMWmlAbdZtY_NImar3aOThbcHNgXGDC3CI" }
+```
+
+| Claim | Meaning |
+| --- | --- |
+| `jti` | A unique ID, so a proof cannot be replayed |
+| `htm`, `htu` | The HTTP method and URI this proof is for, without query or fragment |
+| `iat` | When it was made; servers accept only recent proofs |
+| `ath` | For API calls: the Base64URL SHA-256 of the access token being sent, binding the proof to that token |
+| `nonce` | Present when the server has issued one in a `DPoP-Nonce` header, to limit pre-generated proofs |
+
+3. The authorization server binds the issued tokens to the key: the token response says `"token_type": "DPoP"`, and the access token carries a `cnf` (confirmation) claim with a `jkt` member, the **JWK thumbprint** (RFC 7638) of the client's public key.
+4. The client calls the API with `Authorization: DPoP <token>` and a fresh proof. The API verifies the proof's signature, checks `htm`, `htu`, `iat`, `jti` and `ath`, and checks that the thumbprint of the proof's key equals the token's `jkt`. A DPoP-bound token must not be accepted as a plain bearer token.
+
+What DPoP does **not** stop, by its own account: code running inside the client (such as an XSS payload in a web app) can ask the client's key to sign proofs, so it can use the token for as long as it runs. DPoP stops a token from being **taken away and used elsewhere**; it is not a defence against a compromised client. It also does not authenticate the client, and the proof covers only the method and URI, not the request body.
+
+### Hands-on: build a DPoP proof in C#
+
+```powershell
+dotnet new console -n DpopLab
+cd DpopLab
+```
+
+`Program.cs`:
+
+```csharp
+using System.Buffers.Text;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+
+// The client's own key pair: P-256, made once and kept (ideally non-exportable).
+using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+ECParameters p = key.ExportParameters(includePrivateParameters: false);
+string x = Base64Url.EncodeToString(p.Q.X!);
+string y = Base64Url.EncodeToString(p.Q.Y!);
+
+// The public key as a JWK, and its RFC 7638 thumbprint:
+// required members only, in lexicographic order, no spaces, then SHA-256.
+var jwk = new Dictionary<string, string> { ["kty"] = "EC", ["crv"] = "P-256", ["x"] = x, ["y"] = y };
+string canonical = $$"""{"crv":"P-256","kty":"EC","x":"{{x}}","y":"{{y}}"}""";
+string thumbprint = Base64Url.EncodeToString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
+Console.WriteLine($"jkt (goes into the token's cnf claim): {thumbprint}");
+
+// Keep + readable in typ (the default encoder escapes it).
+var json = new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+// One proof for one request: POST to the token endpoint.
+string proof = CreateProof("POST", "https://login.photodrop.example/token", accessToken: null);
+Console.WriteLine($"DPoP: {proof}");
+
+// A proof for calling the API with a DPoP-bound access token also carries ath.
+string apiProof = CreateProof("GET", "https://api.photodrop.example/albums", accessToken: "eyJhbGciOi...the-token");
+string[] parts = apiProof.Split('.');
+Console.WriteLine(Encoding.UTF8.GetString(Base64Url.DecodeFromChars(parts[0])));
+Console.WriteLine(Encoding.UTF8.GetString(Base64Url.DecodeFromChars(parts[1])));
+
+string CreateProof(string method, string uri, string? accessToken)
+{
+    var header = new Dictionary<string, object> { ["typ"] = "dpop+jwt", ["alg"] = "ES256", ["jwk"] = jwk };
+    var payload = new Dictionary<string, object>
+    {
+        ["jti"] = Guid.NewGuid().ToString(),
+        ["htm"] = method,
+        ["htu"] = uri,
+        ["iat"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+    };
+    if (accessToken is not null)
+        payload["ath"] = Base64Url.EncodeToString(SHA256.HashData(Encoding.ASCII.GetBytes(accessToken)));
+
+    string signingInput = Base64Url.EncodeToString(JsonSerializer.SerializeToUtf8Bytes(header, json)) + "." +
+                          Base64Url.EncodeToString(JsonSerializer.SerializeToUtf8Bytes(payload, json));
+    // ES256 signatures are r and s side by side (IEEE P1363), which is .NET's default for ECDsa.
+    byte[] signature = key.SignData(Encoding.ASCII.GetBytes(signingInput), HashAlgorithmName.SHA256);
+    return signingInput + "." + Base64Url.EncodeToString(signature);
+}
+```
+
+`System.Buffers.Text.Base64Url`, built into .NET 9 and later, does the same job as the `Base64Url` helper from the JWT topic's JwtLab. Run it with `dotnet run`. The output starts with the thumbprint, then a complete proof, then the decoded header and payload of the API proof, similar to:
+
+```text
+jkt (goes into the token's cnf claim): 5o5wZ5Td755OhSuFrnyDf0f0dk4z3uQQdNJgTOI2fMA
+DPoP: eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2IiwiandrIjp7Imt0eSI6IkVDIiwiY3J2IjoiUC0yNTYiLCJ4Ij...
+{"typ":"dpop+jwt","alg":"ES256","jwk":{"kty":"EC","crv":"P-256","x":"4ysctZbFG2gERH8GRzNqYKeW9kQv-9Gk2y0c9nTabcw","y":"AW5nf8Go9W98vBOPeptF3ET38Z-vPE0JVGDTcmInJ2U"}}
+{"jti":"120eea48-0dfd-4369-a173-d999dc7d9c49","htm":"GET","htu":"https://api.photodrop.example/albums","iat":1796929631,"ath":"4fjxn8wa3mMWmlAbdZtY_NImar3aOThbcHNgXGDC3CI"}
+```
+
+Every value except `ath` changes on each run, because the key and the `jti` are new. `ath` is stable because it is the hash of a fixed string. A real client would keep the key for the lifetime of its tokens; a new key means the old tokens can no longer be used.
+
+Two details deserve a second look. The thumbprint is computed over a **canonical** JSON form (only the required members, sorted, with no whitespace), because two serializations of the same key must give the same thumbprint. And the `jwk` inside the proof header contains only the public members: putting `d`, the private part, there would publish the key.
+
+### Mutual TLS (RFC 8705)
+
+The other mechanism binds tokens to a **TLS client certificate**. The client presents a certificate during the TLS handshake with both the authorization server and the API (mutual TLS, from the Cryptography topic's TLS part). The access token carries a `cnf` claim with `x5t#S256`, the SHA-256 thumbprint of that certificate, and the API compares it with the certificate on the current connection. RFC 8705 also defines two client authentication methods built on the same handshake: `tls_client_auth` (a certificate from a CA) and `self_signed_tls_client_auth`.
+
+Mutual TLS suits server-to-server traffic where certificates are already managed. It is awkward in browsers and wherever TLS ends at a load balancer before the API. Microsoft Entra's discovery document advertises `tls_client_certificate_bound_access_tokens: true`, an `mtls_endpoint_aliases` token endpoint and `self_signed_tls_client_auth`, which shows the mechanism in use in a production platform.
+
+| | DPoP | Mutual TLS |
+| --- | --- | --- |
+| Where the proof lives | An HTTP header, per request | The TLS handshake, per connection |
+| Key held by | The client application | The client's TLS stack, with a certificate |
+| Works in browsers | Yes (with Web Crypto keys) | Poorly |
+| Survives TLS termination at a proxy | Yes | Only if the proxy forwards the certificate safely |
+| Also authenticates the client | No | Yes, optionally |
+
+## Common questions
+
+**Is OAuth 2.1 finished?**
+Not as of December 2026: it is still an Internet-Draft. RFC 9700, which carries the same security advice, is published. Following RFC 9700 today gets you almost all of 2.1.
+
+**A single-page app uses the implicit flow and works. Is it really a problem?**
+Yes. Its tokens travel in URLs, are readable by any script on the page and cannot be refreshed safely. Moving to the authorization code flow with PKCE is usually a configuration change in the client library, plus registering the app as a single-page app with the authorization server.
+
+**PhotoDrop's own mobile app signs in to PhotoDrop, so the client is first-party. Is the password grant acceptable there?**
+RFC 9700 says it must not be used at all. Even first-party apps gain from the authorization server's own page: MFA, passkeys, risk checks and one place to change sign-in for every app.
+
+**If PKCE stops CSRF, why keep `state`?**
+PKCE stops it only if the server truly enforces PKCE, which a client cannot always confirm. `state` costs nothing and also carries the client's own context (which page to return to). Defences that overlap are a feature here.
+
+**When are mix-up attacks a real concern?**
+When your client talks to more than one authorization server, especially if any of them is chosen dynamically (as MCP clients do). Check `iss` in every authorization response when the server sends it.
+
+**Is DPoP needed?**
+If tokens can leak from where they live (browsers, mobile devices, logs, third-party infrastructure) and the data matters, sender-constraining is the strongest single improvement. It needs support from both the authorization server and every API, so it is usually a platform decision rather than an app decision.
+
+**Does DPoP replace short token lifetimes?**
+No. It makes stolen tokens useless elsewhere, but a compromised client can still use its own key. Short lifetimes, rotation and revocation still apply.
+
+## Further reading
+
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://datatracker.ietf.org/doc/html/rfc9700)
+- [The OAuth 2.1 Authorization Framework (Internet-Draft)](https://datatracker.ietf.org/doc/draft-ietf-oauth-v2-1/)
+- [RFC 9207: OAuth 2.0 Authorization Server Issuer Identification](https://datatracker.ietf.org/doc/html/rfc9207)
+- [RFC 9449: OAuth 2.0 Demonstrating Proof of Possession (DPoP)](https://datatracker.ietf.org/doc/html/rfc9449)
+- [RFC 8705: OAuth 2.0 Mutual-TLS Client Authentication and Certificate-Bound Access Tokens](https://datatracker.ietf.org/doc/html/rfc8705)
+- [RFC 7638: JSON Web Key Thumbprint](https://datatracker.ietf.org/doc/html/rfc7638)
+- [RFC 8252: OAuth 2.0 for Native Apps](https://datatracker.ietf.org/doc/html/rfc8252)
+- [RFC 6819: OAuth 2.0 Threat Model and Security Considerations](https://datatracker.ietf.org/doc/html/rfc6819)
+- [Microsoft identity platform and OAuth 2.0 Resource Owner Password Credentials](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth-ropc)

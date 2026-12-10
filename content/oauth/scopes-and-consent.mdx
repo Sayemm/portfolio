@@ -1,0 +1,345 @@
+---
+title: "Scopes and consent: asking for exactly enough"
+date: 2026-12-10
+status: written
+minutes: 15
+order: 6
+lead: "A scope is the unit of permission in OAuth: what a client asks for, what the person approves, and what the API checks. This part covers the scope syntax, how to design scopes for an API and name them by resource, how scope relates to audience, what a consent screen shows and who writes its words, administrator consent, incremental consent, least privilege, why the scopes granted can be fewer than the scopes requested, and how an API enforces them and answers when a token is not enough."
+---
+
+Parts 3 to 5 sent `scope=albums.read` in every authorization request and treated it as a label. It is much more than that. The same string appears four times in one sign-in: in the authorization request, on the consent screen, in the token response and inside the access token. Each appearance has a different owner and a different meaning, and confusing them causes real bugs.
+
+## What a scope is
+
+A **scope** is a named permission that describes **what a client may do on the resource owner's behalf**. RFC 6749, section 3.3, defines its syntax and very little else:
+
+- The `scope` parameter is a list of **space-delimited, case-sensitive** strings.
+- The order does not matter.
+- The strings themselves are defined by the authorization server.
+
+So `albums.read photos.read` and `photos.read albums.read` mean the same thing, while `Albums.Read` is a different scope from `albums.read`. RFC 6749 also says that if a client sends no `scope`, the server must either apply a predefined default or fail with `invalid_scope`.
+
+As [MCP Part 7](/notes/mcp/oauth-from-the-beginning) put it, a scope is not a role. A scope limits what **the app** may do for Asha; a role or ownership rule says what **Asha** may do at all. The access PrintShop actually gets is the overlap. If Asha can only view a shared album, `albums.write` does not let PrintShop edit it.
+
+### Four appearances of one scope
+
+| Where | Owner | Meaning |
+| --- | --- | --- |
+| `scope` in the authorization request | The client | What the client **asks** for |
+| The consent screen | The authorization server, using the API's descriptions | What the person is **asked to approve** |
+| `scope` in the token response | The authorization server | What was actually **granted** to this access token |
+| `scope` (or `scp`) claim in the access token | The authorization server, for the API | What the API should **allow** |
+
+The rest of this part follows a scope through those four places.
+
+## Designing scopes for an API
+
+PhotoDrop's API exposes these operations:
+
+```text
+GET    /albums                list Asha's albums
+GET    /albums/{id}           one album and its photo list
+POST   /albums                create an album
+PUT    /albums/{id}           rename or reorder an album
+GET    /photos/{id}           download one photo
+POST   /photos                upload a photo
+DELETE /photos/{id}           delete a photo
+```
+
+Scope design is the job of grouping these into permissions that a person can understand and a client can request sensibly. PhotoDrop's four scopes group them by **resource** and **kind of action**:
+
+| Scope | Allows | Consent screen wording |
+| --- | --- | --- |
+| `albums.read` | `GET /albums`, `GET /albums/{id}` | Read your albums |
+| `albums.write` | `POST /albums`, `PUT /albums/{id}` | Create and change your albums |
+| `photos.read` | `GET /photos/{id}` | View and download your photos |
+| `photos.write` | `POST /photos`, `DELETE /photos/{id}` | Upload and delete your photos |
+
+### Guidelines that hold up
+
+**Split read from write.** Most clients only read. PrintShop needs `albums.read` and `photos.read`; it should never need to delete anything. A single `photos` scope would force every client to ask for deletion rights it does not want, and force Asha to grant them.
+
+**Name for the person, not the URL.** A scope should make sense on a consent screen. "Read your albums" is meaningful; "Call GET /v2/albums" is not. Endpoints change; scopes are a contract with every client that ever requested them.
+
+**Choose the granularity on purpose.**
+
+| Too coarse | Too fine |
+| --- | --- |
+| `photodrop.all`: one scope for everything | One scope per endpoint, such as `albums.list`, `albums.get`, `albums.rename` |
+| Every client gets every power, so least privilege is impossible | Consent screens become long lists nobody reads, and every new endpoint changes what clients must request |
+
+A good rule of thumb is one scope per resource per kind of risk: reading, changing, and (if it is separate and dangerous) deleting or sharing.
+
+**Keep dangerous operations apart.** If PhotoDrop later adds "make an album public" or "delete my account", those deserve their own scopes, which most clients will never request and which PhotoDrop may refuse to grant to third parties at all.
+
+**Do not put data identifiers in scopes.** "Only album 7" is a real need, but a scope such as `albums.read.7` turns scopes into an unbounded list. The usual answers are to let the API check ownership per request, or, for genuinely fine-grained grants, Rich Authorization Requests (RFC 9396), which sends structured JSON describing exactly what is authorized instead of a flat string.
+
+### Resource-scoped names
+
+A scope string means something only to the server that defines it. One authorization server often issues tokens for many APIs (Part 2), and then `read` on its own is ambiguous: read what, where?
+
+The fix is to make the resource part of the name. PhotoDrop uses short names that already contain the resource (`albums.read`). Microsoft Entra goes further: every permission is the API's identifier followed by the permission name, so PhotoDrop's API registered in Entra would expose scopes such as `api://API_CLIENT_ID/Photos.Read`, and Microsoft Graph's permissions are written `https://graph.microsoft.com/User.Read`. In Entra's scopes reference, if the identifier is left off, the resource is assumed to be Microsoft Graph, so `User.Read` means Graph's `User.Read`. [Customer Identity Part 3](/notes/customer-identity/permissions-you-define) walks through defining scopes for your own API in Entra, including the consent wording.
+
+## Scope and audience
+
+Two different questions are easy to blur:
+
+- **Scope**: *what* may the client do?
+- **Audience**: *which API* is this token for?
+
+The access token answers the second with its `aud` claim (the [JWT topic](/notes/jwt/claims-in-depth) covers it in depth), and the API's first check on any token is that `aud` names itself. Only then does the scope matter. A token with `aud` set to PhotoDrop's API and `scope` `albums.read` lets the holder read albums **at PhotoDrop**; the same scope string in a token for some other API means nothing to PhotoDrop.
+
+How does the authorization server decide the audience? Core OAuth does not say. There are two common answers:
+
+| Approach | How the audience is chosen | Used by |
+| --- | --- | --- |
+| **From the scope** | Each scope belongs to one API, so the requested scopes imply the audience | Microsoft Entra v2.0: one API per access token, chosen from the scope |
+| **The `resource` parameter** | The client names the API explicitly, as an absolute URI, in the authorization and token requests (RFC 8707, Resource Indicators) | Servers implementing RFC 8707; required by the MCP specification |
+
+[Customer Identity Part 5](/notes/customer-identity/signing-a-person-in) shows exactly how Entra derives the audience from the scope, and the [OAuth for MCP Servers](/notes/mcp-oauth/learning-path) topic covers RFC 8707. Either way, the outcome should be the same: **one access token, one audience**, carrying only the scopes for that API.
+
+## Consent
+
+**Consent** is the moment the resource owner approves a client's request. The authorization server records the result as a **grant**: this person, this client, these scopes. The next time PrintShop asks for the same scopes, PhotoDrop finds the grant and skips the screen.
+
+### The consent screen
+
+A good consent screen answers three questions for the person: **who** is asking, **what** they want, and **how to undo it later**. PhotoDrop's might read:
+
+```text
+  [PrintShop logo]  PrintShop
+  printshop.example
+
+  PrintShop wants to:
+    - Read your albums
+    - View and download your photos
+
+  You can remove access at any time in Settings > Connected apps.
+
+  [ Allow ]   [ Cancel ]
+```
+
+Where each part comes from:
+
+| Part of the screen | Source | Can the client influence it? |
+| --- | --- | --- |
+| Name, logo, address | The client's registration | Yes, which is why it is a phishing risk |
+| Permission wording | The **API's** description of each scope | No: the API owner writes it |
+| The list of permissions | The scopes in the request, minus any already granted | Yes, by what it asks for |
+
+Microsoft documents the parts of Entra's consent prompt in the same spirit. Its documentation is candid that the app name and logo are supplied by the developer and that their ownership is not validated. Entra adds a **publisher** line instead: if the publisher has completed Microsoft's publisher verification, the prompt shows the publisher's name with a "verified" badge; if not, it shows "Unverified". The permission descriptions come from the service that exposes them. And the prompt links to `https://myapps.microsoft.com`, where a user can review and remove apps that have access to their data.
+
+<Callout label="Watch out">A consent screen is the authorization server's page, so a malicious app cannot change its layout, but it can choose a convincing name and logo and request broad scopes. This is the basis of **consent phishing**: tricking a person into granting a malicious app access, with no password stolen at all. Clear scope descriptions, publisher verification and administrator controls over who may consent are the defences.</Callout>
+
+### When consent is shown again
+
+The authorization server shows the screen again when:
+
+- the client asks for a scope not yet in the grant;
+- the person removed the grant;
+- the client explicitly asks for it, with the OpenID Connect parameter `prompt=consent`.
+
+Consent is per person and per client. Asha's grant to PrintShop says nothing about Ben, and nothing about any other app.
+
+## Administrator consent
+
+In a personal service like PhotoDrop, each person consents for themselves. Inside an organization, that is often not acceptable: a company may not want each employee deciding which third-party apps can read company data. Identity platforms for organizations therefore support **administrator consent**: an administrator approves an app's permissions once, for everyone in the organization.
+
+In Microsoft Entra, consent has these shapes, from Microsoft's permissions and consent overview:
+
+| Kind | Who consents | Typical use |
+| --- | --- | --- |
+| User consent | Each user, for their own data | Low-risk delegated permissions, if the tenant allows users to consent |
+| Admin consent | An administrator, for the whole tenant | High-privilege delegated permissions, and **all** application permissions (Part 8) |
+| Preauthorization | The API's owner, for named client apps | First-party clients of your own API, so users never see a prompt |
+
+Some permissions are marked **admin-restricted**: an ordinary user cannot consent to them at all, and sees a message to ask an administrator. Entra also has a dedicated **admin consent endpoint**; Microsoft's documented example:
+
+```http
+https://login.microsoftonline.com/{tenant}/v2.0/adminconsent
+        ?client_id=00001111-aaaa-2222-bbbb-3333cccc4444
+        &scope=https://graph.microsoft.com/Calendars.Read https://graph.microsoft.com/Mail.Send
+        &redirect_uri=http://localhost/myapp/permissions
+        &state=12345
+```
+
+An administrator signs in, sees an "Accept for your organization" prompt, and on approval is redirected back with `admin_consent=True`, the tenant ID and the granted scopes. Microsoft's documentation warns that the `tenant` value in that response must never be used to authenticate or authorize anyone, because an attacker can send a forged response to the redirect URI; it is front-channel data, exactly as Part 2 described. The [Azure Identity topic](/notes/azure-identity/api-permission) covers delegated and application permissions and their consent from the administrator's side.
+
+## Incremental consent
+
+PrintShop's main job needs `albums.read` and `photos.read`. One optional feature, "save the finished book back to PhotoDrop as an album", needs `albums.write` and `photos.write`. Most people never use it.
+
+Asking for all four at the first sign-in has costs: a longer consent screen, a more alarming request, and write access held by PrintShop for people who never needed it. The alternative is **incremental consent** (Microsoft calls it **dynamic consent**): ask for the minimum at first, and ask for more only when the person chooses the feature that needs it.
+
+1. First sign-in: `scope=albums.read photos.read`. Asha approves two read permissions.
+2. Weeks later, Asha clicks **Save book to PhotoDrop**. PrintShop sends her through the authorization endpoint again, asking for `albums.write photos.write`.
+3. PhotoDrop finds the existing grant, shows a consent screen for only the new scopes, and adds them.
+
+On Entra, an app can request individual scopes at run time in exactly this way. The opposite approach is **static** consent: the scopes are listed in the app registration ahead of time, and the client asks for `RESOURCE/.default`, meaning "whatever this app is configured for on that API". Entra's scopes reference notes that static (`.default`) and dynamic scopes cannot be combined in one request. Static consent suits apps whose needs are fixed and administrator-approved; incremental consent suits apps used by individuals with optional features.
+
+## Least privilege
+
+**Least privilege** means granting each party only the access it needs, for only as long as it needs it. In OAuth it applies on three sides:
+
+| Party | Least privilege in practice |
+| --- | --- |
+| **API owner** | Design scopes that let clients ask for little: separate read from write, keep dangerous operations apart |
+| **Client** | Request only the scopes it uses, add more incrementally, and request a token for one API at a time |
+| **Authorization server** | Issue short-lived access tokens; restrict which scopes each client may ever request; let people and administrators review and remove grants |
+
+RFC 9700 states the principle for tokens directly: the privileges associated with an access token should be restricted to the minimum required for the particular application or use case.
+
+## Requested is not granted
+
+The scopes a client receives can be **fewer** than it requested:
+
+- The person may untick a permission, on servers that allow it.
+- An administrator policy may forbid a scope for this client.
+- The authorization server may simply not issue a scope it considers too risky for this client.
+
+RFC 6749, section 3.3, allows the server to "fully or partially ignore" the requested scope, and says that if the issued scope differs from the requested one, the server **must** include `scope` in the token response. If the response has no `scope`, the granted scope equals the requested scope.
+
+So a client must read the response before assuming anything. Suppose PrintShop asked for `albums.read photos.read` and got this:
+
+```json
+{
+  "access_token": "2YotnFZFEjr1zCsicMWpAA",
+  "token_type": "Bearer",
+  "expires_in": 3600,
+  "scope": "albums.read"
+}
+```
+
+PrintShop can list Asha's albums but cannot download her photos, and its interface should say so rather than failing later with a 403. In C#, add `TokenResponse.cs` to OAuthLab:
+
+```csharp
+using System.Text.Json.Serialization;
+
+// RFC 6749 section 5.1, plus id_token from OpenID Connect Core section 3.1.3.3.
+public sealed record TokenResponse(
+    [property: JsonPropertyName("access_token")] string AccessToken,
+    [property: JsonPropertyName("token_type")] string TokenType,
+    [property: JsonPropertyName("expires_in")] int? ExpiresIn,
+    [property: JsonPropertyName("refresh_token")] string? RefreshToken,
+    [property: JsonPropertyName("scope")] string? Scope,
+    [property: JsonPropertyName("id_token")] string? IdToken);
+
+public static class GrantedScopes
+{
+    // RFC 6749 section 3.3: if the response has no scope, the granted scope equals the requested scope.
+    public static IReadOnlySet<string> From(TokenResponse response, string requestedScope)
+    {
+        string effective = response.Scope ?? requestedScope;
+        return effective.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
+    }
+}
+```
+
+`StringComparer.Ordinal` makes the set case-sensitive, as RFC 6749 requires. Note one Entra detail: Microsoft's documentation describes the `scope` field in its token response as non-standard and optional, and says that if it is omitted the token is for the scopes requested on the first leg of the flow, which is the same rule.
+
+## Enforcing scopes in the API
+
+The API reads the granted scopes from the access token. The claim name depends on the server: RFC 9068's JWT access token profile uses `scope`, a space-separated string; Entra uses `scp` for delegated scopes and `roles` for application permissions (Part 8). A small helper that accepts either, in `ScopeCheck.cs`:
+
+```csharp
+using System.Security.Claims;
+
+public static class ScopeCheck
+{
+    // RFC 9068 and most servers use "scope" (space-separated); Entra uses "scp" for delegated scopes.
+    public static bool HasScope(ClaimsPrincipal user, string required) =>
+        user.FindAll("scope").Concat(user.FindAll("scp"))
+            .SelectMany(claim => claim.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            .Contains(required, StringComparer.Ordinal);
+}
+```
+
+A `ClaimsPrincipal` is .NET's representation of an authenticated caller: after ASP.NET Core validates a token, the token's claims become the principal's claims. Add a case to `Program.cs` that exercises both helpers:
+
+```csharp
+    case "scopes":
+        const string requested = "albums.read photos.read";
+        string json = """
+            {"access_token":"2YotnFZFEjr1zCsicMWpAA","token_type":"Bearer","expires_in":3600,"scope":"albums.read"}
+            """;
+        TokenResponse response = System.Text.Json.JsonSerializer.Deserialize<TokenResponse>(json)!;
+        IReadOnlySet<string> granted = GrantedScopes.From(response, requested);
+        Console.WriteLine($"requested: {requested}");
+        Console.WriteLine($"granted:   {string.Join(' ', granted)}");
+        Console.WriteLine($"can read photos: {granted.Contains("photos.read")}");
+
+        var asha = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(
+            [new("sub", "user-1042"), new("scope", "albums.read")], "Bearer"));
+        Console.WriteLine($"API sees albums.read: {ScopeCheck.HasScope(asha, "albums.read")}");
+        Console.WriteLine($"API sees photos.write: {ScopeCheck.HasScope(asha, "photos.write")}");
+        break;
+```
+
+`dotnet run -- scopes` printed:
+
+```text
+requested: albums.read photos.read
+granted:   albums.read
+can read photos: False
+API sees albums.read: True
+API sees photos.write: False
+```
+
+In a real API, the check lives in an authorization policy rather than in each endpoint, and the scope check is only half of the decision. The other half is the person's own rights: does `user-1042` own album 7? The [JWT topic](/notes/jwt/build-it-in-aspnet-core) builds scope policies into an ASP.NET Core API, and [Customer Identity Part 11](/notes/customer-identity/deciding-access-inside-your-api) covers checking ownership and membership.
+
+### When the token is not enough
+
+RFC 6750, section 3.1, defines how an API says "this token is valid but lacks a scope": HTTP **403 Forbidden**, with an `insufficient_scope` error in the `WWW-Authenticate` header, optionally naming the scope needed:
+
+```http
+HTTP/1.1 403 Forbidden
+WWW-Authenticate: Bearer error="insufficient_scope", scope="photos.write", error_description="Uploading needs photos.write"
+```
+
+Compare it with the other two token errors from the same section:
+
+| Status | `error` | Meaning | What the client should do |
+| --- | --- | --- | --- |
+| 400 | `invalid_request` | The request is malformed | Fix the request |
+| 401 | `invalid_token` | The token is expired, revoked, malformed or for someone else | Refresh it, or sign the person in again |
+| 403 | `insufficient_scope` | The token is fine but does not carry the required scope | Ask for more consent (incremental consent), or tell the person the feature is unavailable |
+
+Getting the status right matters. A client that receives 401 for a missing scope will refresh its token, receive the same scopes, and loop. A 403 with `insufficient_scope` and the `scope` attribute tells it exactly which permission to request. The [OAuth for MCP Servers](/notes/mcp-oauth/learning-path) topic builds a whole step-up flow on this header.
+
+## Common questions
+
+**Who defines scope names: the client, the API or the authorization server?**
+The API's owner decides what permissions exist, and the authorization server publishes and grants them. Clients only choose which existing scopes to request. A client cannot invent a scope.
+
+**Should every endpoint have its own scope?**
+Usually not. Scopes should match what a person can understand and decide, typically one per resource per kind of risk. Per-endpoint scopes make consent screens unreadable and tie clients to the API's internal layout.
+
+**Is a scope the same as a permission in Entra?**
+For delegated access, yes: Entra's "delegated permissions" are OAuth scopes and appear in the `scp` claim. Entra's "application permissions" are app roles, used when no person is present, and appear in the `roles` claim. Part 8 covers that case.
+
+**What happens if the client requests a scope that does not exist?**
+The authorization server returns `invalid_scope`, either as a redirect error from the authorization endpoint or as a token endpoint error. Entra also returns an `AADSTS` code describing which scope was invalid.
+
+**Can a person approve only some of the requested scopes?**
+On servers that allow it, yes. That is why clients must read the `scope` field of the token response instead of assuming they received everything they asked for.
+
+**Does consent last forever?**
+Until the person or an administrator removes it, or the authorization server's policy expires it. Removing a grant stops new tokens being issued; already-issued access tokens stay valid until they expire, which is one reason they are short-lived.
+
+**Why return 403 rather than 401 for a missing scope?**
+Because the caller is authenticated and the token is valid; it simply does not authorize this operation. 401 tells the client its token is bad, which would make it refresh pointlessly.
+
+**What is `.default` in Entra?**
+A scope meaning "all the permissions already configured for this app on that API", written as the API's identifier followed by `/.default`. It is how Entra does static consent, and it is required for the client credentials flow.
+
+## Further reading
+
+- [RFC 6749: The OAuth 2.0 Authorization Framework](https://datatracker.ietf.org/doc/html/rfc6749), section 3.3
+- [RFC 6750: Bearer Token Usage](https://datatracker.ietf.org/doc/html/rfc6750), section 3.1
+- [RFC 8707: Resource Indicators for OAuth 2.0](https://datatracker.ietf.org/doc/html/rfc8707)
+- [RFC 9396: OAuth 2.0 Rich Authorization Requests](https://datatracker.ietf.org/doc/html/rfc9396)
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://datatracker.ietf.org/doc/html/rfc9700), section 2.3
+- [Scopes and permissions in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/scopes-oidc)
+- [Overview of permissions and consent in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/permissions-consent-overview)
+- [Consent experience for applications in Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity-platform/application-consent-experience)
+- [Microsoft identity platform admin consent protocols](https://learn.microsoft.com/en-us/entra/identity-platform/v2-admin-consent)

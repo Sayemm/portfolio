@@ -1,0 +1,426 @@
+---
+title: "Machine and device flows: no person, or no browser"
+date: 2026-12-10
+status: written
+minutes: 19
+order: 8
+lead: "The authorization code flow assumes a person with a browser on the same device. Two common situations break that assumption: a backend job with no person at all, and a TV or command-line tool where a person exists but cannot comfortably sign in on that screen. This part covers the client credentials grant and the device authorization grant message by message, with a token cache in C# and a polling script in PowerShell, and points ahead to token exchange."
+---
+
+Parts 3 to 7 followed one story: Asha, in a browser, sends PrintShop to PhotoDrop's sign-in page, approves a consent screen, and PrintShop swaps a code for tokens. Everything in that flow leans on two facts. A **person** is there to sign in, and a **browser** runs on the same device as the client, so a redirect can carry a code back.
+
+Take away either fact and the flow stops working:
+
+| Situation | Person present? | Usable browser on the device? | Grant |
+| --- | --- | --- | --- |
+| PrintShop's website connecting Asha's albums | Yes | Yes | Authorization code with PKCE (Parts 3 and 4) |
+| PhotoDrop's nightly backup job | **No** | Not relevant | **Client credentials** |
+| A PhotoDrop app on a smart TV, or a `photodrop` command-line tool over SSH | Yes | **No** (or an awkward one) | **Device authorization grant** |
+| An API that received Asha's token and must call another API for her | Yes, indirectly | No | Token exchange (the OAuth for MCP topic) |
+
+A **grant** (also called a grant type or a flow) is one way of obtaining an access token. Each grant ends at the same token endpoint from Part 2 and returns the same token response from Part 7; what differs is what the client presents to prove it deserves a token. The `grant_type` parameter on the token request names the grant.
+
+## Client credentials: when the client acts as itself
+
+PhotoDrop runs a backup job every night. It reads every album, from every user, and copies it to cold storage. Nobody is signed in when it runs, and it does not act on behalf of anyone: it acts as **itself**, with permissions an administrator gave it.
+
+RFC 6749 section 4.4 defines the **client credentials grant** for exactly this. It is the shortest flow in OAuth: one request, one response.
+
+<Diagram title="Client credentials">
+  <DiagramRow>
+    <DiagramNode title="Backup job" sub="confidential client" items="holds its own secret or private key" />
+    <DiagramArrow label="POST /token with its credentials" />
+    <DiagramNode title="Authorization server" sub="token endpoint" items="checks the client, checks what it may ask for" />
+    <DiagramArrow label="access token" />
+    <DiagramNode title="PhotoDrop API" sub="resource server" items="sees a token about the job, not a person" />
+  </DiagramRow>
+</Diagram>
+
+### The request
+
+```http
+POST /token HTTP/1.1
+Host: login.photodrop.example
+Authorization: Basic YmFja3VwLWpvYjpiYWNrdXAtam9iLWRlbW8tc2VjcmV0LWNoYW5nZS1tZQ==
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=client_credentials&scope=albums.read%20photos.read
+```
+
+- `grant_type=client_credentials` names the grant.
+- `scope` is optional in RFC 6749. If it is left out, the server applies a default it has documented.
+- The `Authorization` header is **client authentication**, in the `client_secret_basic` form from Part 5: the client ID and secret, joined by a colon and Base64-encoded. Here it decodes to `backup-job:backup-job-demo-secret-change-me`. A certificate-based `private_key_jwt` assertion works the same way and is the better choice in production (Part 5 compared them).
+
+Notice what is missing: no `redirect_uri`, no `code`, no `state`, no PKCE. There is no browser, so there is nothing to redirect, nothing to intercept and no session to forge.
+
+<Callout label="Watch out">Client credentials needs a client that can **keep a secret**. RFC 6749 section 4.4 says the grant must only be used by confidential clients. A desktop app, a mobile app or a single-page app that ships a secret inside itself has published that secret to everyone who installs it, and anyone can then mint tokens as that app.</Callout>
+
+### The response
+
+```json
+{
+  "access_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InRveWF1dGgtMSJ9...",
+  "token_type": "Bearer",
+  "expires_in": 600,
+  "scope": "albums.read photos.read"
+}
+```
+
+Two fields are absent on purpose:
+
+- **No `refresh_token`.** RFC 6749 section 4.4.3 says a refresh token should not be included. A refresh token exists so a person does not have to sign in again; a client with its own credential can simply ask again.
+- **No `id_token`.** An ID token describes a person who signed in (Part 9). Nobody did.
+
+### What the token says
+
+If the access token is a JWT in the RFC 9068 profile (Part 7), its payload looks like this:
+
+```json
+{
+  "iss": "https://login.photodrop.example",
+  "sub": "backup-job",
+  "aud": "https://api.photodrop.example",
+  "client_id": "backup-job",
+  "scope": "albums.read photos.read",
+  "iat": 1796929116,
+  "exp": 1796929716,
+  "jti": "e09c629b025949499861a19dcf5f6449"
+}
+```
+
+RFC 9068 says that when no person is involved, `sub` identifies the **client** itself. So `sub` and `client_id` hold the same value. That gives the API a simple question to ask: is there a person behind this call, or only an application?
+
+The answer matters for authorization. A user token with `albums.read` means "read **Asha's** albums, because Asha agreed". An app token with `albums.read` from the backup job means "read albums, any albums, because an administrator agreed". An endpoint like "list my albums" has no "my" when the caller is the backup job. The API has to decide, per endpoint, which kind of caller it accepts. The [Customer Identity topic](/notes/customer-identity/checking-the-token-in-your-api) built that check in ASP.NET Core for Entra tokens, where app permissions arrive in a `roles` claim instead of `scp`.
+
+### Who grants the permission?
+
+In the authorization code flow, Asha consents. In client credentials there is nobody to ask, so the permission must be granted **in advance**, by an administrator, as configuration on the authorization server. In ToyAuth (Part 12) this is the client's list of allowed scopes. In Microsoft Entra it is an **application permission** (an app role on the API) plus **admin consent**; the [Azure Identity topic](/notes/azure-identity/requests-vs-grants) explains that pair and the [machine callers part](/notes/customer-identity/machine-callers) builds it end to end.
+
+### Entra's version in one paragraph
+
+On Microsoft Entra the request is the same shape, sent to `https://login.microsoftonline.com/TENANT_ID/oauth2/v2.0/token`, with one rule that surprises people: the `scope` must be the API's Application ID URI followed by `/.default`, for example `api://API_CLIENT_ID/.default`. Individual application permissions cannot be requested by name; `.default` means "every permission an administrator has already granted this client on that API". Part 13 shows it in context.
+
+### Hands-on: a token source that caches
+
+A machine client should **not** request a new token for every API call. Tokens last minutes to an hour; asking for one per call multiplies load on the authorization server and adds a network round trip to every request. The pattern is: get a token, reuse it until shortly before it expires, then get another. The renewal must also be safe when several requests arrive at once.
+
+Create a console app:
+
+```powershell
+dotnet new console -n MachineClient
+cd MachineClient
+```
+
+Replace `Program.cs` with:
+
+```csharp
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json.Serialization;
+
+// Point these at ToyAuth (Part 12) or at an Entra tenant (scope = api://API_CLIENT_ID/.default).
+var tokens = new ClientCredentialsTokenSource(
+    new HttpClient(),
+    tokenEndpoint: "https://localhost:7300/token",
+    clientId: "backup-job",
+    clientSecret: Environment.GetEnvironmentVariable("BACKUP_JOB_SECRET") ?? "",
+    scope: "albums.read");
+
+string first = await tokens.GetTokenAsync();
+string second = await tokens.GetTokenAsync();
+Console.WriteLine($"Same token reused: {first == second}");
+Console.WriteLine(first[..40] + "...");
+
+public sealed class ClientCredentialsTokenSource(
+    HttpClient http, string tokenEndpoint, string clientId, string clientSecret, string scope)
+{
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private string? _accessToken;
+    private DateTimeOffset _renewAt;
+
+    public async Task<string> GetTokenAsync(CancellationToken cancellationToken = default)
+    {
+        if (_accessToken is not null && DateTimeOffset.UtcNow < _renewAt) return _accessToken;
+
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            // Another caller may have renewed the token while this one waited.
+            if (_accessToken is not null && DateTimeOffset.UtcNow < _renewAt) return _accessToken;
+
+            using var request = new HttpRequestMessage(HttpMethod.Post, tokenEndpoint)
+            {
+                Content = new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["grant_type"] = "client_credentials",
+                    ["scope"] = scope,
+                }),
+            };
+            // client_secret_basic: id and secret are form-encoded, joined by a colon, then Base64.
+            string pair = $"{Uri.EscapeDataString(clientId)}:{Uri.EscapeDataString(clientSecret)}";
+            request.Headers.Authorization =
+                new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(pair)));
+
+            using HttpResponseMessage response = await http.SendAsync(request, cancellationToken);
+            var body = await response.Content.ReadFromJsonAsync<TokenResponse>(cancellationToken);
+            if (!response.IsSuccessStatusCode || body?.AccessToken is null)
+                throw new InvalidOperationException($"Token request failed: {body?.Error} {body?.ErrorDescription}");
+
+            _accessToken = body.AccessToken;
+            // Renew a little early, so a token never expires in the middle of a call.
+            _renewAt = DateTimeOffset.UtcNow.AddSeconds(body.ExpiresIn) - TimeSpan.FromMinutes(2);
+            return _accessToken;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private sealed record TokenResponse(
+        [property: JsonPropertyName("access_token")] string? AccessToken,
+        [property: JsonPropertyName("expires_in")] int ExpiresIn,
+        [property: JsonPropertyName("error")] string? Error,
+        [property: JsonPropertyName("error_description")] string? ErrorDescription);
+}
+```
+
+The pieces worth reading slowly:
+
+- **The double check around the `SemaphoreSlim`.** The first check is the fast path: most calls find a valid token and never wait. If the token needs renewing, only one caller at a time gets past `WaitAsync`; the second check stops the callers queued behind it from each requesting their own token after the first one already renewed it.
+- **`Uri.EscapeDataString` before Base64.** RFC 6749 section 2.3.1 says the ID and secret are form-encoded before being joined. Secrets containing `:` or `%` break otherwise.
+- **Renewing two minutes early.** A token that expires between "check" and "arrive at the API" produces a 401 that looks random. Renewing early removes that race, and also absorbs some clock difference between machines.
+
+There is nothing to point this at yet: Part 12 builds ToyAuth, which has a `backup-job` client, and runs exactly this program against it. It prints `Same token reused: True`. In production code for Entra, the `Microsoft.Identity.Client` library (MSAL) does the same job with `ConfidentialClientApplication.AcquireTokenForClient`, including the cache; the [machine callers part](/notes/customer-identity/machine-callers) uses it. Writing the cache once by hand is what makes the library's behaviour unsurprising.
+
+<NoteToSelf>"Client credentials is the secure flow because there is no browser." Not quite. It removes the browser attacks, but it moves all the risk into one place: the client's credential. Whoever holds the backup job's secret **is** the backup job, with access to every user's albums. That is why Part 5 recommends certificates or federated credentials over secrets, and why machine permissions should be as narrow as human ones.</NoteToSelf>
+
+## The device authorization grant: a person, but no usable browser
+
+Now the opposite case. PhotoDrop ships an app for smart TVs, so Asha can show her albums on the living-room screen. She is right there and willing to sign in. The problem is the device:
+
+- There is no comfortable keyboard: typing an email and a long password with a remote control is miserable.
+- There may be no full browser, so there is no place to run the sign-in page, its MFA prompt, or a passkey ceremony.
+- Even when a browser exists (a command-line tool on a server reached over SSH), the redirect has nowhere to land: the browser is on Asha's laptop, the tool is on another machine.
+
+RFC 8628, the **OAuth 2.0 Device Authorization Grant** (usually called the **device code flow**), splits the job across two devices. The TV asks for a short code and shows it. Asha signs in on her **phone**, a device with a good browser and her passkeys, and types the code there. Meanwhile the TV keeps asking the authorization server "has she finished yet?" until the answer is a token.
+
+<Diagram title="Device authorization grant">
+  <DiagramRow>
+    <DiagramNode title="1. Ask for codes" sub="TV to authorization server" items="POST device authorization endpoint" />
+    <DiagramArrow />
+    <DiagramNode title="2. Show the code" sub="TV screen" items="go to login.photodrop.example/device, enter WDJB-MJHT" />
+    <DiagramArrow />
+    <DiagramNode title="3. Sign in elsewhere" sub="Asha on her phone" items="enter code, sign in, consent" />
+  </DiagramRow>
+  <DiagramArrow down label="all the while" align="start" />
+  <DiagramRow>
+    <DiagramNode title="4. Poll" sub="TV to token endpoint" items="authorization_pending, again and again" />
+    <DiagramArrow />
+    <DiagramNode title="5. Tokens" sub="token endpoint to TV" items="access, refresh, ID token" />
+  </DiagramRow>
+</Diagram>
+
+### Step 1: the device authorization request
+
+The TV app is a **public client**: it ships to millions of homes and cannot keep a secret. It sends its client ID and the scopes it wants to a new endpoint, the **device authorization endpoint**, advertised in discovery as `device_authorization_endpoint`:
+
+```http
+POST /device_authorization HTTP/1.1
+Host: login.photodrop.example
+Content-Type: application/x-www-form-urlencoded
+
+client_id=photodrop-tv&scope=openid%20profile%20offline_access%20albums.read
+```
+
+### Step 2: the response, and what the TV shows
+
+```json
+{
+  "device_code": "GmRhmhcxhwAzkoEqiMEg_DnyEysNkuNhszIySk9eS",
+  "user_code": "WDJB-MJHT",
+  "verification_uri": "https://login.photodrop.example/device",
+  "verification_uri_complete": "https://login.photodrop.example/device?user_code=WDJB-MJHT",
+  "expires_in": 1800,
+  "interval": 5
+}
+```
+
+| Field | Required? | Meaning |
+| --- | --- | --- |
+| `device_code` | Yes | A long secret for the **device**. It never appears on screen; the device uses it when polling. |
+| `user_code` | Yes | A short code for the **person** to type on the other device |
+| `verification_uri` | Yes | Where the person goes. Keep it short: they type it by hand. |
+| `verification_uri_complete` | No | The same address with the code already in it, ideal for a QR code |
+| `expires_in` | Yes | Seconds before both codes stop working |
+| `interval` | No | Minimum seconds between polls. If absent, RFC 8628 says to use 5. |
+
+The TV now shows something like: "On your phone, go to **login.photodrop.example/device** and enter **WDJB-MJHT**", perhaps with a QR code for `verification_uri_complete`.
+
+The two codes have opposite designs. The `device_code` is long and random because only machines handle it. The `user_code` is short because a person types it, so RFC 8628 section 6.1 recommends making it easy to type correctly: case-insensitive, no characters that look alike, and it suggests the 20-letter alphabet `BCDFGHJKLMNPQRSTVWXZ` (no vowels, so no accidental words, and no digits that look like letters). Eight such letters give 20 to the power of 8 combinations, about 34.5 bits, which is enough only because the code is short-lived and the server rate-limits guesses.
+
+### Step 3: the person signs in somewhere else
+
+On her phone, Asha opens the address, types the code, and then sees the authorization server's ordinary pages: sign-in (with whatever MFA or passkey PhotoDrop requires), then a consent screen that **must name the device**: "PhotoDrop for TV wants to see your albums. Did you start this on your TV?". The authorization server ties her approval to the `device_code` behind that `user_code`.
+
+### Step 4: polling
+
+While Asha is busy, the TV repeatedly asks the token endpoint, waiting at least `interval` seconds between attempts:
+
+```http
+POST /token HTTP/1.1
+Host: login.photodrop.example
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code
+&device_code=GmRhmhcxhwAzkoEqiMEg_DnyEysNkuNhszIySk9eS
+&client_id=photodrop-tv
+```
+
+The `grant_type` is a URN, `urn:ietf:params:oauth:grant-type:device_code`, because extension grants defined after RFC 6749 use absolute URIs as names. Until Asha finishes, the answer is an error, and the error tells the client what to do next:
+
+| `error` | Meaning | What the client does |
+| --- | --- | --- |
+| `authorization_pending` | The person has not finished yet | Wait `interval` seconds, poll again |
+| `slow_down` | Polling too fast | Add 5 seconds to the interval, **for this and every later poll**, then poll again |
+| `access_denied` | The person said no | Stop, show a message |
+| `expired_token` | `expires_in` has passed | Stop; start over with step 1 if the person still wants to |
+
+When Asha approves, the next poll returns the ordinary token response from Part 7: an access token, and a refresh token if `offline_access` was granted, so the TV never needs the codes again.
+
+### Why poll instead of a callback?
+
+Because the device usually **cannot be reached**. A TV behind a home router or a laptop running a command-line tool has no public address for the authorization server to call. The device can always make outgoing requests, so the device does the asking. `slow_down` exists so the server can throttle clients that ask too eagerly without breaking them.
+
+### The weakness: someone else's code
+
+The device flow has one serious, well-known abuse, described in RFC 8628 section 5.4 as **remote phishing**. The device code and the person signing in are on different devices by design, so the authorization server cannot check they are near each other. An attacker can start a device flow **on their own machine**, receive a genuine user code, and send it to a victim with a convincing story ("enter this code at the official sign-in page to verify your account"). The victim visits the **real** sign-in page, signs in with **real** MFA, approves, and the tokens go to the attacker's polling client.
+
+Nothing about the sign-in page is fake, which is what makes this attack effective. The defences are about context and policy:
+
+- The consent screen must say plainly that a **device** is being authorized and ask whether the person has it in front of them (RFC 8628 section 5.4 recommends exactly this).
+- Codes should expire quickly (minutes, not hours).
+- Organizations that do not need the flow should turn it off. Microsoft Entra recommends getting "as close as possible to a unilateral block" on device code flow and offers a Conditional Access condition, **Authentication flows**, to block it.
+
+<Callout label="Why it matters">Choose the device flow only when the device truly cannot host a browser redirect. A desktop app or a command-line tool on the person's own machine should use the authorization code flow with PKCE and a loopback redirect (Part 5): it is stronger, because the browser and the client are bound together on one machine.</Callout>
+
+### Hands-on: the device flow against Microsoft Entra
+
+Microsoft Entra implements RFC 8628 at `https://login.microsoftonline.com/TENANT_ID/oauth2/v2.0/devicecode`, and its discovery document advertises that address as `device_authorization_endpoint`. You need an app registration that is a **public client** with **Allow public client flows** set to **Yes** (under **Authentication** in the registration). Microsoft Learn's guidance on public and confidential clients lists the device code flow as one of the reasons to enable that setting, and recommends leaving it off otherwise. The [Customer Identity topic](/notes/customer-identity/the-apps-that-call-your-api) shows how to create a public client registration.
+
+Save this as `device-flow.ps1`. It runs in Windows PowerShell 5.1 and PowerShell 7:
+
+```powershell
+param(
+    [Parameter(Mandatory)] [string] $Tenant,     # your Directory (tenant) ID
+    [Parameter(Mandatory)] [string] $ClientId    # a public client with public client flows allowed
+)
+$ErrorActionPreference = 'Stop'
+$scope = 'openid profile offline_access User.Read'
+$base  = "https://login.microsoftonline.com/$Tenant/oauth2/v2.0"
+
+# 1. Ask for a device code and a user code.
+$device = Invoke-RestMethod -Method Post -Uri "$base/devicecode" -Body @{ client_id = $ClientId; scope = $scope }
+$device.message
+$interval = [int]$device.interval
+$deadline = (Get-Date).AddSeconds([int]$device.expires_in)
+
+# 2. Poll the token endpoint until the person finishes, refuses, or the code expires.
+$tokens = $null
+while (-not $tokens -and (Get-Date) -lt $deadline) {
+    Start-Sleep -Seconds $interval
+    try {
+        $tokens = Invoke-RestMethod -Method Post -Uri "$base/token" -Body @{
+            grant_type  = 'urn:ietf:params:oauth:grant-type:device_code'
+            client_id   = $ClientId
+            device_code = $device.device_code
+        }
+    } catch {
+        $problem = $_.ErrorDetails.Message | ConvertFrom-Json
+        if ($problem.error -eq 'authorization_pending') {
+            Write-Host -NoNewline '.'                       # not yet: keep waiting
+        } elseif ($problem.error -eq 'slow_down') {
+            $interval += 5                                   # RFC 8628: add 5 seconds, for good
+        } else {
+            throw "Stopped: $($problem.error) $($problem.error_description)"
+        }
+    }
+}
+if (-not $tokens) { throw 'The code expired before anyone signed in.' }
+$tokens | Format-List token_type, scope, expires_in
+```
+
+Run it with `.\device-flow.ps1 -Tenant TENANT_ID -ClientId CLIENT_ID`. It prints Entra's `message`, an instruction such as "To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code ... to authenticate." Open that page on your phone, enter the code, sign in, and watch the dots stop.
+
+The script uses `if` and `elseif` rather than a `switch` on purpose: inside a PowerShell `switch`, the keywords `break` and `continue` act on the `switch`, not on the surrounding loop, which is an easy way to write a loop that never ends.
+
+Entra's implementation differs from the RFC in a few documented details, which is typical of real servers:
+
+| RFC 8628 | Microsoft Entra |
+| --- | --- |
+| `verification_uri_complete` optional | Not returned |
+| A human-readable message is not defined | Returns `message`, localizable with a `mkt` query parameter |
+| `access_denied` when the person refuses | `authorization_declined` |
+| Unknown device code is not a named error | `bad_verification_code` |
+| `expires_in` chosen by the server | 15 minutes by default |
+
+A client written strictly against the RFC would treat `authorization_declined` as an unknown error and stop, which happens to be the right reaction. That is a good general rule: treat any error you do not recognize as "stop", never as "keep polling".
+
+## Token exchange: a pointer
+
+One more situation needs its own grant. PhotoDrop's API receives Asha's access token from PrintShop, and to fulfil the request it must call a separate PhotoDrop thumbnail service **as Asha**. It must not simply forward the token it received: that token's audience is the PhotoDrop API, and a well-behaved thumbnail service will reject it (JWT Part 6 showed why the audience check exists).
+
+RFC 8693, **OAuth 2.0 Token Exchange**, lets a service present the token it received to the authorization server and receive a **new** token, for a different audience, still describing Asha. Microsoft Entra's version of the idea is called the **on-behalf-of flow**. Both are covered in depth, with code, in the [OAuth for MCP Servers topic](/notes/mcp-oauth/learning-path), where an MCP server calling a downstream API is the central example.
+
+## Every grant type, side by side
+
+The `grant_type` values you will meet in practice:
+
+| `grant_type` | Defined in | What the client presents | Person? |
+| --- | --- | --- | --- |
+| `authorization_code` | RFC 6749 4.1 (with RFC 7636 PKCE) | A code from the browser plus the PKCE verifier | Yes, with a browser |
+| `refresh_token` | RFC 6749 6 | A refresh token from an earlier grant | Was present earlier |
+| `client_credentials` | RFC 6749 4.4 | Only its own credentials | No |
+| `urn:ietf:params:oauth:grant-type:device_code` | RFC 8628 | The device code from the device authorization response | Yes, on another device |
+| `urn:ietf:params:oauth:grant-type:token-exchange` | RFC 8693 | A token it received, to swap for another | Indirectly |
+| `urn:ietf:params:oauth:grant-type:jwt-bearer` | RFC 7523 | A signed JWT assertion as the grant itself | Depends on the assertion |
+| `password` | RFC 6749 4.3 | The user's username and password | Yes, but see Part 11: removed in OAuth 2.1 |
+| `implicit` (a response type, not a grant type) | RFC 6749 4.2 | Nothing: the token came straight back in the redirect | Removed in OAuth 2.1 |
+
+## Common questions
+
+**Can the backup job use the authorization code flow once, then keep refreshing forever?**
+It could, but then every backup runs as whichever person signed in that day, with that person's permissions, and it stops when that person leaves or changes their password. Work that belongs to no person should run as an application, with permissions granted to the application. That is what client credentials is for.
+
+**Why does client credentials not return a refresh token?**
+A refresh token saves a person from signing in again. A confidential client already has a credential that can get a new token at any time, so a refresh token would only be a second long-lived secret to protect. RFC 6749 section 4.4.3 says not to issue one.
+
+**Is a client credentials token "more powerful" than a user token?**
+Often, yes. A user token is limited by both the scopes and what that user may do; an app token is limited only by what the administrator granted the app, which often spans all users. That is why application permissions usually require administrator consent, and why the credential deserves a certificate and careful storage.
+
+**How does the API tell an app token from a user token?**
+It depends on the authorization server. In the RFC 9068 profile, `sub` equals `client_id` when no user is involved. Entra marks the difference with app permissions in `roles` instead of delegated scopes in `scp`, and with the optional `idtyp` claim. Each endpoint should state which kind of caller it accepts.
+
+**Why must the device flow client poll? Could the server not push the token?**
+Devices are usually unreachable from the internet (behind home routers, on private networks), so the server has nowhere to send it. Polling only needs outgoing connections, which every device can make.
+
+**What should the client do if it receives an error it does not recognize while polling?**
+Stop. Only `authorization_pending` and `slow_down` mean "keep going". Treating unknown errors as "keep polling" turns a refusal or a misconfiguration into an endless loop.
+
+**Is the user code a password?**
+It is closer to a short-lived ticket number. It is short so a person can type it, which makes it guessable over a long period, so it must expire within minutes, work once, and be rate-limited. The real secret is the long `device_code`, which never leaves the device.
+
+**Should a command-line tool use the device flow?**
+Only when it runs somewhere without a local browser, such as a remote server over SSH. On a developer's own machine, the authorization code flow with PKCE and a loopback redirect is the better choice and avoids the remote phishing risk.
+
+## Further reading
+
+- [RFC 6749, section 4.4: Client Credentials Grant](https://datatracker.ietf.org/doc/html/rfc6749#section-4.4)
+- [RFC 8628: OAuth 2.0 Device Authorization Grant](https://datatracker.ietf.org/doc/html/rfc8628)
+- [RFC 9068: JWT Profile for OAuth 2.0 Access Tokens](https://datatracker.ietf.org/doc/html/rfc9068)
+- [RFC 8693: OAuth 2.0 Token Exchange](https://datatracker.ietf.org/doc/html/rfc8693)
+- [Microsoft identity platform and the OAuth 2.0 client credentials flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow)
+- [OAuth 2.0 device authorization grant on the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-device-code)
+- [Public and confidential client apps (MSAL)](https://learn.microsoft.com/en-us/entra/identity-platform/msal-client-applications): when to enable public client flows
+- [Block authentication flows with Conditional Access policy](https://learn.microsoft.com/en-us/entra/identity/conditional-access/policy-block-authentication-flows)

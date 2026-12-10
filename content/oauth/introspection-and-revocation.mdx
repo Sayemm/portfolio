@@ -1,0 +1,380 @@
+---
+title: "Introspection and revocation: asking about a token, and cancelling one"
+date: 2026-12-10
+status: written
+minutes: 18
+order: 10
+lead: "A JWT access token can be checked by anyone with the public key, but it cannot be taken back. An opaque token can be taken back at any moment, but only the authorization server knows what it means. This part covers the two standards that sit between those extremes: introspection (RFC 7662), where an API asks the authorization server about a token, and revocation (RFC 7009), where a client cancels one. It builds an ASP.NET Core authentication handler that introspects with a cache, and ends with a decision table for JWT versus opaque access tokens."
+---
+
+Part 7 split access tokens into two kinds:
+
+- A **structured** token, usually a JWT in the RFC 9068 profile, carries its own claims and signature. The API validates it **locally**: no network call, no dependency on the authorization server at request time.
+- An **opaque** token is a random string, a reference to a record that only the authorization server holds. The API cannot read anything from it.
+
+Each kind has a matching weakness. A JWT cannot be **taken back**: once signed, it is valid everywhere until `exp`, even if Asha removes PrintShop's access a second later. An opaque token can be cancelled instantly (delete the record), but an API holding one has no idea what it means.
+
+Two small standards fill the gaps:
+
+| Standard | Who calls it | Question it answers |
+| --- | --- | --- |
+| **Token introspection**, RFC 7662 | A resource server (the API) | "Is this token active right now, and what does it allow?" |
+| **Token revocation**, RFC 7009 | A client (PrintShop) | "I am finished with this token: cancel it." |
+
+## Introspection: the API asks
+
+PhotoDrop's API receives a request from PrintShop:
+
+```http
+GET /albums HTTP/1.1
+Host: api.photodrop.example
+Authorization: Bearer 2YotnFZFEjr1zCsicMWpAA
+```
+
+`2YotnFZFEjr1zCsicMWpAA` is an opaque token (it is the example value RFC 6749 itself uses). To decide whether to answer, the API asks the authorization server's **introspection endpoint**:
+
+```http
+POST /introspect HTTP/1.1
+Host: login.photodrop.example
+Authorization: Basic cGhvdG9kcm9wLWFwaTpwaG90b2Ryb3AtYXBpLWRlbW8tc2VjcmV0LWNoYW5nZS1tZQ==
+Content-Type: application/x-www-form-urlencoded
+
+token=2YotnFZFEjr1zCsicMWpAA&token_type_hint=access_token
+```
+
+| Parameter | Required? | Meaning |
+| --- | --- | --- |
+| `token` | Yes | The token to look up, access or refresh |
+| `token_type_hint` | No | `access_token` or `refresh_token`, to speed up the lookup. The server may ignore it, and must search other token types if the hint is wrong |
+
+The request is a POST, so the token never appears in a URL or an access log. And it carries **the API's own credentials**: RFC 7662 says the endpoint must require authorization, typically client authentication (Part 5). The API is registered with the authorization server as a client in its own right, here `photodrop-api`, so that it can ask.
+
+### Why the endpoint must be protected
+
+An unauthenticated introspection endpoint would be a token-checking oracle. An attacker with a list of guessed or stolen strings could ask, one by one, which ones are live, and learn who they belong to and what they allow. RFC 7662 section 4 calls this **token scanning** and requires that callers authenticate; it also suggests allowing only specific, authorized resource servers to introspect at all.
+
+### The response
+
+When the token is live:
+
+```json
+{
+  "active": true,
+  "scope": "openid profile albums.read",
+  "client_id": "printshop",
+  "sub": "user-1042",
+  "aud": "https://api.photodrop.example",
+  "iss": "https://login.photodrop.example",
+  "exp": 1796929740,
+  "iat": 1796929140,
+  "token_type": "access_token"
+}
+```
+
+Only `active` is required. The others (`scope`, `client_id`, `username`, `token_type`, `exp`, `iat`, `nbf`, `sub`, `aud`, `iss`, `jti`) are optional, and most of them carry the same meaning as the JWT claims of the same name (JWT Part 3). The authorization server may also return **different** answers to different APIs, for example hiding scopes that do not concern the caller.
+
+When the token is not live, for **any** reason:
+
+```json
+{ "active": false }
+```
+
+Expired, revoked, never existed, malformed, issued for a different API: all produce the same answer, with nothing else in it. RFC 7662 says the server should not explain why, because the reason itself is information an attacker could use. Note also that an inactive token is **not an error**: the response is a 200. Only a problem with the **caller** (bad credentials) produces a 401.
+
+<Callout label="Watch out">`active: true` is not the end of the API's checks. The API must still confirm the token is meant for **it** (`aud`) and that `scope` allows the operation, exactly as with a JWT. Introspection replaces signature checking, not authorization. RFC 7662 does say the server performs all its own checks (expiry, revocation, signature) before answering `true`, so the API does not need to repeat those.</Callout>
+
+### Introspecting a JWT
+
+Nothing stops an API from introspecting a JWT access token too. That is the usual way to get the one thing a JWT lacks: a **live** answer. A high-risk endpoint (deleting all photos, changing an email address) can validate the JWT locally as usual and **also** introspect it, accepting the cost of one extra call to learn whether it was revoked a moment ago.
+
+## The cost, and caching
+
+Introspection puts a network call to the authorization server in front of **every** API request. That adds latency, makes the authorization server a dependency of every API, and multiplies its load by the request rate of every API in the system.
+
+The answer is to cache results, which RFC 7662 allows, with a trade-off it states plainly: a longer cache means less load and a longer window during which a revoked token still works. Its rules and some practical ones:
+
+- **Never cache past `exp`.** RFC 7662 says a cached response must not be used after the token's own expiry.
+- **Keep the cache short.** Seconds to a minute. The cache lifetime is the revocation delay you are choosing to accept.
+- **Never use the raw token as the cache key.** Hash it. A cache dump or a debug log should not hand out working tokens.
+- **Negative results can be cached too.** An inactive token never becomes active again, so caching `active: false` is safe and protects the authorization server from an attacker replaying junk.
+- **Very sensitive APIs can skip the cache** for specific operations.
+
+### Hands-on: an introspecting API in ASP.NET Core
+
+ASP.NET Core has a built-in handler for JWTs (`AddJwtBearer`, JWT Part 11) but not for introspection. Writing one is a good way to see how authentication handlers work, and it is short.
+
+```powershell
+dotnet new web -n AlbumsApi
+cd AlbumsApi
+```
+
+Set `Properties/launchSettings.json` to one HTTPS profile at `https://localhost:7210`:
+
+```json
+{
+  "profiles": {
+    "https": {
+      "commandName": "Project",
+      "applicationUrl": "https://localhost:7210",
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development"
+      }
+    }
+  }
+}
+```
+
+`appsettings.json` describes the introspection endpoint and the audience this API accepts. The secret does not go here:
+
+```json
+{
+  "Introspection": {
+    "Endpoint": "https://localhost:7300/introspect",
+    "ClientId": "photodrop-api",
+    "Audience": "https://api.photodrop.example"
+  },
+  "Logging": { "LogLevel": { "Default": "Information", "Microsoft.AspNetCore": "Warning" } },
+  "AllowedHosts": "*"
+}
+```
+
+```powershell
+dotnet user-secrets init
+dotnet user-secrets set "Introspection:ClientSecret" "photodrop-api-demo-secret-change-me"
+```
+
+`Program.cs`:
+
+```csharp
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Options;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddMemoryCache();
+builder.Services.AddHttpClient<Introspector>();
+builder.Services.AddAuthentication("Introspection")
+    .AddScheme<AuthenticationSchemeOptions, IntrospectionHandler>("Introspection", configureOptions: null);
+builder.Services.AddAuthorization();
+
+var app = builder.Build();
+app.UseAuthentication();
+app.UseAuthorization();
+
+app.MapGet("/albums", (ClaimsPrincipal user) =>
+        new { owner = user.FindFirstValue("sub"), albums = new[] { "Holiday 2026", "Garden" } })
+    .RequireAuthorization(policy => policy.RequireClaim("scope", "albums.read"));
+
+app.Run();
+
+public sealed record IntrospectionResult(
+    [property: JsonPropertyName("active")] bool Active,
+    [property: JsonPropertyName("sub")] string? Subject,
+    [property: JsonPropertyName("scope")] string? Scope,
+    [property: JsonPropertyName("client_id")] string? ClientId,
+    [property: JsonPropertyName("aud")] string? Audience,
+    [property: JsonPropertyName("exp")] long? Expires);
+
+public sealed class Introspector(HttpClient http, IMemoryCache cache, IConfiguration configuration)
+{
+    static readonly TimeSpan MaxCacheTime = TimeSpan.FromSeconds(60);
+
+    public async Task<IntrospectionResult> CheckAsync(string token, CancellationToken cancellationToken)
+    {
+        // The cache key is a hash: raw tokens never sit in memory as keys or in logs.
+        string key = "introspect:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
+        if (cache.TryGetValue(key, out IntrospectionResult? cached)) return cached!;
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, configuration["Introspection:Endpoint"])
+        {
+            Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["token"] = token,
+                ["token_type_hint"] = "access_token",
+            }),
+        };
+        string pair = $"{Uri.EscapeDataString(configuration["Introspection:ClientId"]!)}:" +
+                      $"{Uri.EscapeDataString(configuration["Introspection:ClientSecret"]!)}";
+        request.Headers.Authorization =
+            new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(pair)));
+
+        using HttpResponseMessage response = await http.SendAsync(request, cancellationToken);
+        response.EnsureSuccessStatusCode();
+        var result = await response.Content.ReadFromJsonAsync<IntrospectionResult>(cancellationToken)
+                     ?? new IntrospectionResult(false, null, null, null, null, null);
+
+        // Short cache, never past the token's own expiry (RFC 7662, section 4).
+        TimeSpan lifetime = MaxCacheTime;
+        if (result.Active && result.Expires is long exp)
+        {
+            TimeSpan untilExpiry = DateTimeOffset.FromUnixTimeSeconds(exp) - DateTimeOffset.UtcNow;
+            if (untilExpiry < lifetime) lifetime = untilExpiry;
+        }
+        if (lifetime > TimeSpan.Zero) cache.Set(key, result, lifetime);
+        return result;
+    }
+}
+
+public sealed class IntrospectionHandler(
+    IOptionsMonitor<AuthenticationSchemeOptions> options,
+    ILoggerFactory logger,
+    UrlEncoder encoder,
+    Introspector introspector,
+    IConfiguration configuration)
+    : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
+{
+    protected override async Task<AuthenticateResult> HandleAuthenticateAsync()
+    {
+        string? header = Request.Headers.Authorization;
+        if (header is null || !header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+            return AuthenticateResult.NoResult();
+
+        IntrospectionResult result = await introspector.CheckAsync(header["Bearer ".Length..].Trim(), Context.RequestAborted);
+        if (!result.Active)
+            return AuthenticateResult.Fail("The token is not active.");
+        if (result.Audience != configuration["Introspection:Audience"])
+            return AuthenticateResult.Fail("The token is for another API.");
+
+        var claims = new List<Claim>
+        {
+            new("sub", result.Subject ?? ""),
+            new("client_id", result.ClientId ?? ""),
+        };
+        claims.AddRange((result.Scope ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Select(scope => new Claim("scope", scope)));
+
+        var identity = new ClaimsIdentity(claims, Scheme.Name, nameType: "sub", roleType: "role");
+        return AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(identity), Scheme.Name));
+    }
+
+    protected override Task HandleChallengeAsync(AuthenticationProperties properties)
+    {
+        Response.StatusCode = StatusCodes.Status401Unauthorized;
+        Response.Headers.WWWAuthenticate = "Bearer";
+        return Task.CompletedTask;
+    }
+}
+```
+
+How the pieces fit together:
+
+| Piece | Job |
+| --- | --- |
+| `Introspector` | A typed `HttpClient` that calls the endpoint with `client_secret_basic` and caches results under a SHA-256 of the token |
+| `IntrospectionHandler` | An authentication handler: ASP.NET Core calls `HandleAuthenticateAsync` for each request, and the result becomes `HttpContext.User` |
+| `AuthenticateResult.NoResult()` | "No bearer token here": the request continues anonymous, and the endpoint's authorization policy then challenges it |
+| `AuthenticateResult.Fail(...)` | "There was a token and it is no good": also ends in a challenge |
+| `HandleChallengeAsync` | Turns a challenge into `401` with a `WWW-Authenticate: Bearer` header (RFC 6750) |
+| One `scope` claim per scope | So `RequireClaim("scope", "albums.read")` can match one value; a policy failure becomes `403`, not `401` |
+
+Two details are deliberate. The `aud` check is in the handler: an active token for another API must not work here, which is the same rule JWT Part 6 applied to JWTs. And `aud` is modelled as one string because ToyAuth returns one; RFC 7662 allows a string or an array, so a production version should accept both.
+
+Part 12 builds ToyAuth with an `/introspect` endpoint and an API client named `photodrop-api`, and runs this API against it. The results, from that run:
+
+| Request | Result |
+| --- | --- |
+| No `Authorization` header | `401` |
+| Asha's token with `albums.read` | `200` and `{"owner":"user-1042",...}` |
+| The same token right after PrintShop revokes it | Still `200`: the cached answer is up to 60 seconds old |
+| The same token after 61 seconds | `401`: the cache expired, and introspection now says `active: false` |
+| A backup-job token with only `photos.read` | `403`: authenticated, but the policy needs `albums.read` |
+
+The third row is the trade-off in one line. A 60-second cache means revocation takes up to 60 seconds to reach this API. Shorten the cache and the authorization server sees more traffic; remove it and every request waits for a network call.
+
+## Revocation: the client cancels
+
+The other direction: PrintShop finishes printing Asha's photo book, or Asha clicks **Disconnect PhotoDrop** in PrintShop's settings. PrintShop no longer needs its tokens, and the safest token is one that no longer works. RFC 7009 gives clients a **revocation endpoint**:
+
+```http
+POST /revoke HTTP/1.1
+Host: login.photodrop.example
+Authorization: Basic cHJpbnRzaG9wOnByaW50c2hvcC1kZW1vLXNlY3JldC1jaGFuZ2UtbWU=
+Content-Type: application/x-www-form-urlencoded
+
+token=tGzv3JOkF0XG5Qx2TlKWIA&token_type_hint=refresh_token
+```
+
+The rules, from RFC 7009 section 2:
+
+- The client authenticates as usual (public clients send their `client_id`), and the server checks that the token was **issued to this client**. PrintShop cannot revoke tokens that belong to some other app.
+- The response is **200** whether the token was revoked or was never valid. A client cannot use the endpoint to probe for tokens, and has nothing to do on the response except stop using the token.
+- Servers **must** support revoking refresh tokens and **should** support revoking access tokens. A server that cannot revoke a given type answers `unsupported_token_type`.
+- Revoking a **refresh token** should also invalidate the access tokens issued from the same grant, if the server can. Revoking an **access token** may also revoke its refresh token.
+- A `503` means "not done": the client must assume the token still works and may retry later.
+
+The refresh token is the one that matters most. It lives for days or months, and it is what keeps PrintShop's access going after the current access token expires. Revoking it ends PrintShop's access within one access-token lifetime at most, even if nothing else changes.
+
+### Revoking a JWT access token
+
+Here the two halves of this part meet. Suppose the access token is a JWT and the authorization server supports revoking it. The authorization server can record the token's `jti` in a deny list until its `exp`. But who consults that list?
+
+- An API that **introspects** sees `active: false` from then on (after its cache expires).
+- An API that validates the JWT **locally** sees a valid signature, the right issuer, the right audience and an unexpired `exp`. It accepts the token. Revocation never reached it.
+
+Part 12 shows both outcomes against ToyAuth: after a revoke, ToyAuth's own introspection endpoint reports the access token inactive, while the JWT itself still verifies perfectly with the public key. JWT Part 9 described the API-side options for this (short lifetimes, deny lists by `jti`, per-user token versions); revocation at the authorization server only helps the APIs that ask it.
+
+<NoteToSelf>"Revoking the token logged the user out of the API." Only if the API asks. For JWT access tokens validated locally, revocation shortens nothing: the token works until `exp`. That is the whole reason access tokens are short-lived and refresh tokens are the thing to revoke.</NoteToSelf>
+
+## What Microsoft Entra does instead
+
+Microsoft Entra's discovery document (Part 9) lists neither an `introspection_endpoint` nor a `revocation_endpoint`. Entra issues JWT access tokens for APIs that you build and expects them to be validated locally, with signatures checked against its published keys. For cutting access off early it uses its own mechanisms:
+
+- **Revoking sessions.** An administrator can select **Revoke sessions** on a user in the Microsoft Entra admin center (or call Microsoft Graph's `revokeSignInSessions`). That revokes the user's refresh tokens, so no new access tokens are issued; existing access tokens run until they expire. Microsoft Learn's refresh token page lists which events (password changes, resets, admin action) revoke which tokens.
+- **Continuous access evaluation (CAE).** For Microsoft's own services such as Exchange Online, SharePoint Online and Teams, Entra sends critical events (account disabled, password changed, sessions revoked, high user risk) to the service, which can reject a token before it expires and send the client a **claims challenge** to get a new one. Because revocation is handled that way, CAE-aware sessions receive longer-lived tokens, up to 28 hours.
+
+The pattern is the same trade-off as introspection, arranged differently: either the API asks (introspection), or the authorization server tells the API (CAE), or the API accepts a short window of staleness (local JWT validation with short lifetimes).
+
+## JWT or opaque: choosing
+
+| | JWT access token, validated locally | Opaque token with introspection |
+| --- | --- | --- |
+| Cost per API request | A signature check, in microseconds | A network call (or a cache lookup) |
+| Authorization server outage | APIs keep working until tokens expire | APIs fail once caches expire |
+| Revocation | Not before `exp`, unless the API also checks a deny list | Immediate, apart from the cache window |
+| Privacy | Anyone holding the token can decode its claims | The token reveals nothing; the server can tailor the answer per API |
+| Token size | Hundreds to thousands of bytes | Short |
+| Coupling | API needs only the issuer's public keys | API needs credentials and a network path to the authorization server |
+| Typical fit | Many APIs, high request rates, short lifetimes | Few APIs, sensitive data, need for instant cut-off, tokens that leave your control |
+
+Many systems combine them. A common shape is to give **clients** opaque tokens (nothing leaks if one is logged or stolen from a browser) and have an API gateway introspect each one once and forward a short-lived JWT to the internal APIs behind it, so the internal services keep local validation. Others use JWTs everywhere and add introspection only for a handful of dangerous operations.
+
+## Common questions
+
+**Does the client ever call the introspection endpoint?**
+No. Introspection is for the resource server, the party that must decide whether to honour a token. A client that wants to know if its token works simply uses it; a client that wants to know who signed in uses the ID token (Part 9).
+
+**Why does the API need credentials to introspect?**
+So the authorization server knows who is asking and can refuse everyone else. Without it, the endpoint would let anyone test stolen or guessed tokens and learn who they belong to.
+
+**Why is an inactive token a 200 and not a 404 or a 401?**
+Because the **introspection call** succeeded; the answer is simply "not active". A 401 from the introspection endpoint means the API's own credentials are wrong, which is a very different problem to log and alert on.
+
+**How long should introspection results be cached?**
+As long as you can tolerate a revoked token still working, and never past the token's `exp`. Seconds to a minute is common. Measure the authorization server's load before making it longer.
+
+**Should a client revoke tokens when the user signs out?**
+Yes, the refresh token at least. It removes a long-lived credential from the world. Revocation is cheap, and a signed-out session has no use for it.
+
+**Can PrintShop revoke a token that belongs to another client?**
+No. RFC 7009 requires the server to check that the token was issued to the client asking. The request still returns 200, but nothing is revoked.
+
+**If Entra has no introspection endpoint, how does an API learn that a token was revoked?**
+For your own APIs, mostly it does not: it accepts the token until expiry, which is why Entra access tokens are short-lived by default. Microsoft's own services use continuous access evaluation to learn about critical events. Revoking sessions stops new tokens being issued.
+
+## Further reading
+
+- [RFC 7662: OAuth 2.0 Token Introspection](https://datatracker.ietf.org/doc/html/rfc7662)
+- [RFC 7009: OAuth 2.0 Token Revocation](https://datatracker.ietf.org/doc/html/rfc7009)
+- [RFC 9068: JWT Profile for OAuth 2.0 Access Tokens](https://datatracker.ietf.org/doc/html/rfc9068)
+- [RFC 6750: Bearer Token Usage](https://datatracker.ietf.org/doc/html/rfc6750): the `WWW-Authenticate` header
+- [Custom authentication handlers in ASP.NET Core: AuthenticationHandler class](https://learn.microsoft.com/en-us/dotnet/api/microsoft.aspnetcore.authentication.authenticationhandler-1)
+- [Refresh tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens): lifetimes and revocation
+- [Continuous access evaluation](https://learn.microsoft.com/en-us/entra/identity/conditional-access/concept-continuous-access-evaluation)

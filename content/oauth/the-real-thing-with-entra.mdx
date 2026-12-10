@@ -1,0 +1,347 @@
+---
+title: "The real thing with Entra: the same flows against Microsoft's authorization server"
+date: 2026-12-10
+status: written
+minutes: 18
+order: 13
+lead: "ToyAuth made every step visible. This part swaps it for Microsoft Entra ID: two app registrations, Microsoft.Identity.Web for the sign-in and the API call, the real traffic read line by line, and a map of where Entra follows the standards from Parts 1 to 11, where it adds its own conventions, and where it differs."
+---
+
+Part 12 built ToyAuth, a small authorization server whose every line was on screen. Its last warning was to never deploy it. This part does the opposite: it keeps PrintShop and the PhotoDrop API exactly as they were in spirit, and points them at **Microsoft Entra ID**, Microsoft's cloud identity service, which plays the authorization server role from Part 2.
+
+The lab cannot be run end to end without an Entra tenant, so this part is written from Microsoft's documentation and checked where it can be: both projects build on .NET 10 with `Microsoft.Identity.Web` 4.19.0, and PrintShop was started against Entra's real endpoints to capture the authorize request it sends. Wherever a statement comes from Microsoft's documentation rather than from that run, the source is named.
+
+The goal is recognition, not new theory. Almost every parameter in the traffic below already has a name from earlier parts.
+
+## The cast, mapped onto Entra
+
+<Diagram title="PrintShop and the PhotoDrop API on Entra">
+  <DiagramRow>
+    <DiagramNode title="PrintShop" sub="https://localhost:7310" items="web app, confidential client, Microsoft.Identity.Web" />
+    <DiagramArrow label="authorize, token" />
+    <DiagramNode title="Microsoft Entra ID" sub="login.microsoftonline.com" items="authorization server and OpenID provider" />
+  </DiagramRow>
+  <DiagramRow>
+    <DiagramNode title="PrintShop" sub="calls with a bearer token" items="scope api://.../albums.read" />
+    <DiagramArrow label="GET /albums" />
+    <DiagramNode title="PhotoDrop API" sub="https://localhost:7200" items="resource server, AddMicrosoftIdentityWebApi" />
+  </DiagramRow>
+</Diagram>
+
+In ToyAuth, a client was a C# record in a dictionary. In Entra, every application, client or API, is an **app registration**: an object in a **tenant** (one organization's instance of Entra) with an **Application (client) ID**, a GUID. The tenant has its own GUID, the **Directory (tenant) ID**. The [Azure Identity series](/notes/azure-identity/app-registration-vs-service-principal) explains how a registration relates to the service principal created from it; for this part, "registration" is enough.
+
+| Concept from earlier parts | ToyAuth (Part 12) | Microsoft Entra ID |
+| --- | --- | --- |
+| Authorization server | `https://localhost:7300` | `https://login.microsoftonline.com/TENANT_ID/v2.0` |
+| Client registration | entry in `Clients.All` | app registration with an Application (client) ID |
+| Redirect URI | `RedirectUris` on the record | **Authentication** page of the registration |
+| Client secret | `SecretHash` | **Certificates & secrets** (or a certificate, which Microsoft recommends) |
+| Scopes the API offers | hard-coded strings | **Expose an API**: Application ID URI plus scope names |
+| Scopes a client may ask for | `AllowedScopes` | **API permissions** on the client's registration |
+| Consent | ToyAuth's consent page | Entra's consent prompt, or an admin granting consent for everyone |
+| Audience | `https://api.photodrop.example` | the API's Application ID URI or client ID |
+| Signing key | `toyauth-1`, new at every start | keys published at the `jwks_uri`, rotated by Microsoft |
+
+## Registering the PhotoDrop API
+
+The API is registered first, because the client's registration points at it. The steps follow Microsoft's guide [Configure an application to expose a web API](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-configure-app-expose-web-apis), which needs at least the Cloud Application Administrator role; plain registration, per [Register an application](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app), needs at least Application Developer.
+
+1. In the Microsoft Entra admin center (`entra.microsoft.com`), go to **Entra ID**, **App registrations**, **New registration**.
+2. **Name**: `PhotoDrop API`. **Supported account types**: the single-tenant option (only accounts in this tenant). No redirect URI: an API signs nobody in.
+3. Select **Register**, and note the **Application (client) ID** from the **Overview** page. Below it is called `PHOTODROP_API_CLIENT_ID`.
+4. Open **Expose an API**. Next to **Application ID URI**, select **Add**. The default is `api://PHOTODROP_API_CLIENT_ID`; keep it and **Save**.
+5. Select **Add a scope**. **Scope name** `albums.read`, **Who can consent** **Admins and users**, fill in the four display names and descriptions (these are the words a person sees on the consent prompt, the equivalent of ToyAuth's scope descriptions), **State** **Enabled**, then **Add scope**.
+
+The full scope string is the Application ID URI, a slash, and the scope name: `api://PHOTODROP_API_CLIENT_ID/albums.read`. That one string answers two questions at once, which Part 6 kept separate: **which API** the token is for (the audience) and **what** it allows (the scope). Entra has no separate `resource` parameter on its v2.0 endpoints; the resource is read from the scope's prefix. The customer-identity series covers this registration in more depth, including the access token version setting: [your API as a resource](/notes/customer-identity/your-api-as-a-resource) and [permissions you define](/notes/customer-identity/permissions-you-define).
+
+## Registering PrintShop
+
+1. **New registration**, **Name** `PrintShop`, single tenant.
+2. Under **Redirect URI**, choose the **Web** platform and enter `https://localhost:7310/signin-oidc`. That path is the default callback of the ASP.NET Core OpenID Connect handler, the same one PrintShop used in Part 12. "Web" tells Entra this is a confidential client that will authenticate at the token endpoint (Part 5).
+3. **Register**, and note the Application (client) ID as `PRINTSHOP_CLIENT_ID`, and the Directory (tenant) ID as `TENANT_ID`.
+4. **Certificates & secrets**, **Client secrets**, **New client secret**. Give it a description and an expiry, then copy the **Value** immediately: Entra shows it only once. This is the `client_secret` of Part 5.
+5. **API permissions**, **Add a permission**, **My APIs** (some tenants list it under **APIs my organization uses**), **PhotoDrop API**, **Delegated permissions**, tick `albums.read`, **Add permissions**. "Delegated" is Entra's word for a scope used on behalf of a signed-in person, as opposed to an application permission (an app role) used by a client acting as itself, as in client credentials (Part 8). Microsoft's [client-side guide](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-configure-app-access-web-apis) has the screenshots.
+
+<Callout label="Tip">For a learning tenant, a client secret is fine. For anything real, Microsoft's authorization code reference says it recommends **certificate credentials** over secrets: the client then proves itself with a signed JWT (`client_assertion`), the `private_key_jwt` method from Part 5, and no shared secret ever crosses the wire. Workloads running in Azure can avoid stored credentials entirely; see [managed identity](/notes/azure-identity/managed-identity).</Callout>
+
+The registration now holds what ToyAuth's `Client` record held: an ID, a redirect URI, a credential, and the scopes the client may request. What it does not hold is a list of allowed grant types: Entra decides those from the platform type and a few switches (the device flow, for example, needs **Allow public client flows**, Part 8).
+
+## PrintShop on Microsoft.Identity.Web
+
+**Microsoft.Identity.Web** (often shortened to MIW) is Microsoft's library that wires the ASP.NET Core OpenID Connect and JWT bearer handlers to Entra, and adds token acquisition through **MSAL**, the Microsoft Authentication Library. Part 12 configured `AddOpenIdConnect` by hand; MIW does the same configuration from one section of `appsettings.json`, plus a token cache and refresh logic that PrintShop in Part 12 did not have.
+
+```powershell
+dotnet new web -n PrintShopEntra
+cd PrintShopEntra
+dotnet add package Microsoft.Identity.Web
+dotnet add package Microsoft.Identity.Web.DownstreamApi
+```
+
+The run below used version 4.19.0 of both packages. The settings:
+
+```json
+{
+  "AzureAd": {
+    "Instance": "https://login.microsoftonline.com/",
+    "TenantId": "TENANT_ID",
+    "ClientId": "PRINTSHOP_CLIENT_ID",
+    "CallbackPath": "/signin-oidc",
+    "SignedOutCallbackPath": "/signout-callback-oidc",
+    "ClientCredentials": [
+      {
+        "SourceType": "ClientSecret"
+      }
+    ]
+  },
+  "PhotoDropApi": {
+    "BaseUrl": "https://localhost:7200/",
+    "Scopes": [ "api://PHOTODROP_API_CLIENT_ID/albums.read" ]
+  }
+}
+```
+
+- **`Instance` and `TenantId`** together form the authority, `https://login.microsoftonline.com/TENANT_ID/v2.0`. MIW appends `/.well-known/openid-configuration` and reads discovery, exactly as Part 9 described.
+- **`ClientCredentials`** is a list, so a certificate can later be added in front of the secret. The secret's value is deliberately missing: it goes into user-secrets, as in Part 12, never into a file that is committed.
+- **`PhotoDropApi`** describes the downstream API: where it lives and which scopes a token for it needs. `Scopes` must be a JSON array, not a single string.
+
+```powershell
+dotnet user-secrets init
+dotnet user-secrets set "AzureAd:ClientCredentials:0:ClientSecret" "PASTE_THE_SECRET_VALUE"
+```
+
+The `:0:` is how .NET configuration addresses the first element of an array, so the secret lands in the first entry of `ClientCredentials` without appearing in `appsettings.json`.
+
+The whole application:
+
+```csharp
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.Authentication.OpenIdConnect;
+using Microsoft.Identity.Abstractions;
+using Microsoft.Identity.Web;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services
+    .AddAuthentication(OpenIdConnectDefaults.AuthenticationScheme)
+    .AddMicrosoftIdentityWebApp(builder.Configuration.GetSection("AzureAd"))
+    .EnableTokenAcquisitionToCallDownstreamApi(
+        builder.Configuration.GetSection("PhotoDropApi:Scopes").Get<string[]>())
+    .AddDownstreamApi("PhotoDropApi", builder.Configuration.GetSection("PhotoDropApi"))
+    .AddInMemoryTokenCaches();
+
+builder.Services.AddAuthorization();
+
+var app = builder.Build();
+
+app.UseAuthentication();
+app.UseAuthorization();
+
+app.MapGet("/", (HttpContext context) =>
+    $"PrintShop: signed in as {context.User.Identity?.Name}")
+    .RequireAuthorization();
+
+app.MapGet("/albums", async (IDownstreamApi photoDropApi) =>
+{
+    try
+    {
+        // Gets a token for the PhotoDrop API from the cache, refreshing it if needed,
+        // then calls BaseUrl + RelativePath with Authorization: Bearer ...
+        var albums = await photoDropApi.GetForUserAsync<string[]>(
+            "PhotoDropApi", options => options.RelativePath = "albums");
+        return Results.Ok(albums);
+    }
+    catch (MicrosoftIdentityWebChallengeUserException)
+    {
+        // No usable token in the cache (for example after a restart): sign in again.
+        return Results.Challenge();
+    }
+}).RequireAuthorization();
+
+app.MapGet("/signout", () => Results.SignOut(
+    new AuthenticationProperties { RedirectUri = "/" },
+    [CookieAuthenticationDefaults.AuthenticationScheme, OpenIdConnectDefaults.AuthenticationScheme]))
+    .RequireAuthorization();
+
+app.Run();
+```
+
+Line by line, against Part 12:
+
+- **`AddMicrosoftIdentityWebApp`** registers the cookie handler and the OpenID Connect handler, as Part 12 did by hand, and sets the options Part 12 set: `ResponseType` code, PKCE on, the authority, the client ID and secret. It also sets up issuer validation that understands Entra's multi-tenant issuer format.
+- **`EnableTokenAcquisitionToCallDownstreamApi(scopes)`** changes what happens when the code comes back. Instead of the handler redeeming it and storing the tokens in the cookie (`SaveTokens` in Part 12), MSAL redeems it and keeps the access and refresh tokens in a **token cache** keyed by the signed-in account. The scopes passed here are requested up front at sign-in, so consent for `albums.read` happens in the same prompt as the sign-in itself.
+- **`AddDownstreamApi("PhotoDropApi", ...)`** registers a named API, and **`IDownstreamApi`** is the service that calls it. `GetForUserAsync` asks MSAL for a token for the configured scopes, which returns a cached one if it is still valid, or uses the refresh token from Part 7 if not, then sends the request with `Authorization: Bearer` and deserializes the JSON.
+- **`AddInMemoryTokenCaches`** keeps that cache in the process's memory. This is the right choice for a learning project and the wrong one for anything with more than one instance or any restarts, as the next section shows.
+- **`MicrosoftIdentityWebChallengeUserException`** is what MIW throws when no token can be obtained silently: nothing in the cache, a refresh token that has expired or been revoked, or a new scope that needs consent. The fix is always the same: send the person back through `/authorize`. In MVC controllers and Razor Pages, the `[AuthorizeForScopes]` attribute does this automatically; a minimal API catches the exception and returns `Results.Challenge()`.
+- **`/signout`** signs out of both schemes. Signing out of the OpenID Connect scheme sends the browser to Entra's `end_session_endpoint` with a `post_logout_redirect_uri`, which is RP-initiated logout from Part 9. Part 12's PrintShop could only clear its own cookie.
+
+## The cache that forgets, and the cookie that does not
+
+One behaviour of this setup surprises almost everyone once. Sign in, open `/albums`, then restart PrintShop and open `/albums` again.
+
+The authentication cookie survives the restart: it lives in the browser, and ASP.NET Core can still decrypt it (ASP.NET Core keeps its data protection keys on disk by default, so they outlive the process). So PrintShop still believes the person is signed in. The in-memory token cache did not survive: the process that held it is gone. `GetForUserAsync` finds no token and no refresh token for that account, and throws `MicrosoftIdentityWebChallengeUserException`.
+
+Without the `catch`, that is an error page for a user who did nothing wrong. With it, the browser makes a quick round trip to Entra, which usually completes without any prompt because Entra's own session cookie is still valid (single sign-on, Part 9), and the cache is filled again.
+
+<Callout label="Why it matters">The cookie and the token cache have different lifetimes and live in different places. Any design where they can drift apart (restarts, several instances behind a load balancer, a cache eviction) must handle "signed in, but no token". In production, use a distributed token cache, which Microsoft.Identity.Web supports through `AddDistributedTokenCaches` backed by a store such as Redis or SQL Server, and keep the challenge handling anyway.</Callout>
+
+## The PhotoDrop API on Microsoft.Identity.Web
+
+```powershell
+dotnet new web -n PhotoDropApiEntra
+cd PhotoDropApiEntra
+dotnet add package Microsoft.Identity.Web
+```
+
+```json
+{
+  "AzureAd": {
+    "Instance": "https://login.microsoftonline.com/",
+    "TenantId": "TENANT_ID",
+    "ClientId": "PHOTODROP_API_CLIENT_ID"
+  }
+}
+```
+
+```csharp
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.Identity.Web;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services
+    .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddMicrosoftIdentityWebApi(builder.Configuration.GetSection("AzureAd"));
+builder.Services.AddAuthorization();
+
+var app = builder.Build();
+
+app.UseAuthentication();
+app.UseAuthorization();
+
+app.MapGet("/albums", () => new[] { "Holiday 2026", "Garden" })
+    .RequireAuthorization()
+    .RequireScope("albums.read");
+
+app.Run();
+```
+
+`AddMicrosoftIdentityWebApi` configures the JWT bearer handler: it downloads the signing keys from the `jwks_uri` in discovery, checks the signature, the issuer, the expiry, and the **audience**, which it accepts as either the API's client ID or its Application ID URI (the two forms Entra may put in `aud`, depending on the token version). `RequireScope("albums.read")` then checks the `scp` claim, which is where Entra puts the scopes of a delegated token, space-separated, exactly as `scope` was in ToyAuth's tokens.
+
+This is local validation of a JWT, the approach Part 10 recommended for most APIs. It is also the only approach on offer: see "What Entra does not offer" below. [Checking the token in your API](/notes/customer-identity/checking-the-token-in-your-api) in the customer-identity series goes through the same validation claim by claim, including the app-only case where `roles` replaces `scp`.
+
+## Reading the traffic
+
+PrintShop was started against Entra's real `organizations` endpoint with a made-up client ID, and `/albums` was requested with `curl.exe`. Nothing can sign in with a made-up client ID, but the first redirect is built entirely by the library, so it shows exactly what MIW sends. Line breaks are added and the long `nonce` and `state` values are shortened:
+
+```http
+HTTP/1.1 302 Found
+Location: https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize
+  ?client_id=00001111-aaaa-2222-bbbb-3333cccc4444
+  &redirect_uri=https%3A%2F%2Flocalhost%3A7310%2Fsignin-oidc
+  &response_type=code
+  &scope=openid%20profile%20offline_access%20api%3A%2F%2FPHOTODROP_API_CLIENT_ID%2Falbums.read
+  &code_challenge=Rd0bDQCrru9IIkpYnuZyMhjRBQ7zkBxu9oKgsWUKvfA
+  &code_challenge_method=S256
+  &response_mode=form_post
+  &nonce=639325274045638537.MWMxYzA1...
+  &x-client-brkrver=IDWeb.4.19.0.0
+  &state=CfDJ8OCDpI2Zfr9G...
+  &x-client-SKU=ID_NET10_0
+  &x-client-ver=8.23.0.0
+```
+
+Almost everything has a name already:
+
+- **`/oauth2/v2.0/authorize`** is the authorization endpoint. "v2.0" is the version of Entra's endpoints, not of OAuth; the older v1.0 endpoints used a `resource` parameter instead of scope prefixes. New applications use v2.0.
+- **`response_type=code`** with **`code_challenge`** and **`code_challenge_method=S256`**: the authorization code flow with PKCE, Parts 3 and 4. MIW uses PKCE even though PrintShop is a confidential client, which is what Part 11's advice asks for.
+- **`scope`** holds the OpenID Connect scopes `openid` and `profile` (Part 9), **`offline_access`** (which asks for a refresh token, Part 7; MIW adds it so that MSAL can refresh), and the API scope. One request covers sign-in and consent for the API.
+- **`response_mode=form_post`**: Entra will return the code in an HTML form that the browser posts to `/signin-oidc`, instead of a query string. Part 9 described the mode; Microsoft's [authorization code reference](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow) recommends it for web apps. The code then never appears in a URL, a browser history or a server log line.
+- **`nonce`** and **`state`**: the ID token replay protection from Part 9 and the CSRF protection from Part 3. The `state` here is a protected blob (it starts with `CfDJ8`, the marker of ASP.NET Core data protection) that also carries where to return after sign-in.
+- **`x-client-SKU`, `x-client-ver`, `x-client-brkrver`**: telemetry, not OAuth. They tell Entra which library and version made the request (here the identity model libraries for .NET 10, and Microsoft.Identity.Web 4.19.0).
+
+What happens next cannot be shown with a made-up client, but the order is fixed by the protocol. After sign-in and consent, Entra posts `code` and `state` to `/signin-oidc`. MSAL sends a token request to `https://login.microsoftonline.com/TENANT_ID/oauth2/v2.0/token` with `grant_type=authorization_code`, the code, the `code_verifier`, the `redirect_uri`, the client ID and secret, and a `scope` naming the API scope. The response has the fields from Part 7, `access_token`, `token_type` `Bearer`, `expires_in`, `scope`, `refresh_token`, `id_token`. In the browser, Edge DevTools shows this as the `form_post` request to `/signin-oidc`; the token request itself is server to server and never visible there.
+
+<NoteToSelf>If the placeholder `TENANT_ID` is left in `appsettings.json`, PrintShop starts but the first sign-in fails with `IDX20807: Unable to retrieve document from` the discovery URL. Entra has no tenant by that name, so discovery returns an error. The fix is the real tenant ID, or `organizations` for a quick experiment like the one above.</NoteToSelf>
+
+## What Entra adds to the standards
+
+**Tenant-shaped endpoints.** The path segment after the host chooses who may sign in: a tenant ID (only that tenant), `organizations` (any work or school account), `consumers` (personal Microsoft accounts), or `common` (both). The issuer in discovery for the multi-tenant forms is a template, `https://login.microsoftonline.com/{tenantid}/v2.0`, filled with the actual tenant of each token, which is why plain issuer validation (Part 9) needs the help MIW provides.
+
+**The `/.default` scope.** Requesting `api://PHOTODROP_API_CLIENT_ID/.default` means "every permission this client has been granted for that API", without naming them. Microsoft's [scopes and permissions page](https://learn.microsoft.com/en-us/entra/identity-platform/scopes-oidc) says it is required for the client credentials flow, where it yields all granted app roles (Part 8 used it), and for the on-behalf-of flow, and that it cannot be mixed with individually named scopes in one request.
+
+**The consent framework.** Part 6 had one person consenting to one client. Entra adds a second level: an administrator can grant consent for every user in the tenant at once (**Grant admin consent** on the **API permissions** page), some scopes can be marked **Admins only**, and an API can **pre-authorize** a client under **Expose an API**, so its users never see a prompt for those scopes. Tenant policies can also stop users from consenting at all. The result is that "who agreed to this" is often an administrator, not the person signing in. Microsoft's [permissions and consent overview](https://learn.microsoft.com/en-us/entra/identity-platform/permissions-consent-overview) describes the combinations.
+
+**Incremental consent.** Because permissions are named per request, a client can ask for `albums.read` at sign-in and for `albums.write` only when the person first tries to upload. MIW's challenge exception (and `[AuthorizeForScopes]`) is how that second prompt happens.
+
+**One resource per access token.** The authorize request may name scopes from several APIs, so one prompt can cover them all. The token request may not: Microsoft's reference says the scopes there "must all be from a single resource", plus the OpenID scopes. This is Entra's way of keeping each access token's audience to exactly one API, the property Part 6 and RFC 8707 cared about. A client that calls two APIs holds two access tokens and asks for each separately; the refresh token can be used to get either.
+
+**Richer identity claims.** ID and access tokens carry `oid` (the person's object ID, the same in every application in the tenant), `tid` (the tenant), and a `sub` that is **pairwise**: unique per person per application, so two applications cannot correlate a user through `sub` (Part 9). Store `oid` plus `tid` when one person must be recognized across applications, and never use `email` or `preferred_username` as a key, since both can change. The full list is in the [ID token claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference).
+
+**Conditional Access and continuous access evaluation.** Policies that the client never sees can require multi-factor authentication, a compliant device, or a location before a token is issued, and Microsoft's own services (Exchange Online, SharePoint Online, Teams) are told about critical events such as an account being disabled, so they can reject a token before it expires and answer with a claims challenge. Part 10 described this continuous access evaluation as what Entra does instead of introspection.
+
+**Certificate-bound tokens.** Entra's discovery document advertises `tls_client_certificate_bound_access_tokens` and `mtls_endpoint_aliases`, the mutual TLS binding of RFC 8705 from Part 11, for clients that authenticate with certificates at those endpoints.
+
+## Where Entra differs from the advice in Part 11
+
+The best current practice in Part 11 and the OAuth 2.1 draft describe what a server **should** do. A real, very large server makes its own trade-offs for compatibility, and Entra's documentation is honest about several:
+
+| Topic | Part 11's advice | Entra, per its documentation |
+| --- | --- | --- |
+| PKCE method | `S256` only; OAuth 2.1 drops `plain` | supports both `plain` and `S256`; PKCE is required for single-page apps, recommended for everything else |
+| `redirect_uri` on the token request | OAuth 2.1 no longer needs it | required, and must match |
+| Refresh token rotation | public clients: rotate, or bind to a key | a new refresh token is returned, but "refresh tokens aren't revoked when used"; clients should discard the old one |
+| Refresh token lifetime | short for public clients | 24 hours for single-page apps; long for others (90 days is the typical figure in the scopes page) |
+| Implicit flow | removed | still available behind a registration setting, for older applications |
+| `iss` in the authorization response (RFC 9207) | recommended | not advertised in discovery |
+
+None of this makes Entra unsafe; it means a client must not assume Part 11's rules are enforced for it. MIW uses `S256`, sends `form_post`, and validates `nonce` and `state`, so a client built on it gets the safe behaviour regardless.
+
+## What Entra does not offer
+
+Entra's discovery document (`https://login.microsoftonline.com/organizations/v2.0/.well-known/openid-configuration`, which can be opened directly in Edge) lists no `introspection_endpoint` and no `revocation_endpoint`. So:
+
+- **No introspection (RFC 7662).** APIs validate Entra's JWTs locally, as `AddMicrosoftIdentityWebApi` does. An API of your own accepts a valid token until it expires; one that needs an earlier cut-off keeps its own deny list, and relies on access tokens being short-lived.
+- **No revocation endpoint (RFC 7009).** A client cannot revoke one token. Revocation is per user: an administrator selects **Revoke sessions** on the user, or calls Microsoft Graph's `revokeSignInSessions`, which invalidates that person's refresh tokens and session cookies everywhere. Access tokens already issued remain valid until they expire, except at Microsoft services that use continuous access evaluation. Microsoft's [refresh tokens page](https://learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens) covers what triggers revocation.
+- **No dynamic client registration.** Every client is registered beforehand, by a person or by automation through Microsoft Graph. This matters again in the OAuth for MCP topic, where clients often expect to register themselves.
+- **No access tokens for other people's APIs to read.** Microsoft's reference warns: never validate or read tokens for an API you do not own. Tokens for Microsoft Graph, for example, may not validate as ordinary JWTs. Only the API in the token's `aud` should look inside it.
+
+## Common questions
+
+**Can PrintShop use the same client ID for sign-in and for calling the API?**
+Yes, and it does: one registration, one client ID. The PhotoDrop API has its own registration because it is a different application with its own audience. What would be wrong is the opposite shortcut, an API accepting ID tokens issued to PrintShop as if they were access tokens (Part 7).
+
+**Why did `offline_access` appear in the request when the configuration never mentioned it?**
+MIW adds it because MSAL needs a refresh token to renew the access token without sending the person back to Entra. Microsoft's scopes page also notes that granting any delegated permission implicitly grants `offline_access`, which is why it seldom appears as a separate consent line.
+
+**Should an API check `scp` or `roles`?**
+Both, for different callers. A token for a signed-in person carries the granted scopes in `scp`; a token from client credentials carries app roles in `roles` and has no `scp`. An endpoint states which kind it accepts. [Machine callers](/notes/customer-identity/machine-callers) shows the app-only side.
+
+**Does MIW work with Entra External ID, the customer-facing variant?**
+Yes, with an `Instance` on the external tenant's `ciamlogin.com` domain instead of `login.microsoftonline.com`. The customer-identity series sets that tenant up in [Entra External ID](/notes/customer-identity/entra-external-id) and signs a person in through it in [signing a person in](/notes/customer-identity/signing-a-person-in).
+
+**Where did the redirect URI's exact-match rule go?**
+It is the same rule as in ToyAuth: Entra compares the `redirect_uri` with the registered values and refuses a mismatch with an error page, not a redirect. During development the most common sign-in error is a port or path that differs by one character from the registration.
+
+**Is a client secret in user-secrets safe enough?**
+For a development machine, yes: it is outside the project folder and never committed. In production, prefer a certificate or a managed identity, and keep any secret in Azure Key Vault; see [Azure Key Vault](/notes/azure-identity/azure-key-vault) and [credentials](/notes/azure-identity/credentials).
+
+**How can the token Entra issued be inspected?**
+Log the access token in development only (never in production), and paste it into a JWT decoder you trust, such as jwt.ms, which Microsoft operates and which decodes in the browser. Check `aud`, `iss`, `scp`, `exp`, `oid` and `tid` against what the API expects.
+
+## Further reading
+
+- [Register an application](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app)
+- [Configure an application to expose a web API](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-configure-app-expose-web-apis): Application ID URI, scopes, pre-authorized clients
+- [Configure a client application to access a web API](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-configure-app-access-web-apis)
+- [Microsoft identity platform and OAuth 2.0 authorization code flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow): every parameter in the traffic above
+- [Scopes and permissions](https://learn.microsoft.com/en-us/entra/identity-platform/scopes-oidc): `offline_access`, `/.default`, pre-authorization
+- [Permissions and consent overview](https://learn.microsoft.com/en-us/entra/identity-platform/permissions-consent-overview)
+- [OpenID Connect on the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc)
+- [Access tokens](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens) and [ID token claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference)
+- [Refresh tokens](https://learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens)
+- [A web app that calls web APIs](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-web-app-call-api-overview) and [its code configuration](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-web-app-call-api-app-configuration)
+- [Protected web API scenario](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-protected-web-api-overview)
+- [Microsoft.Identity.Web documentation](https://learn.microsoft.com/en-us/entra/msal/dotnet/microsoft-identity-web/) and [the NuGet package](https://www.nuget.org/packages/Microsoft.Identity.Web)
+- [Certificate credentials](https://learn.microsoft.com/en-us/entra/identity-platform/certificate-credentials)
+- [Continuous access evaluation](https://learn.microsoft.com/en-us/entra/identity/conditional-access/concept-continuous-access-evaluation)

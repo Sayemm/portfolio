@@ -1,0 +1,295 @@
+---
+title: "Roles and channels: who talks to whom, and by which road"
+date: 2026-12-10
+status: written
+minutes: 15
+order: 2
+lead: "Every OAuth exchange involves the same four roles and two very different roads between them: browser redirects that anyone can start and many things can see, and direct HTTPS calls that only the two ends see. This part takes each role apart, maps the endpoints each one owns, explains what a client registration holds and why, and lays out what each party trusts and what it must check for itself."
+---
+
+Part 1 named the four roles in passing. This part gives each one its full meaning, then looks at the two **channels** messages travel on. Almost every rule in OAuth, from "register your redirect URIs" to "never put a token in a URL", follows from one fact in this part: the two channels have very different levels of trust.
+
+## The four roles
+
+RFC 6749, section 1.1, defines four roles. A **role** is a job, not a machine or a company: one organization can play several roles, and one role can be split across many servers.
+
+### Resource owner
+
+The **resource owner** is the entity able to grant access to a protected resource. When it is a person, RFC 6749 calls them an **end-user**. In the running example, it is Asha. Her albums are the resource; she is the one who can say yes or no.
+
+Two details matter later:
+
+- The resource owner is **usually present** in a browser, which is why most flows involve redirects. Part 8 covers flows where nobody is present at all.
+- The resource owner's decision is recorded as a **grant**: "Asha allowed PrintShop to use `albums.read`". The grant lives at the authorization server and outlives any single token.
+
+### Client
+
+The **client** is the application that wants to access the resource on the resource owner's behalf. PrintShop is a client. So is a desktop app, a mobile app, a command-line tool, or an AI assistant connecting to a remote server.
+
+The word "client" causes confusion because in everyday web language "the client" means the browser. In OAuth it means the **application**, wherever it runs. PrintShop's servers in a data centre are the client; Asha's browser is something else, called the **user agent**, which carries messages between the client and the authorization server.
+
+Clients come in two kinds, depending on whether they can keep a secret. A server-side web app can; an app installed on Asha's phone cannot, because anything shipped inside it can be extracted. RFC 6749 calls these **confidential** and **public** clients. Part 5 is about that difference.
+
+### Authorization server
+
+The **authorization server** authenticates the resource owner, obtains their decision, and **issues tokens**. PhotoDrop runs one at `https://login.photodrop.example`. Microsoft Entra, Google's identity platform, Okta and Keycloak are all authorization servers.
+
+It has three jobs, in this order:
+
+1. Find out who the person is (sign-in: a password, a passkey, multifactor authentication). OAuth does not say how.
+2. Find out what the person allows (consent), unless a grant already exists.
+3. Hand the client tokens that record that decision.
+
+### Resource server
+
+The **resource server** hosts the protected data and **accepts tokens**. PhotoDrop's API at `https://api.photodrop.example` is a resource server. It never sees Asha's password and never talks to Asha. It receives requests carrying an access token, checks the token, and decides.
+
+### How the roles relate
+
+<Diagram title="The four roles">
+  <DiagramRow>
+    <DiagramNode title="Resource owner" sub="Asha" items="decides, signs in, consents" />
+    <DiagramArrow label="grants access to" />
+    <DiagramNode title="Client" sub="PrintShop" items="asks for access, holds tokens, calls the API" />
+  </DiagramRow>
+  <DiagramArrow down label="tokens come from, and go to" align="start" />
+  <DiagramRow>
+    <DiagramNode title="Authorization server" sub="login.photodrop.example" items="authenticates, asks consent, issues tokens" />
+    <DiagramArrow label="trusted by" />
+    <DiagramNode title="Resource server" sub="api.photodrop.example" items="checks tokens, serves data" />
+  </DiagramRow>
+</Diagram>
+
+The authorization server and resource server are often run by the same organization, as at PhotoDrop. They are still separate jobs, and RFC 6749 notes that one authorization server may issue tokens accepted by many resource servers. At Microsoft, one Entra tenant issues tokens for Microsoft Graph, for Azure Resource Manager, and for any API you register yourself. The separation is what makes that possible: each resource server only needs to trust the authorization server, not every client.
+
+| Role | PhotoDrop example | Microsoft Entra example | Holds which secrets |
+| --- | --- | --- | --- |
+| Resource owner | Asha | A user in a tenant | Her own sign-in credentials, typed only at the authorization server |
+| Client | PrintShop | An app registration for a web app or desktop app | Its own client credential, if confidential; the tokens it receives |
+| Authorization server | `login.photodrop.example` | `login.microsoftonline.com/TENANT_ID` | Token signing keys; users' credentials; grants |
+| Resource server | `api.photodrop.example` | An app registration that exposes an API, or Microsoft Graph | Nothing about the client; only the authorization server's public keys |
+
+The [Azure Identity topic](/notes/azure-identity/app-registration-vs-service-principal) explains how Entra represents clients and APIs as app registrations and service principals; that is Entra's way of recording the same four roles.
+
+## The three endpoints
+
+An **endpoint** is a URL that does one job. Core OAuth uses three, and knowing who owns each one is half of reading any trace.
+
+| Endpoint | Owned by | Reached through | What happens there |
+| --- | --- | --- | --- |
+| **Authorization endpoint** | Authorization server | The browser (a redirect) | The person signs in and consents. Returns a code to the client |
+| **Token endpoint** | Authorization server | A direct HTTPS `POST` from the client | The client trades a code, or a refresh token, for tokens |
+| **Redirection endpoint** (redirect URI) | Client | The browser (a redirect) | The client receives the code |
+
+For PhotoDrop and PrintShop these are, for example:
+
+```text
+Authorization endpoint   https://login.photodrop.example/authorize
+Token endpoint           https://login.photodrop.example/token
+Redirection endpoint     https://printshop.example/signin/photodrop/callback
+```
+
+The paths are the authorization server's choice; nothing in RFC 6749 requires `/authorize` or `/token`. That is why clients do not guess them: they read them from the authorization server's **metadata document** (RFC 8414), or from OpenID Connect's discovery document, which has the same shape. MCP Part 7 introduced these documents; Part 9 of this topic reads one field by field. For now, the endpoints are enough.
+
+### Hands-on: find the endpoints of a real authorization server
+
+Microsoft Entra publishes its metadata at a public address. With `curl.exe` (built into Windows), fetch the tenant-independent document:
+
+```powershell
+curl.exe -s https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration
+```
+
+The output is one long line of JSON. PowerShell turns it into an object you can query:
+
+```powershell
+$metadata = Invoke-RestMethod https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration
+$metadata | Select-Object issuer, authorization_endpoint, token_endpoint, jwks_uri | Format-List
+```
+
+Run on 2026-12-10, it printed:
+
+```text
+issuer                 : https://login.microsoftonline.com/{tenantid}/v2.0
+authorization_endpoint : https://login.microsoftonline.com/common/oauth2/v2.0/authorize
+token_endpoint         : https://login.microsoftonline.com/common/oauth2/v2.0/token
+jwks_uri               : https://login.microsoftonline.com/common/discovery/v2.0/keys
+```
+
+There are the two authorization-server endpoints. The redirection endpoint does not appear, because it belongs to each client, not to the server. (The `{tenantid}` in the issuer is a literal template in the tenant-independent document; the [Customer Identity topic](/notes/customer-identity/signing-a-person-in) fetches a tenant-specific one and explains the difference.)
+
+## Two channels
+
+Messages between the roles travel on two kinds of road. The names come from OpenID Connect and the security literature, not from RFC 6749 itself, but every OAuth document assumes them.
+
+### The front channel: through the browser
+
+The **front channel** carries messages through the user agent, by redirect. The client cannot send a message directly to the authorization endpoint, because Asha has to be there to sign in. So PrintShop answers her browser with a redirect:
+
+```http
+HTTP/1.1 302 Found
+Location: https://login.photodrop.example/authorize?response_type=code&client_id=printshop-web&...
+```
+
+The browser follows the `Location` header (the [HTTP topic](/notes/http/status-codes) covers 302 and its relatives), and PhotoDrop's sign-in page appears. Later, PhotoDrop answers with another redirect back to PrintShop's redirect URI, with the result in the URL.
+
+Everything on the front channel is **visible and changeable** in places the client and server do not control:
+
+| Where front-channel data can appear | Why |
+| --- | --- |
+| The address bar and browser history | Parameters travel in the URL |
+| Server access logs, at both ends and at any proxy that terminates TLS | Web servers log request URLs by default |
+| The `Referer` header of the next request | When the redirect target page loads images or follows links, browsers may send its URL to other sites, subject to the page's referrer policy |
+| Browser extensions | Many can read every URL the browser visits |
+| Other apps on a phone | A malicious app can register to receive the same kind of redirect (Part 4) |
+| The user, or an attacker controlling the user's browser | They can edit any parameter before it is sent |
+
+The last row is the important one. **The authorization request is not authenticated.** Anyone can type a URL that says `client_id=printshop-web` into a browser. The authorization server has no way to know, from the request alone, that PrintShop sent it. It only knows what the URL claims.
+
+### The back channel: direct HTTPS
+
+The **back channel** is a direct HTTPS request from one server to another, with no browser in between. The token request is the main example:
+
+```http
+POST /token HTTP/1.1
+Host: login.photodrop.example
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code&code=...&redirect_uri=...
+```
+
+On the back channel:
+
+- The connection is TLS end to end, between two parties that each verified the other's address (and the client verified the server's certificate, as the [Cryptography topic](/notes/cryptography/certificates-and-chain-of-trust) explains).
+- The client **can authenticate itself**, by sending a secret or a signed assertion (Part 5).
+- The response goes straight back to the client. It never enters the browser, its history or its logs.
+
+| | Front channel | Back channel |
+| --- | --- | --- |
+| Carried by | The browser, via redirects | A direct HTTPS connection |
+| Who can see it | The user, the browser, extensions, logs, referrers | Only the two ends |
+| Who can change it | The user or anything controlling the browser | Nobody, while TLS holds |
+| Can the client prove who it is? | No | Yes, if it has a credential |
+| Used for | Starting the sign-in, returning a code | Swapping the code for tokens, refreshing, calling APIs |
+
+### Why the split decides OAuth's design
+
+Put the table next to the flow MCP Part 7 sketched, and the design of the authorization code flow becomes almost inevitable:
+
+- The person must be in the loop, so **the request has to go through the browser**. That means it cannot carry secrets, and the server cannot trust who sent it.
+- The result has to come back through the browser too. So it should be something **nearly worthless on its own**: a short-lived, single-use code, not a token.
+- The valuable thing, the token, is handed over **only on the back channel**, in exchange for the code, where the client can authenticate and nothing is logged by a browser.
+
+Part 3 follows that design message by message. Part 4 then closes the gap left for clients that cannot authenticate on the back channel.
+
+<Callout label="Watch out">A redirect is a request the browser sends **for** the server that issued it. The server that receives it sees an ordinary request from the user's browser, with that browser's cookies. That is convenient (the sign-in page knows if Asha is already signed in) and dangerous (an attacker's page can also cause a redirect, which is the cross-site request forgery that the `state` parameter in Part 3 defends against).</Callout>
+
+### Seeing the two channels in Edge DevTools
+
+The difference is visible in the browser's own tools, and the absence of something is the lesson.
+
+1. Open Edge, press F12, and select the **Network** tab.
+2. Tick **Preserve log**, so that the list survives the redirects between sites.
+3. Sign in to any website that offers "Sign in with Microsoft" or a similar button, or run the sign-in from [Customer Identity Part 5](/notes/customer-identity/signing-a-person-in) if you have a test tenant.
+4. Look at the list.
+
+You will see the redirect to the authorization endpoint, the sign-in page and its scripts, and the final redirect back to the site's callback address with a `code` parameter. What you will **not** see is the token request. That `POST` was sent by the website's server, not by your browser, so it never passes through DevTools at all. If the site is a single-page app running entirely in the browser, the token request does appear, because the browser itself is the client; Part 5 explains what that changes.
+
+## Client registration
+
+Before PrintShop can take part, PhotoDrop's authorization server must know it exists. **Client registration** is that introduction. RFC 6749, section 2, requires it but deliberately does not say how: by a form in a developer portal, by an administrator, or automatically. The OAuth for MCP Servers topic covers automatic registration; here the focus is on what a registration contains.
+
+A registration record for PrintShop at PhotoDrop might look like this. The field names follow RFC 7591, which standardized client metadata, so you will recognize them across products:
+
+```json
+{
+  "client_id": "printshop-web",
+  "client_name": "PrintShop",
+  "client_uri": "https://printshop.example",
+  "logo_uri": "https://printshop.example/logo.png",
+  "redirect_uris": [
+    "https://printshop.example/signin/photodrop/callback"
+  ],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "client_secret_basic",
+  "scope": "albums.read photos.read"
+}
+```
+
+| Field | What it is for |
+| --- | --- |
+| `client_id` | The client's public name at this authorization server. Every request carries it |
+| `client_name`, `client_uri`, `logo_uri` | What the consent screen shows Asha (Part 6) |
+| `redirect_uris` | The **only** addresses codes may be sent to |
+| `grant_types`, `response_types` | Which flows this client may use |
+| `token_endpoint_auth_method` | How the client proves its identity at the token endpoint (`none` for a public client; Part 5 lists the others) |
+| `scope` | The scopes this client may ever ask for |
+
+In return, a confidential client also receives a **credential**: a client secret, or the authorization server records the client's public key or certificate. That credential is not part of the public record.
+
+### The client ID is not a secret
+
+RFC 6749, section 2.2, is blunt: the client identifier "is not a secret" and must not be used alone for client authentication. It appears in every authorization URL, in plain sight. Knowing PrintShop's client ID lets anyone start a sign-in that claims to be PrintShop. That is fine, because of the next rule.
+
+### Why redirect URIs are registered in advance
+
+Combine three facts from this part:
+
+1. Anyone can send an authorization request claiming to be PrintShop.
+2. The authorization server sends the result (the code) to the `redirect_uri` named in the request.
+3. The front channel cannot prove who sent the request.
+
+If the server accepted any `redirect_uri`, an attacker could send Asha a link to a genuine PhotoDrop sign-in page "for PrintShop", with `redirect_uri=https://attacker.example/steal`. Asha would see PhotoDrop's real page and PrintShop's real name, sign in, approve, and her code would go to the attacker.
+
+Registration fixes this. The authorization server compares the requested `redirect_uri` with the registered list and refuses anything else. RFC 6749 also says that when the redirect URI or client ID is invalid, the server "MUST NOT automatically redirect" to it; it shows an error on its own page instead. You saw Entra do exactly that if you ever met `AADSTS50011`, its "reply URL does not match" error.
+
+How strictly to compare was left loose in 2012, and loose matching (prefixes, wildcards, ignoring paths) caused real attacks. OAuth 2.1 and RFC 9700 require **exact string matching**, with one narrow exception for loopback addresses on native apps, covered in Part 5. Part 11 shows the attacks that loose matching allowed.
+
+## What each party trusts
+
+Security in OAuth comes from each party trusting only what it must, and checking the rest itself. This table is worth returning to whenever a design question comes up.
+
+| Party | Trusts | Checks for itself | Never trusts |
+| --- | --- | --- | --- |
+| **Resource owner** | The authorization server's own page (address bar shows its domain, with a valid certificate) | That the consent screen names the app and access they expect | Any page that asks for their password and is not the authorization server |
+| **Client** | The authorization server's metadata and token responses, over TLS | That the `state` coming back is the one it sent (Part 3); the PKCE verifier matches its own (Part 4) | Anything arriving on the front channel without those checks |
+| **Authorization server** | Its own user records and stored grants; a client's registered credential | The client ID is registered; the redirect URI matches exactly; the code is unexpired, unused and issued to this client; the client's credential or PKCE proof | The `redirect_uri`, `client_id` and scopes in a front-channel request, until checked against the registration |
+| **Resource server** | The authorization server's signing keys, from its published key set | Every token: signature, issuer, audience, expiry (the [JWT topic](/notes/jwt/anatomy-of-a-token) covers these checks) and the scopes for the operation | The client's own claims about who it is or what it may do |
+
+Two rows deserve emphasis.
+
+The **resource server trusts only the authorization server**, never the client. PhotoDrop's API does not care whether the caller says it is PrintShop. It cares what the token says, and it believes the token only because the authorization server signed it. This is why clients cannot simply add a scope to a token: they cannot sign it.
+
+The **authorization server trusts nothing from the front channel** until it has checked it against what was registered or stored. That is why every front-channel parameter in Part 3 has a matching check.
+
+## Common questions
+
+**Can the authorization server and resource server be the same application?**
+Yes. A small service may issue and check its own tokens in one process. The roles stay separate in the design: the code that checks tokens should behave as if the issuer were somewhere else, so that splitting them later changes nothing.
+
+**Is the browser a client?**
+Not in OAuth terms. The browser is the user agent that carries redirects. The client is the application: PrintShop's server, or, for a single-page app, the JavaScript application running inside the browser. Part 5 covers that second case.
+
+**Why doesn't the client just send the user's browser a token directly?**
+Because anything sent through the browser is visible in history, logs and referrers, and the client cannot be sure where it came from. The front channel carries only a short-lived code; the token goes over the back channel.
+
+**If the client ID is public, what stops an attacker from pretending to be PrintShop?**
+On the front channel, nothing stops them from starting a sign-in as PrintShop. What stops harm is that the code can only be sent to PrintShop's registered redirect URI, and (Parts 4 and 5) only PrintShop can redeem it, by authenticating or by presenting its PKCE verifier.
+
+**Why is the token request missing from DevTools?**
+Because a server-side client sends it from its own server, over the back channel. DevTools shows only what the browser sends. You see the token request only when the browser is the client, as in a single-page app.
+
+**Does every client need to be registered by hand?**
+No. RFC 6749 requires registration but leaves the method open. Many providers use a developer portal; some support automatic registration (RFC 7591) or let a URL act as the client ID. The OAuth for MCP Servers topic covers both, because MCP clients are often unknown in advance.
+
+**What is a grant, exactly?**
+The recorded decision that a resource owner allowed a client certain scopes. It lives at the authorization server, and tokens are issued from it. Removing PrintShop from "connected apps" deletes the grant, after which no new tokens can be issued to PrintShop for Asha.
+
+## Further reading
+
+- [RFC 6749: The OAuth 2.0 Authorization Framework](https://datatracker.ietf.org/doc/html/rfc6749), sections 1 to 3
+- [RFC 7591: OAuth 2.0 Dynamic Client Registration Protocol](https://datatracker.ietf.org/doc/html/rfc7591), section 2 (client metadata)
+- [RFC 8414: OAuth 2.0 Authorization Server Metadata](https://datatracker.ietf.org/doc/html/rfc8414)
+- [Redirect URI (reply URL) best practices and limitations](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url)
+- [OAuth 2.0 and OpenID Connect protocols on the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols)
+- [Inspect network activity in Microsoft Edge DevTools](https://learn.microsoft.com/en-us/microsoft-edge/devtools/network/)

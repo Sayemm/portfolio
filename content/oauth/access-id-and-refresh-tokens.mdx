@@ -1,0 +1,343 @@
+---
+title: "Access, ID and refresh tokens: which token is for whom"
+date: 2026-12-10
+status: written
+minutes: 16
+order: 7
+lead: "A single sign-in can return three tokens, each addressed to a different reader: the access token to the API, the ID token to the client, the refresh token to the authorization server. This part sorts them out: opaque versus JWT access tokens and the RFC 9068 profile, why an ID token must never be sent to an API, the refresh token grant with rotation and reuse detection, offline_access, every field of the token response, and a small C# class that handles expiry and rotation without ever opening the access token."
+---
+
+Part 3's token response contained an `access_token` and a `refresh_token`, and mentioned that an `id_token` appears when OpenID Connect is involved. [MCP Part 7](/notes/mcp/oauth-from-the-beginning) introduced the three in one table. This part gives each its proper treatment, because the most common serious OAuth mistakes are using one where another belongs.
+
+## Three tokens, three readers
+
+The cleanest way to keep them apart is to ask, for each one: **who is it addressed to?** Only that party should read it or rely on it.
+
+| Token | Addressed to | Says | Defined in | Typical lifetime |
+| --- | --- | --- | --- | --- |
+| **Access token** | The resource server (the API) | "This client may do these things for this user" | RFC 6749 | Minutes to about an hour |
+| **ID token** | The client | "This person just signed in here, at this time, in this way" | OpenID Connect Core | Minutes; used once, at sign-in |
+| **Refresh token** | The authorization server | "This client may get new access tokens for this grant" | RFC 6749 | Hours to months |
+
+<Diagram title="Where each token goes">
+  <DiagramRow>
+    <DiagramNode title="Access token" sub="client to API" items="Authorization: Bearer, on every API call" />
+    <DiagramArrow label="read by" />
+    <DiagramNode title="Resource server" sub="api.photodrop.example" items="checks aud, iss, exp, scope" />
+  </DiagramRow>
+  <DiagramRow>
+    <DiagramNode title="ID token" sub="stays in the client" items="read once at sign-in" />
+    <DiagramArrow label="read by" />
+    <DiagramNode title="Client" sub="PrintShop" items="checks aud is its own client ID, nonce, iss, exp" />
+  </DiagramRow>
+  <DiagramRow>
+    <DiagramNode title="Refresh token" sub="client to token endpoint" items="only when the access token expires" />
+    <DiagramArrow label="read by" />
+    <DiagramNode title="Authorization server" sub="login.photodrop.example" items="checks it is valid, unrevoked, issued to this client" />
+  </DiagramRow>
+</Diagram>
+
+Each arrow goes one way only. The client **sends** the access token but does not read it. The client **reads** the ID token but never sends it to an API. The refresh token goes **only** to the authorization server's token endpoint, never to an API (RFC 6749, section 1.5, says refresh tokens are never sent to resource servers).
+
+## Access tokens
+
+An access token is the credential an API accepts. RFC 6749 is deliberately silent about its format: it says the token is usually opaque to the client and may denote an identifier used to retrieve authorization information, or contain that information itself in a verifiable way. Those are the two styles.
+
+### Opaque or structured
+
+| | Opaque (reference) token | Structured token (usually a JWT) |
+| --- | --- | --- |
+| What it is | A random string, like `2YotnFZFEjr1zCsicMWpAA`, that points to a record at the authorization server | A signed document carrying the claims itself |
+| How the API checks it | Asks the authorization server: **token introspection** (RFC 7662, Part 10) | Checks the signature with the server's public key, and the claims, locally |
+| Revoking one early | Immediate: delete the record | Hard: it stays valid until `exp` |
+| Cost per request | A network call, unless cached | None beyond the signature check |
+| Readable by whoever holds it | No | Yes: anyone can decode the claims |
+
+The [JWT topic](/notes/jwt/why-tokens-exist) explores this trade-off in depth, and [MCP Part 8](/notes/mcp/inside-a-token) takes a JWT access token apart. Most modern authorization servers, Entra included, issue JWT access tokens for APIs registered with them, because each API can check them on its own at any scale.
+
+### The JWT access token profile (RFC 9068)
+
+For years every product put different claims in its JWT access tokens. **RFC 9068** (October 2021) standardized a profile:
+
+| Item | RFC 9068 rule |
+| --- | --- |
+| Header `typ` | `at+jwt` (the full form `application/at+jwt` is also accepted) |
+| Required claims | `iss`, `exp`, `aud`, `sub`, `client_id`, `iat`, `jti` |
+| `scope` | Should be present if the authorization request had a `scope` |
+| Optional | `auth_time`, `acr`, `amr`: how and when the person authenticated |
+| Resource server checks | `typ` must be `at+jwt` or `application/at+jwt`; issuer, audience, signature, expiry; failures answered with `invalid_token` |
+| The client | "MUST NOT inspect the content of the access token" |
+
+Two of these rules repay a closer look.
+
+**The `typ` header** exists to prevent **token type confusion**. An ID token and an access token from the same issuer are both JWTs, signed with the same key, with the same `iss`. Without some marker, an API that checks only signature, issuer and expiry could be handed an ID token and accept it. Requiring `typ: at+jwt` makes the difference explicit: an ID token has a different `typ`, so an RFC 9068 resource server rejects it outright.
+
+**Clients must not inspect access tokens.** RFC 9068 gives the reason: the authorization server and resource server may change the token's format at any time, even to opaque tokens, and any client logic that reads the contents would break. Microsoft's access token documentation says the same: clients should treat access tokens as opaque strings, and use the metadata in the token response (expiry, scopes) instead. It adds that tokens for Microsoft's own APIs may not be JWTs that can be decoded at all.
+
+Decoding a token on jwt.ms or in PowerShell **while learning or debugging** is fine and very useful. Writing client code that depends on what is inside is the mistake.
+
+### Microsoft Entra's access tokens
+
+Entra predates RFC 9068 and does not follow its profile exactly: its access tokens carry `typ: JWT` in the header, and use `scp` for delegated scopes and `roles` for application permissions rather than a `scope` claim. The format belongs to the API's registration: Entra issues v1.0 or v2.0 access tokens depending on the API's `requestedAccessTokenVersion` setting, and its default lifetime is a random value between 60 and 90 minutes, which spreads renewals out over time. [Customer Identity Part 5](/notes/customer-identity/signing-a-person-in) decodes one claim by claim. Because Entra access tokens and ID tokens share the `JWT` type, an Entra-protected API relies on the **audience** check (and the different claims) to tell them apart.
+
+## ID tokens
+
+The ID token comes from **OpenID Connect**, the identity layer on top of OAuth. Part 1 showed why it exists: an access token says nothing trustworthy to the client about who signed in, so "Sign in with PhotoDrop" built on access tokens can be fooled by a token issued to another app. An ID token fixes that because it is addressed to the client.
+
+A client gets one by including the `openid` scope in the authorization request:
+
+```text
+scope=openid profile albums.read
+```
+
+The token response then contains an `id_token` alongside the access token. Decoded, the payload looks like this (the full list of claims is Part 9's subject):
+
+```json
+{
+  "iss": "https://login.photodrop.example",
+  "sub": "user-1042",
+  "aud": "printshop-web",
+  "exp": 1796932800,
+  "iat": 1796929200,
+  "nonce": "n-0S6_WzA2Mj",
+  "name": "Asha Rahman"
+}
+```
+
+The claim that defines it is `aud`. OpenID Connect Core says the ID token's audience must contain the client's own `client_id`. This token is a message **from PhotoDrop to PrintShop**: "the person who just completed your sign-in is `user-1042`". PrintShop validates it (signature, `iss`, `aud` equal to its own client ID, `exp`, and the `nonce` it sent), then creates its own session for Asha. After that, the ID token's job is done.
+
+### Why an ID token must never be sent to an API
+
+It is tempting: the ID token is right there, it is a signed JWT, it names the user. Some single-page apps have sent it to their own backend "to prove who is logged in". Every reason it is wrong follows from the reader rule.
+
+| Problem | Explanation |
+| --- | --- |
+| **Wrong audience** | Its `aud` is the client's ID, not the API's. An API that accepts it must skip the audience check, and then it accepts ID tokens issued to **any** client of that authorization server, including ShadyFilters from Part 1 |
+| **No delegation** | It carries no scopes. It says who signed in, not what any app may do for them, so the API has nothing to authorize against |
+| **Not designed for reuse** | It is meant to be checked once, at sign-in. Its lifetime and its claims are chosen for that moment, not for repeated API calls |
+| **Type confusion in reverse** | An API built to accept ID tokens has removed exactly the distinction RFC 9068's `typ` check and the audience check exist to enforce |
+
+The rule is simple: **APIs accept access tokens addressed to them, and nothing else.** If a single-page app needs to call its own backend, it requests an access token whose audience is that backend, exactly as for any other API.
+
+<NoteToSelf>"But the access token also has the user's name in it, so the client can read it instead of the ID token." It might, today. The access token's format belongs to the API and can change, or become opaque, without warning. The ID token is the client's own, documented statement of who signed in. Each token has one reader.</NoteToSelf>
+
+## Refresh tokens
+
+Access tokens are short-lived on purpose: a leaked one works only briefly. Signing Asha in again every hour would be unbearable, so RFC 6749 adds the **refresh token**: a credential that lets the client get a new access token from the authorization server, without the person.
+
+### The refresh token grant
+
+RFC 6749, section 6. PrintShop's access token has expired; it sends:
+
+```http
+POST /token HTTP/1.1
+Host: login.photodrop.example
+Authorization: Basic czZCaGRSa3F0MzpnWDFmQmF0M2JW
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=refresh_token&refresh_token=tGzv3JOkF0XG5Qx2TlKWIA
+```
+
+| Parameter | Rule |
+| --- | --- |
+| `grant_type` | `refresh_token` |
+| `refresh_token` | The refresh token |
+| `scope` | Optional. May **narrow** the scope (ask for fewer scopes than granted); must not add any scope not originally granted. If omitted, the original scope applies |
+| Client authentication | Required for a confidential client, exactly as at code redemption. A public client sends its `client_id` |
+
+The response has the same shape as in Part 3: a new `access_token`, `token_type`, `expires_in`, and often a **new** `refresh_token`. There is no browser, no code and no PKCE verifier: the refresh token itself is the proof, which is why it must be guarded like a password.
+
+The authorization server checks that the refresh token is valid, unexpired and unrevoked, that it was issued **to this client** (RFC 6749 requires the server to keep that binding), and that the grant it belongs to still exists. If Asha removed PrintShop from her connected apps, the grant is gone and the answer is `invalid_grant`. That is how "remove access" actually works: the access tokens already issued live out their short lives, and no new ones can be obtained.
+
+### Rotation and reuse detection
+
+A refresh token is the most valuable thing a client holds: long-lived, and good for new access tokens until revoked. RFC 9700 notes that it represents the full scope of access granted to the client. For a confidential client, a stolen refresh token is still useless without the client's credential. A **public** client has no credential, so RFC 9700 requires the authorization server to protect its refresh tokens in one of two ways:
+
+- **Sender-constrained refresh tokens**: bound to a key the client holds, using mutual TLS or DPoP. Part 11 covers both.
+- **Refresh token rotation**: a new refresh token with every refresh, and the old one invalidated.
+
+Rotation alone would just give a thief a fresh token if they refreshed first. The trick, described in RFC 9700, section 4.14.2, is **reuse detection**: the server invalidates each old refresh token but **remembers** which grant it belonged to. If an invalidated token is ever presented again, two parties must hold copies, so the server revokes the whole family.
+
+<Diagram title="Rotation with reuse detection">
+  <DiagramRow>
+    <DiagramNode title="Refresh with RT1" sub="legitimate app" items="gets AT2 and RT2; RT1 invalidated" />
+    <DiagramArrow />
+    <DiagramNode title="Thief uses stolen RT1" sub="later" items="RT1 is already invalid: reuse detected" />
+    <DiagramArrow />
+    <DiagramNode title="Server revokes the family" sub="RT2 too" items="app must sign Asha in again; thief is locked out" />
+  </DiagramRow>
+</Diagram>
+
+The order does not matter. If the thief refreshes first, the legitimate app's next refresh presents the invalidated token, and the same revocation happens. The server cannot tell which party is the thief, and does not need to: revoking everything stops the attack, at the cost of one extra sign-in for Asha.
+
+For the client, rotation means one rule: **always store the newest refresh token and discard the old one.** RFC 6749 already says that when the server issues a new refresh token, the client must discard the old one.
+
+Microsoft Entra's documented behaviour is a variation worth knowing: refresh tokens replace themselves with a fresh token on every use, but Entra does not revoke the old one when it is used, and tells clients to delete it securely. Its default lifetimes are 24 hours for single-page apps (and for sign-ins with email one-time passcodes) and 90 days in other cases, and it revokes refresh tokens after events such as a password change or an administrator revoking a user's sessions.
+
+### Other ways refresh tokens end
+
+| Event | Typical result |
+| --- | --- |
+| The refresh token's own lifetime runs out | `invalid_grant`; sign the person in again |
+| Unused for a long time | RFC 9700 says refresh tokens should expire after a period of client inactivity |
+| Password change, sign-out at the authorization server, administrator action | The server may revoke them; RFC 9700 lists password change and logout as examples |
+| The person removes the grant | Revoked with the grant |
+| The client revokes it deliberately (signing out of PrintShop) | RFC 7009 token revocation, Part 10 |
+
+A client should treat `invalid_grant` on refresh as normal, not exceptional: discard the stored tokens and start a new sign-in.
+
+### Where refresh tokens live
+
+| Client | Store the refresh token |
+| --- | --- |
+| Web server app | Server-side, encrypted at rest, keyed to the user's account or session; never sent to the browser |
+| Desktop app | The operating system's protected storage (on Windows, the Data Protection API or Credential Manager) |
+| Mobile app | The platform keychain or keystore |
+| Single-page app | Ideally nowhere: a backend-for-frontend holds it. If the SPA holds it, accept the short lifetime the server imposes |
+
+## `offline_access`: asking for a refresh token
+
+Core OAuth leaves it to the authorization server whether to issue a refresh token at all; `refresh_token` is optional in the token response. **OpenID Connect** adds a scope for asking explicitly: `offline_access`.
+
+OpenID Connect Core, section 11, defines it as requesting a refresh token that can be used to obtain access tokens "even when the End-User is not present". "Offline" means "while the person is not at the keyboard", not "without a network". The same section adds two rules for the authorization server: it must always obtain consent before returning a refresh token for offline access (normally by using `prompt=consent`, unless other conditions permit it), and it must ignore `offline_access` unless the flow returns an authorization code, because only the code flow delivers tokens on the back channel.
+
+On Microsoft Entra's v2.0 endpoint, a client must request `offline_access` explicitly to receive a refresh token, and the consent screen shows it as "Maintain access to data you have given it access to". Entra also treats it as implicitly granted whenever any delegated permission is granted, so it rarely adds a separate prompt.
+
+PrintShop's full scope request for a book-printing sign-in therefore looks like:
+
+```text
+scope=openid profile offline_access albums.read photos.read
+```
+
+Three OpenID Connect scopes (sign in, basic profile, refresh token) and two PhotoDrop API scopes.
+
+## Every field of the token response
+
+| Field | Defined by | Required? | Meaning |
+| --- | --- | --- | --- |
+| `access_token` | RFC 6749 | Yes | The token for the API |
+| `token_type` | RFC 6749 | Yes | How to present it. `Bearer` (RFC 6750); `DPoP` for sender-constrained tokens (RFC 9449, Part 11). Compared case-insensitively |
+| `expires_in` | RFC 6749 | Recommended | Seconds until the access token expires, counted from the response |
+| `refresh_token` | RFC 6749 | Optional | A refresh token, if the server decided to issue one |
+| `scope` | RFC 6749 | Required if different from the request | The scopes actually granted (Part 6) |
+| `id_token` | OpenID Connect | When `openid` was requested | The ID token, for the client |
+| `issued_token_type` | RFC 8693 | In token exchange only | The kind of token issued (OAuth for MCP Servers topic) |
+| `ext_expires_in` | Microsoft Entra | Entra only | A second lifetime value Entra returns ([Customer Identity Part 5](/notes/customer-identity/signing-a-person-in) shows one). Its protocol reference does not document it, so clients should rely on `expires_in` |
+
+Error responses use the fields from Part 3: `error`, `error_description` and optionally `error_uri`, plus Entra's `error_codes`, `trace_id`, `correlation_id` and `timestamp`.
+
+## Handling tokens in a client, in C#
+
+Everything a client needs to manage its tokens is in the response. This class, added to OAuthLab as `TokenSet.cs` (it uses `TokenResponse` and `GrantedScopes` from Part 6), never opens the access token:
+
+```csharp
+// What a client keeps after a token response. It never opens the access token:
+// everything it needs to know comes from the response itself.
+public sealed class TokenSet
+{
+    static readonly TimeSpan RefreshMargin = TimeSpan.FromMinutes(2);
+
+    public required string AccessToken { get; init; }
+    public required DateTimeOffset ExpiresAt { get; init; }
+    public string? RefreshToken { get; init; }
+    public required IReadOnlySet<string> Scopes { get; init; }
+
+    public static TokenSet From(TokenResponse response, string requestedScope, DateTimeOffset receivedAt) => new()
+    {
+        AccessToken = response.AccessToken,
+        // RFC 6749: expires_in is RECOMMENDED, not required. Without it, assume something short.
+        ExpiresAt = receivedAt.AddSeconds(response.ExpiresIn ?? 300),
+        RefreshToken = response.RefreshToken,
+        Scopes = GrantedScopes.From(response, requestedScope)
+    };
+
+    // Refresh a little early, so a token does not expire between the check and the API call.
+    public bool NeedsRefresh(DateTimeOffset now) => now >= ExpiresAt - RefreshMargin;
+
+    // After a refresh: always keep the newest refresh token (rotation), fall back to the old one if none came back.
+    public TokenSet AfterRefresh(TokenResponse response, string requestedScope, DateTimeOffset receivedAt)
+    {
+        TokenSet next = From(response, requestedScope, receivedAt);
+        return next.RefreshToken is null ? new TokenSet
+        {
+            AccessToken = next.AccessToken, ExpiresAt = next.ExpiresAt,
+            RefreshToken = RefreshToken, Scopes = next.Scopes
+        } : next;
+    }
+}
+```
+
+Three decisions are worth explaining:
+
+- **Expiry comes from `expires_in`**, counted from when the response arrived, not from the token's `exp` claim, which the client is not supposed to read.
+- **A margin.** Refreshing two minutes early avoids sending a token that expires in flight, and absorbs small clock differences.
+- **Rotation-aware.** If the refresh response contains a refresh token, it replaces the old one; if it does not, the old one is kept, as RFC 6749 allows the server to keep the same refresh token.
+
+A case for `Program.cs` that simulates an hour passing:
+
+```csharp
+    case "expiry":
+        var received = new DateTimeOffset(2026, 12, 10, 9, 0, 0, TimeSpan.Zero);
+        var first = System.Text.Json.JsonSerializer.Deserialize<TokenResponse>("""
+            {"access_token":"at-1","token_type":"Bearer","expires_in":3600,"refresh_token":"rt-1","scope":"albums.read"}
+            """)!;
+        TokenSet tokens = TokenSet.From(first, "albums.read", received);
+        Console.WriteLine($"expires at {tokens.ExpiresAt:HH:mm}");
+        Console.WriteLine($"09:30 needs refresh: {tokens.NeedsRefresh(received.AddMinutes(30))}");
+        Console.WriteLine($"09:59 needs refresh: {tokens.NeedsRefresh(received.AddMinutes(59))}");
+
+        var second = System.Text.Json.JsonSerializer.Deserialize<TokenResponse>("""
+            {"access_token":"at-2","token_type":"Bearer","expires_in":3600,"refresh_token":"rt-2"}
+            """)!;
+        tokens = tokens.AfterRefresh(second, "albums.read", received.AddMinutes(59));
+        Console.WriteLine($"now using {tokens.AccessToken}, refresh token {tokens.RefreshToken}, until {tokens.ExpiresAt:HH:mm}");
+        break;
+```
+
+`dotnet run -- expiry` printed:
+
+```text
+expires at 10:00
+09:30 needs refresh: False
+09:59 needs refresh: True
+now using at-2, refresh token rt-2, until 10:59
+```
+
+Libraries such as MSAL do exactly this, plus a persistent, encrypted cache, as the [Azure Identity topic](/notes/azure-identity/oauth-2.0-and-tokens) mentioned. Having written it once, you know what "the library caches and refreshes tokens" means.
+
+## Common questions
+
+**Can the client read the access token to find out the user's name?**
+It should not. The access token belongs to the API and its format can change. To learn who signed in, the client requests `openid` and reads the ID token, or calls the UserInfo endpoint (Part 9).
+
+**Why not make access tokens long-lived and skip refresh tokens?**
+Because a leaked bearer token works until it expires, and a JWT access token cannot easily be revoked early. Short access tokens plus a refresh token that the authorization server can revoke give both convenience and a way to cut access off.
+
+**Is a refresh token a JWT?**
+It can be anything; the only reader is the authorization server, which chooses the format. Entra's refresh tokens are encrypted and only Entra can read them. Clients treat them as opaque strings.
+
+**What happens to issued access tokens when a refresh token is revoked?**
+They keep working until they expire, unless the API checks with the authorization server on each request (introspection, Part 10). That is one reason access token lifetimes are kept short.
+
+**Does the ID token replace the session cookie?**
+No. The client validates the ID token once, then creates its own session for the person, usually a cookie. Keeping the ID token around as a session is a common design mistake; Part 9 covers sign-in sessions and sign-out.
+
+**What does "offline" in `offline_access` mean?**
+That the client may act when the person is not present, by getting new access tokens with a refresh token. It has nothing to do with network connectivity.
+
+**Why does a refresh fail with `invalid_grant` after weeks of working?**
+The refresh token expired, was revoked (a password change, an administrator, the user removing the app), or, with rotation, an old copy was used. In every case the fix is the same: start a new interactive sign-in.
+
+**Should a public client get refresh tokens at all?**
+It can, as long as the authorization server protects them with rotation or sender-constraining, as RFC 9700 requires, and the client stores them in the platform's protected storage. That is how desktop and mobile apps keep people signed in.
+
+## Further reading
+
+- [RFC 6749: The OAuth 2.0 Authorization Framework](https://datatracker.ietf.org/doc/html/rfc6749), sections 1.4, 1.5, 5 and 6
+- [RFC 9068: JSON Web Token (JWT) Profile for OAuth 2.0 Access Tokens](https://datatracker.ietf.org/doc/html/rfc9068)
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://datatracker.ietf.org/doc/html/rfc9700), sections 2.2.2 and 4.14
+- [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html), sections 2 (ID token) and 11 (offline access)
+- [Access tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens)
+- [ID tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/id-tokens)
+- [Refresh tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens)
+- [Scopes and permissions in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/scopes-oidc), the `offline_access` section

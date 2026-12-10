@@ -1,0 +1,258 @@
+---
+title: "Common mistakes: reviewing a flawed OAuth integration, and the checklists"
+date: 2026-12-10
+status: written
+minutes: 16
+order: 14
+lead: "The series ends with an exercise. A deliberately flawed integration between a print shop and PhotoDrop is laid out in full: client, API and authorization server. Find what is wrong before reading the findings, then keep the three checklists that come out of it, one each for clients, APIs and authorization servers."
+---
+
+Every part of this series added one idea and one defence. Real integrations rarely fail because nobody has heard of the defences; they fail because one defence is skipped in one place, often under time pressure, and nothing else catches it. This part practises spotting those gaps.
+
+It describes **PrintShop Express**, a quickly built feature in the fictional PrintShop that lets a PhotoDrop member order prints straight from an album. Three teams built three pieces: the PrintShop Express client, a change to the PhotoDrop API, and a small home-grown authorization server that PhotoDrop runs at `login.photodrop.example`. Each piece "works": Asha Rahman can sign in, pick an album and order prints. Each piece also has mistakes, twenty-three in total.
+
+<Callout label="Tip">Read the design below with a notebook open and list every problem before reading "The findings". A problem counts when you can say what an attacker or an accident could do because of it. The findings are numbered in the order they appear in the design.</Callout>
+
+## The design under review
+
+### The client: PrintShop Express
+
+PrintShop Express is a single-page JavaScript application served from `https://printshop.example/express`, with a small ASP.NET Core back end on the same host. The team registered one client, `printshop-express`, as **confidential**, because it has a back end.
+
+Starting a sign-in, in the browser:
+
+```javascript
+// Build the authorize URL and leave for the authorization server.
+const url = "https://login.photodrop.example/authorize"
+  + "?response_type=code"
+  + "&client_id=printshop-express"
+  + "&redirect_uri=" + encodeURIComponent(location.origin + "/express/callback")
+  + "&scope=" + encodeURIComponent("openid profile albums.read albums.write photos.read photos.write");
+location.assign(url);
+```
+
+The callback page reads the code and redeems it from the browser, because that was quicker than adding a back-end endpoint:
+
+```javascript
+const code = new URLSearchParams(location.search).get("code");
+const response = await fetch("https://login.photodrop.example/token", {
+  method: "POST",
+  headers: { "Content-Type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({
+    grant_type: "authorization_code",
+    code,
+    redirect_uri: location.origin + "/express/callback",
+    client_id: "printshop-express",
+    client_secret: "pX7-not-really-secret-at-all"
+  })
+});
+const tokens = await response.json();
+console.log("token response", tokens);
+localStorage.setItem("tokens", JSON.stringify(tokens));
+```
+
+Calling the API, the team found that the `id_token` "also works", and that sending it in the URL avoided a CORS preflight:
+
+```javascript
+const tokens = JSON.parse(localStorage.getItem("tokens"));
+const albums = await fetch(
+  "https://api.photodrop.example/albums?access_token=" + tokens.id_token);
+```
+
+The back end records orders. It identifies the customer by reading the `email` claim from the token the browser sends:
+
+```csharp
+app.MapPost("/express/orders", (HttpContext context, OrderRequest order) =>
+{
+    var token = context.Request.Headers.Authorization.ToString()["Bearer ".Length..];
+    var payload = new JwtSecurityTokenHandler().ReadJwtToken(token);
+    var customerKey = payload.Claims.First(c => c.Type == "email").Value;
+    Orders.Add(customerKey, order);
+    return Results.Ok();
+});
+```
+
+When a call fails with 401, the front end shows "Something went wrong, please clear your browser data", because refresh was never implemented.
+
+### The API: PhotoDrop
+
+The PhotoDrop API team added PrintShop Express support quickly. Their validation:
+
+```csharp
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        options.Authority = "https://login.photodrop.example";
+        options.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateAudience = false, // PrintShop's tokens had the wrong aud, this fixed it
+            ValidateLifetime = true
+        };
+    });
+
+app.MapGet("/albums", (ClaimsPrincipal user) => Albums.For(user.FindFirst("sub")!.Value))
+    .RequireAuthorization();
+
+app.MapDelete("/albums/{id}", (ClaimsPrincipal user, string id) => Albums.Delete(user, id))
+    .RequireAuthorization();
+```
+
+They also accept `access_token` from the query string, "for clients that cannot set headers". Some internal callers present opaque tokens, which the API introspects and caches for 24 hours to keep the authorization server's load down.
+
+Printing needs the full-size photo, which lives in a separate storage service. The API forwards the incoming bearer token to it unchanged, so the storage service "knows who the user is".
+
+### The authorization server: login.photodrop.example
+
+The home-grown server was written a few years ago, before the current advice. Its behaviour, from its documentation and from testing:
+
+- Redirect URIs are matched by **prefix**: the registered `https://printshop.example/` allows any URL that starts with it.
+- If `redirect_uri` does not match, it redirects to it anyway, with `error=invalid_request`, "so the client can show a nice message".
+- PKCE is supported but optional; `plain` and `S256` are both accepted.
+- Authorization codes live for 10 minutes, and a code can be redeemed more than once, "in case the client's first request times out".
+- Access tokens are JWTs valid for 24 hours. There is no revocation and no introspection for JWTs.
+- Refresh tokens never expire and are not rotated.
+- The implicit grant (`response_type=token`) and the resource owner password grant (`grant_type=password`) are both enabled, "for older clients".
+- Its discovery document is served, but `issuer` in it is `http://login.photodrop.example` (no TLS), while tokens carry `https://login.photodrop.example`.
+
+Stop here and write the list.
+
+## The findings
+
+Each finding names the problem, what it enables, the fix, and the part where the defence was introduced.
+
+### In the client
+
+**1. No `state`.** The authorize URL carries no `state`, so the callback cannot tell a response to its own request from one an attacker started. An attacker can log Asha into PrintShop Express **as the attacker** (login CSRF, Part 3), so her orders and address go into the attacker's account. Fix: a random `state` per request, stored before leaving and checked on return.
+
+**2. No PKCE.** A code that leaks (a log, a referrer header, a malicious browser extension) can be redeemed by whoever holds it. Fix: `code_challenge` with `S256` on every request, by every client, confidential or not (Part 4, Part 11).
+
+**3. Over-broad scopes.** Printing needs to read albums and photos. The request asks for `albums.write` and `photos.write` as well, so a token stolen from PrintShop Express can delete Asha's photos. Fix: request only `albums.read photos.read` (least privilege, Part 6); ask for more later, incrementally, if a feature truly needs it.
+
+**4. A secret in the browser.** Anything shipped to a browser is public. `pX7-not-really-secret-at-all` is visible in the JavaScript bundle and in Edge DevTools to every visitor, so anyone can impersonate the client. The registration says "confidential", but the code that holds the secret runs on a public client (Part 5). Fix: redeem the code **on the back end**, which can keep a secret, and rotate the leaked one now.
+
+**5. The token response logged to the console.** Browser consoles are copied into bug reports, screenshots and support chats. Fix: never log tokens anywhere; log only what is needed to diagnose, such as the `error` code.
+
+**6. Tokens in `localStorage`.** Any script that runs on the page (a compromised dependency, an injected advertisement, a cross-site scripting bug) can read `localStorage` and send the tokens away, including a refresh token that would work for a long time. Fix: keep tokens out of the browser. The usual pattern is a **backend for frontend** (BFF): the back end runs the OAuth flow as a confidential client, keeps the tokens server side, and gives the browser only an HTTP-only, secure, same-site session cookie that scripts cannot read. The IETF's [OAuth 2.0 for Browser-Based Applications](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-browser-based-apps) compares this with the alternatives.
+
+**7. Sending the ID token to the API.** An ID token is addressed to the **client** (its `aud` is `printshop-express`); it tells the client who signed in and is not an authorization for anything (Parts 7 and 9). It "works" only because the API does not check the audience (finding 10). Fix: send the access token.
+
+**8. A token in the URL.** Query strings end up in server logs, proxy logs, browser history and `Referer` headers. RFC 6750 discourages the query parameter method, and the OAuth 2.1 draft removes it (Part 11). Fix: `Authorization: Bearer` header only, and accept the CORS preflight.
+
+**9. Identifying the customer by `email`, from a token it never validated.** Two mistakes in one line. `ReadJwtToken` decodes without checking the signature, so the back end trusts whatever JSON the browser sends: anyone can place orders as anyone. And even in a valid token, `email` is not a stable identifier: it can change, be reused, or be absent (Part 9). Fix: the back end validates tokens it relies on, or better, uses its own session (finding 6) and stores the `sub` it received in the validated ID token, together with the issuer.
+
+**10. No refresh handling.** Telling users to clear browser data is not an error strategy. When an access token expires, a client that was granted a refresh token uses it (Part 7); when that fails too, the client sends the person back through `/authorize`, which is usually silent thanks to single sign-on.
+
+### In the API
+
+**11. `ValidateAudience = false`.** The most damaging line in the design. Without an audience check, the API accepts any token from `login.photodrop.example`: ID tokens (finding 7), access tokens issued for other APIs, tokens for some unrelated client that happens to use the same server. A token stolen from any low-value application becomes a key to PhotoDrop. The comment says why it was done: PrintShop's tokens "had the wrong aud". That was the system working. Fix: validate `aud` against the API's own identifier, and fix the client to request a token for this API (Part 6, Part 7, and [checking the token in your API](/notes/customer-identity/checking-the-token-in-your-api) in the customer-identity series).
+
+**12. No scope checks.** Both endpoints only require "a valid token". A token granted `albums.read` can call `DELETE /albums/...`. Fix: each endpoint requires the scope that matches its action (`albums.read` for the list, `albums.write` for the delete), with 403 and `insufficient_scope` when it is missing (Part 6).
+
+**13. Accepting tokens in the query string.** The server-side half of finding 8. As long as the API accepts it, some client will use it. Fix: refuse it.
+
+**14. Caching introspection for 24 hours.** Introspection exists so that a revoked token stops working quickly. A day-long cache, and one that does not stop at the token's own `exp`, turns revocation into a suggestion and can even keep an expired token alive (Part 10). Fix: cache for seconds to a few minutes, never past `exp`, keyed by a hash of the token.
+
+**15. Forwarding the incoming token downstream.** The storage service receives a token whose audience is the PhotoDrop API. Either it accepts that (so it, too, has stopped checking audiences, and any token for PhotoDrop now unlocks storage) or the forward only works because nobody checks. This is **token passthrough**, the confused deputy problem in OAuth form. Fix: the API gets its **own** token for the storage service, with client credentials when the API acts as itself (Part 8), or token exchange (RFC 8693) when the storage service must know the user. The OAuth for MCP topic treats this in depth in [no token passthrough](/notes/mcp-oauth/no-token-passthrough) and [token exchange and on-behalf-of](/notes/mcp-oauth/token-exchange-and-on-behalf-of).
+
+### In the authorization server
+
+**16. Prefix matching of redirect URIs.** With `https://printshop.example/` registered, `https://printshop.example/express/../uploads/attacker-page` or any open redirect on the PrintShop site becomes a valid place to send codes. Fix: exact string matching, with the single exception of the port number for loopback redirect URIs of native apps (RFC 8252, Part 5, Part 11). ToyAuth's `Validate` in Part 12 does exactly this.
+
+**17. Redirecting to an unregistered `redirect_uri` on error.** This makes the authorization server an **open redirector**: an attacker builds a link that starts at `login.photodrop.example`, a trusted name, and ends on a phishing page. Fix: if the client or redirect URI cannot be verified, show an error page and never redirect (RFC 6749 section 4.1.2.1, Part 3, and ToyAuth's `ErrorPage`).
+
+**18. Optional PKCE, and `plain` accepted.** The server allows the client mistake in finding 2 instead of refusing it, and `plain` puts the verifier itself in the front channel. Fix: require PKCE for every authorization code request and support `S256` only, as OAuth 2.1 does (Part 4, Part 11).
+
+**19. Long-lived, reusable codes.** A code should live for seconds to a minute and work **once**. A second redemption is evidence of theft: RFC 6749 says the server should then revoke the tokens issued from that code, which ToyAuth does (Part 12). Fix: short lifetime, single use, revoke on reuse. Timeouts are the client's problem to retry with a new authorization request.
+
+**20. 24-hour JWT access tokens with no way to revoke them.** A stolen access token is useful for a day, and nothing can stop it. Fix: short access tokens (minutes to an hour), with refresh tokens to renew them, and introspection or a deny list where earlier cut-off is required (Part 10).
+
+**21. Refresh tokens that never expire and never rotate.** A refresh token stolen today works forever, and its theft is invisible. Fix: limits on lifetime and idle time, rotation with reuse detection for public clients, or sender-constrained refresh tokens (Parts 7 and 11).
+
+**22. Implicit and password grants enabled.** The implicit grant returns access tokens in the URL fragment, with no client authentication and no way to bind them; the password grant teaches users to type their PhotoDrop password into other companies' forms, the very habit OAuth was created to end (Part 1). Both are removed in OAuth 2.1 and advised against by RFC 9700 (Part 11). Fix: turn them off; move any old client to the authorization code flow with PKCE.
+
+**23. A discovery document that disagrees with its tokens.** Clients that validate the issuer correctly (Part 9) compare the `iss` in a token with the `issuer` in discovery character by character. A mismatch either breaks correct clients or, worse, trains teams to switch issuer validation off. Fix: one `issuer` value, `https`, identical in discovery and in every token, and the `iss` parameter in authorization responses (RFC 9207, Part 11).
+
+## What the review teaches
+
+Three patterns run through the findings.
+
+**A check was disabled to make something work.** Findings 7, 11 and 23 are one story: the client requested the wrong token, the API rejected it, and the "fix" was to stop the API from checking. When a security check fails, the check is usually right. Find out what it is objecting to before touching it.
+
+**One weak piece made the others' mistakes exploitable.** The ID token in the URL (findings 7 and 8) would be harmless if the API checked audiences. Prefix redirect matching (16) matters more because PKCE is optional (18). Defences are layered so that one mistake is not enough; each removed layer makes the remaining ones carry more.
+
+**Convenience defaults that outlived their reason.** Reusable codes, query string tokens, implicit and password grants and endless refresh tokens all had an excuse once. RFC 9700 and the OAuth 2.1 draft (Part 11) exist largely to retire those excuses. An old authorization server, or an old client library, is worth reviewing against them.
+
+## Checklist: OAuth clients
+
+- Use the authorization code flow, with PKCE `S256`, for every client that involves a person. Never implicit, never the password grant.
+- Send a fresh random `state` and, when signing in with OpenID Connect, a fresh `nonce`; check both on return. Check `iss` in the response when the server sends it.
+- Register exact redirect URIs. For native apps, use a loopback address with any port or a claimed HTTPS URL, not a custom scheme alone where it can be avoided.
+- Request the fewest scopes that the current feature needs; ask for more incrementally. Read the `scope` in the token response: requested is not granted.
+- Keep secrets only where they can be kept: a server. Browser and mobile code is a public client. Prefer certificates or `private_key_jwt` to shared secrets, and managed or federated credentials where the platform offers them.
+- Keep tokens out of browsers when possible (a backend for frontend). Never put tokens in URLs, logs, error reports or analytics.
+- Send access tokens, not ID tokens, to APIs, and only in the `Authorization` header. Get a separate token for each API.
+- Validate the ID token fully (signature, `iss`, `aud`, `exp`, `nonce`) before using any claim, and identify people by `iss` plus `sub`, never by `email`.
+- Handle expiry: refresh when there is a refresh token, store the rotated one, and fall back to a new authorization request when refresh fails.
+- Use a maintained library (Microsoft.Identity.Web, MSAL, the ASP.NET Core OpenID Connect handler) rather than hand-built requests.
+
+## Checklist: APIs (resource servers)
+
+- Accept tokens only from the `Authorization: Bearer` header.
+- Validate every access token: signature with keys from the issuer's `jwks_uri`, the expected algorithm, `iss`, `aud` equal to this API, `exp` and `nbf` with a small clock skew, and `typ` `at+jwt` where the server issues it.
+- Never disable audience validation to make a client work. Fix the client's request instead.
+- Check scopes (or app roles for app-only tokens) per endpoint; answer 401 for a missing or invalid token and 403 with `insufficient_scope` for a valid token with too little permission.
+- Authorize the data, not just the endpoint: a valid `albums.read` token for Asha does not allow reading Ben's albums.
+- If introspecting, authenticate to the endpoint, treat anything other than `active: true` as invalid, and cache briefly, never past `exp`.
+- Never forward an incoming token to another service. Get a new token for the downstream service with client credentials or token exchange.
+- Log the decision (who, which client, which scope, allowed or refused), never the token.
+
+## Checklist: authorization servers
+
+- Match redirect URIs exactly (loopback ports excepted). Show an error page, never a redirect, when the client or redirect URI cannot be verified.
+- Require PKCE with `S256` for authorization code requests. Remove implicit and password grants.
+- Make codes short-lived and single-use; on a second redemption, revoke what the code produced.
+- Issue short-lived access tokens with a precise `aud`; mark JWT access tokens `typ` `at+jwt`; publish keys at `jwks_uri` with `kid` and rotate them.
+- Limit refresh tokens by lifetime and idle time; rotate them with reuse detection for public clients, or bind them to a key (DPoP, mutual TLS).
+- Authenticate confidential clients with strong methods (`private_key_jwt`, mutual TLS) and store client secrets only as hashes.
+- Serve accurate discovery metadata with one `https` issuer, and return `iss` in authorization responses.
+- Offer revocation (RFC 7009) and, for opaque tokens, introspection (RFC 7662) to authenticated callers.
+- Show honest consent screens that name the client and describe each scope in plain words; let people review and withdraw consent.
+- Prefer a maintained product, such as Microsoft Entra ID (Part 13), over a home-grown server. If you must run your own, review it against RFC 9700 regularly.
+
+## Where to go next
+
+The series covered OAuth 2.0 and OpenID Connect from the problem they solve to a working server and a real provider. Three directions continue from here:
+
+- **OAuth for MCP servers.** The Model Context Protocol uses OAuth to protect remote MCP servers, and adds what an open ecosystem of unknown clients needs: protected resource metadata, dynamic client registration, client ID metadata documents, and the `resource` parameter. That topic extends ToyAuth from Part 12 step by step; start at its [learning path](/notes/mcp-oauth/learning-path).
+- **Entra in depth.** The [Azure Identity](/notes/azure-identity/why-software-need-identity) series covers tenants, app registrations, managed identity and Microsoft Graph; the [customer identity](/notes/customer-identity/learning-path) series covers an API with its own permissions, Entra External ID and machine callers.
+- **Tokens themselves.** The [JWT](/notes/jwt/learning-path) topic goes inside the token format used throughout this series: signatures, keys, validation and its pitfalls.
+
+## Common questions
+
+**Is OAuth itself insecure, given how many things can go wrong?**
+No. Almost every finding above is a known, documented mistake with a documented fix, and most are prevented simply by using a maintained library and a maintained authorization server with their defaults. The risk is concentrated in custom code that bypasses those defaults.
+
+**Which three findings matter most?**
+If only three can be fixed today: turn audience validation back on (finding 11), get the secret and the tokens out of the browser (findings 4 and 6), and require exact redirect URIs with PKCE on the server (findings 16 and 18). Each of them closes a path to a complete account takeover.
+
+**How can a review like this be done on a real system?**
+Draw the parties and channels first (Part 2), then walk one sign-in with Edge DevTools open and a proxy or logs on the server side, checking every request against the client checklist. Then read the API's token validation configuration line by line, and the authorization server's discovery document against the server checklist.
+
+**Does a single-page application always need a back end?**
+For handling tokens safely, a backend for frontend is the strongest pattern. A browser-only client is possible (a public client with PKCE, short tokens and rotating refresh tokens), but it can never protect a token from script running on its own page. The browser-based apps draft listed below weighs the options.
+
+**Are there tools that check for these mistakes automatically?**
+Some, partially: library defaults catch many (Microsoft.Identity.Web validates audiences and uses PKCE by default), and OpenID Foundation conformance tests exercise servers and clients. None of them replaces reading the configuration, because several findings above (scope choice, token passthrough, caching) are design decisions no tool can see.
+
+**What changes when the client is an AI agent?**
+The same rules apply, plus some new ones: the client may be unknown to the server in advance, may act for many users, and may call several servers in one task. That is the subject of the OAuth for MCP topic.
+
+## Further reading
+
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://datatracker.ietf.org/doc/html/rfc9700): the source for most of the fixes above
+- [RFC 6819: OAuth 2.0 Threat Model and Security Considerations](https://datatracker.ietf.org/doc/html/rfc6819): the original catalogue of attacks
+- [The OAuth 2.1 Authorization Framework (draft)](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1)
+- [OAuth 2.0 for Browser-Based Applications (draft)](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-browser-based-apps): backend for frontend and its alternatives
+- [RFC 8252: OAuth 2.0 for Native Apps](https://datatracker.ietf.org/doc/html/rfc8252)
+- [RFC 6750: Bearer Token Usage](https://datatracker.ietf.org/doc/html/rfc6750): why the header, and not the query string
+- [RFC 8725: JSON Web Token Best Current Practices](https://datatracker.ietf.org/doc/html/rfc8725)

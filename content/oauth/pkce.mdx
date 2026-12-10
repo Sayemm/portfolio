@@ -1,0 +1,370 @@
+---
+title: "PKCE: making a stolen code worthless"
+date: 2026-12-10
+status: written
+minutes: 15
+order: 4
+lead: "The flow in Part 3 protects the authorization code with a client secret, which many clients do not have, and which does not help at all against a code injected into the client's own session. PKCE closes both gaps with a fresh one-time secret per sign-in. This part shows the two attacks, the code verifier and code challenge, computes S256 by hand in PowerShell and in C# and checks the result against the RFC's own example, writes the server-side check, and explains why the plain method and missing-challenge downgrades must be refused, and why confidential clients use PKCE too."
+---
+
+Part 3 ended with a flow in which the code travels through the browser and the token is handed out only to a client that proves who it is at the token endpoint. That proof was PrintShop's client secret. Two questions were left open:
+
+1. What about clients that **cannot** hold a secret, such as a desktop app, a mobile app, a command-line tool or an AI assistant on Asha's laptop?
+2. Is the client secret even enough for clients that **can** hold one?
+
+The answer to the first is "the flow as written leaves them unprotected". The answer to the second, surprisingly, is "no". **PKCE** (Proof Key for Code Exchange, RFC 7636, pronounced "pixie") fixes both. [MCP Part 7](/notes/mcp/oauth-from-the-beginning) gave the idea in a page; this part builds it fully, including the server's side.
+
+## Attack 1: code interception
+
+RFC 7636 was written in 2015 for a specific, real problem on phones.
+
+A mobile app cannot receive a redirect at an `https://` address on a server it does not run. The classic solution was a **custom URI scheme**: PrintShop's phone app registers with the operating system as the handler for addresses like `com.printshop.app:/callback`, and asks PhotoDrop to redirect there. When the browser hits that address, the operating system opens PrintShop's app and hands it the URL, code included.
+
+The flaw: nothing stops a second app from registering the **same** scheme. On some platforms, when two apps claim one scheme, the operating system picks one, and it may not be the right one.
+
+<Diagram title="Code interception on a device">
+  <DiagramRow>
+    <DiagramNode title="1. Real app starts" sub="PrintShop on the phone" items="opens the browser at PhotoDrop's authorize URL" />
+    <DiagramArrow />
+    <DiagramNode title="2. Asha signs in" sub="at PhotoDrop" items="consents; PhotoDrop redirects to com.printshop.app:/callback?code=..." />
+    <DiagramArrow />
+    <DiagramNode title="3. Wrong app receives it" sub="malicious app, same scheme" items="takes the code, redeems it at the token endpoint first" />
+  </DiagramRow>
+</Diagram>
+
+The phone app is a **public client**: it has no secret (anything in the app package can be extracted, as Part 5 explains), so its token request carries only `client_id`, `code` and `redirect_uri`. The malicious app knows all three: the client ID is public, the redirect URI is in the app's configuration, and it has just received the code. PhotoDrop has no way to tell the two apps apart. The malicious app gets Asha's tokens.
+
+The same weakness applies wherever a public client's code can leak: a browser history synced to another device, a log line, a referrer header, a malicious browser extension. Any party that sees the code can redeem it.
+
+## Attack 2: code injection
+
+A confidential client such as PrintShop's web server does have a secret, so a stolen code is useless to a thief who tries to redeem it themselves. But a thief does not have to redeem it themselves. RFC 9700, section 4.5, describes **authorization code injection**:
+
+<Diagram title="Code injection against a confidential client">
+  <DiagramRow>
+    <DiagramNode title="1. Steal Asha's code" sub="from a log or referrer" items="a valid code issued to PrintShop for Asha" />
+    <DiagramArrow />
+    <DiagramNode title="2. Start own sign-in" sub="attacker at printshop.example" items="the attacker's browser gets PrintShop's state cookie" />
+    <DiagramArrow />
+    <DiagramNode title="3. Swap in the code" sub="attacker's browser" items="visits the callback with Asha's code and the attacker's own state" />
+  </DiagramRow>
+  <DiagramArrow down label="PrintShop redeems it with its real secret" align="end" />
+  <DiagramRow>
+    <DiagramNode title="4. The result" sub="inside PrintShop" items="the attacker's PrintShop session now holds Asha's PhotoDrop tokens" />
+  </DiagramRow>
+</Diagram>
+
+Every check in Part 3 passes. The `state` matches, because the attacker started the flow in their own browser and has their own valid state cookie. The code was issued to PrintShop for PrintShop's redirect URI. PrintShop authenticates with its genuine secret. The authorization server sees a perfectly valid redemption, and the attacker now browses Asha's albums through PrintShop's interface.
+
+The client secret did not help, because the **legitimate client** redeemed the code. What is missing is a link between the code and the **particular sign-in session** it was meant for. That link is what PKCE adds.
+
+## The idea
+
+Make every sign-in carry its own fresh secret, created by the client, that never travels on the front channel:
+
+1. **Before** redirecting, the client creates a random string, the **code verifier**, and keeps it with this one sign-in (in the server-side session for a web app, in memory for a desktop app).
+2. It computes a one-way fingerprint of the verifier, the **code challenge**, and sends **only the challenge** in the authorization request, with the name of the method used.
+3. The authorization server stores the challenge with the code it issues.
+4. At the token endpoint, the client sends the **verifier**.
+5. The server fingerprints the verifier the same way and compares it with the stored challenge. No match, no token.
+
+<Diagram title="PKCE in the flow">
+  <DiagramRow>
+    <DiagramNode title="Client creates" sub="per sign-in" items="verifier: kept secret; challenge = SHA-256 of verifier" />
+    <DiagramArrow label="front channel: challenge only" />
+    <DiagramNode title="Authorization server" sub="at /authorize" items="stores the challenge with the code" />
+  </DiagramRow>
+  <DiagramArrow down label="later" align="start" />
+  <DiagramRow>
+    <DiagramNode title="Client redeems" sub="back channel" items="code plus verifier" />
+    <DiagramArrow label="POST /token" />
+    <DiagramNode title="Authorization server" sub="at /token" items="SHA-256 of verifier equals stored challenge?" />
+  </DiagramRow>
+</Diagram>
+
+Check both attacks against this:
+
+- **Interception**: the malicious app has the code but never saw the verifier, which stayed inside the real app. The challenge it might have seen in the authorize URL cannot be reversed into the verifier, because SHA-256 is a one-way function (the [Cryptography topic](/notes/cryptography/hashing-sha) explains why). Redemption fails.
+- **Injection**: PrintShop redeems the stolen code using the verifier from the **attacker's** session, because that is the session the callback arrived in. That verifier does not match the challenge stored with Asha's code, which came from Asha's session. Redemption fails.
+
+PKCE needs no registration, no pre-shared secret and no extra round trip. It is two extra parameters on the way out and one on the way back.
+
+## The rules, from RFC 7636
+
+| Item | Rule |
+| --- | --- |
+| `code_verifier` | 43 to 128 characters, using only `A` to `Z`, `a` to `z`, `0` to `9`, and the four characters `-`, `.`, `_`, `~` |
+| How to make it | The RFC recommends 32 random bytes from a cryptographic generator, Base64URL-encoded, which gives exactly 43 characters |
+| `code_challenge_method` | `S256` or `plain` |
+| `code_challenge` for `S256` | `BASE64URL(SHA256(ASCII(code_verifier)))` |
+| `code_challenge` for `plain` | The verifier itself |
+| Where each goes | `code_challenge` and `code_challenge_method` in the authorization request; `code_verifier` in the token request |
+
+Read the S256 formula from the inside out:
+
+1. `ASCII(code_verifier)`: take the verifier's **characters** and turn each into its ASCII byte. The verifier is already text, so this is just its bytes.
+2. `SHA256(...)`: hash those bytes, giving 32 bytes.
+3. `BASE64URL(...)`: encode the 32 bytes as Base64URL without padding, giving 43 characters.
+
+## S256 by hand in PowerShell
+
+Appendix B of RFC 7636 contains a worked example. It starts from 32 specific bytes, so you can reproduce every intermediate value and know your code is right before trusting it with real sign-ins.
+
+```powershell
+# The 32 "random" bytes from RFC 7636, Appendix B
+$bytes = [byte[]]@(116,24,223,180,151,153,224,37,79,250,96,125,216,173,187,186,
+                   22,212,37,77,105,214,191,240,91,88,5,88,83,132,141,121)
+
+function ConvertTo-Base64Url([byte[]] $Data) {
+    [Convert]::ToBase64String($Data).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+# Step 1: the verifier is the Base64URL text of those bytes
+$verifier = ConvertTo-Base64Url $bytes
+$verifier
+
+# Step 2: hash the verifier's ASCII characters
+$sha = [Security.Cryptography.SHA256]::Create()
+$hash = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($verifier))
+$hash -join ','
+
+# Step 3: the challenge is the Base64URL text of the hash
+ConvertTo-Base64Url $hash
+```
+
+Run in Windows PowerShell 5.1, it printed:
+
+```text
+dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
+19,211,30,150,26,26,216,236,47,22,177,12,76,152,46,8,118,168,120,173,109,241,68,86,110,225,137,74,203,112,249,195
+E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+```
+
+All three lines match the values printed in the RFC: the verifier, the 32 hash bytes, and the challenge `E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM`.
+
+### The most common mistake
+
+The verifier was made from random bytes, so it is tempting to hash **those bytes** instead of the verifier's text. Doing that with the same example:
+
+```powershell
+ConvertTo-Base64Url ($sha.ComputeHash($bytes))
+# 38v3YOi6zQgk1xkqk6Y5dvSDoBHqZrTh3mmWHxxWvyk
+```
+
+A perfectly plausible 43-character string, and wrong. The server hashes the verifier it receives, which is text, so a client that hashed the raw bytes sends a challenge that can never match, and every redemption fails with `invalid_grant`. The RFC's example exists precisely so you can catch this before it reaches a server.
+
+For real sign-ins, replace the fixed bytes with fresh ones from `[Security.Cryptography.RandomNumberGenerator]`, never from `Get-Random`, which is not designed for secrets.
+
+## S256 in C#
+
+In .NET 10, `SHA256.HashData` and the `Base64Url` class in `System.Buffers.Text` (added in .NET 9) make this short. Create a console project to keep the code from Parts 4 to 7 in one place:
+
+```powershell
+dotnet new console -n OAuthLab
+cd OAuthLab
+```
+
+Add a file `Pkce.cs`:
+
+```csharp
+using System.Buffers.Text;
+using System.Security.Cryptography;
+using System.Text;
+
+public static class Pkce
+{
+    // RFC 7636 section 4.1: 43 to 128 characters from A-Z, a-z, 0-9, "-", ".", "_", "~".
+    public static string CreateVerifier()
+    {
+        byte[] randomBytes = RandomNumberGenerator.GetBytes(32);   // 32 bytes -> 43 characters
+        return Base64Url.EncodeToString(randomBytes);
+    }
+
+    // RFC 7636 section 4.2: BASE64URL(SHA256(ASCII(code_verifier)))
+    public static string CreateS256Challenge(string verifier)
+    {
+        byte[] asciiBytes = Encoding.ASCII.GetBytes(verifier);
+        byte[] hash = SHA256.HashData(asciiBytes);
+        return Base64Url.EncodeToString(hash);
+    }
+
+    // What the authorization server does at the token endpoint (RFC 7636 section 4.6).
+    public static bool Verify(string verifier, string storedChallenge)
+    {
+        byte[] expected = Encoding.ASCII.GetBytes(CreateS256Challenge(verifier));
+        byte[] actual = Encoding.ASCII.GetBytes(storedChallenge);
+        return CryptographicOperations.FixedTimeEquals(expected, actual);
+    }
+}
+```
+
+And replace `Program.cs` with a test against the RFC and two fresh values:
+
+```csharp
+Console.WriteLine(Pkce.CreateS256Challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"));
+
+string verifier = Pkce.CreateVerifier();
+string challenge = Pkce.CreateS256Challenge(verifier);
+Console.WriteLine($"{verifier} ({verifier.Length} characters)");
+Console.WriteLine(challenge);
+Console.WriteLine($"right verifier: {Pkce.Verify(verifier, challenge)}");
+Console.WriteLine($"other verifier: {Pkce.Verify(Pkce.CreateVerifier(), challenge)}");
+```
+
+`dotnet run` printed:
+
+```text
+E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+gQ9ZqnHhB0FneN3chUFkT7KK4wGkY3LAUfhR7ScB_JU (43 characters)
+ExhIqtYmJgSirH7422rMUpElBnTeQ5BPALV3KdsVvwg
+right verifier: True
+other verifier: False
+```
+
+The first line matches the RFC. The rest change on every run, which is the point.
+
+Two details in `Verify` are worth noticing, because they are what an authorization server should do:
+
+- It **recomputes** the challenge from the verifier, rather than trying to reverse the challenge. Reversing is impossible; recomputing is cheap.
+- It compares with `CryptographicOperations.FixedTimeEquals`, which takes the same time whether the first byte differs or the last. An ordinary string comparison stops at the first difference, and in principle the timing can leak how much of a guess was right. For PKCE the practical risk is small (each code works once and expires in minutes), but it is the right habit for comparing any secret.
+
+## The messages, with PKCE
+
+Part 3's authorization request gains two parameters:
+
+```http
+GET /authorize?response_type=code
+    &client_id=printshop-desktop
+    &redirect_uri=http%3A%2F%2F127.0.0.1%3A63115%2Fcallback%2F
+    &scope=albums.read
+    &state=IaCF-IGhYwI6JxnjDiirkg
+    &code_challenge=Bq_JhLVN3RH6PA7UInUkq1kHFU_7Nllinik-OrmSigE
+    &code_challenge_method=S256 HTTP/1.1
+Host: login.photodrop.example
+```
+
+(The client here is a desktop build of PrintShop with a loopback redirect address, the kind of client PKCE was designed for. Part 5 builds the listener that receives it.)
+
+The token request gains one, and, for a public client, has no client authentication at all:
+
+```http
+POST /token HTTP/1.1
+Host: login.photodrop.example
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code
+&code=SplxlOBeZQQYbYS6WxSbIA
+&redirect_uri=http%3A%2F%2F127.0.0.1%3A63115%2Fcallback%2F
+&client_id=printshop-desktop
+&code_verifier=NJFjcpj1ZcShsHWZAfHb2otid2ELg8roKQSn4Myc8NI
+```
+
+(Line breaks added between parameters for reading; on the wire the body is one line.)
+
+### What the server stores and checks
+
+At `/authorize`, alongside the code, the authorization server stores `code_challenge` and `code_challenge_method`. At `/token`, it adds PKCE to the checks from Part 3:
+
+| Situation | Server's answer |
+| --- | --- |
+| Challenge stored, verifier sent, fingerprints match | Continue with the other checks |
+| Challenge stored, verifier sent, no match | `invalid_grant` |
+| Challenge stored, no verifier sent | `invalid_grant`: the code was bound to a verifier |
+| No challenge stored, verifier sent | Refuse (`invalid_grant` or `invalid_request`): see the downgrade attack below |
+| No challenge stored, no verifier, server requires PKCE | The authorization request should already have been refused with `invalid_request` |
+
+RFC 7636, section 4.4.1, says a server that requires PKCE answers an authorization request without a challenge with `error=invalid_request` and a description such as "code challenge required". OAuth 2.1 makes PKCE required for the authorization code flow, so a modern authorization server does exactly that.
+
+## Why not `plain`?
+
+With `plain`, the challenge **is** the verifier. RFC 7636 allows it only for clients that genuinely cannot compute SHA-256, and says that a client able to use `S256` must use it.
+
+The weakness is plain to see: the challenge travels on the front channel. Anyone who can read the authorization request (a log, a browser extension, a malicious app that observes the outgoing URL) learns the verifier directly, and if they also intercept the code, they can redeem it. `plain` still blocks an attacker who sees only the **response**, but S256 blocks one who sees both. In 2026 every platform can compute SHA-256, and RFC 9700 says clients should use a challenge method that does not expose the verifier in the authorization request, adding that S256 is currently the only such method. Entra accepts `plain` for compatibility; that is not a reason to send it.
+
+## The downgrade attack
+
+PKCE only protects a code if the server insists on it consistently. RFC 9700, section 4.8, describes a **PKCE downgrade** against a server that enforces PKCE only when a challenge happens to be present, and a client that relies on PKCE instead of checking `state`:
+
+1. Asha starts a sign-in at PrintShop. PrintShop sends a challenge and waits for the response, holding Asha's verifier.
+2. The attacker starts their **own** sign-in at PrintShop, on their own device, and deletes the `code_challenge` parameter from the authorization request before it reaches the server. That is easy: it is their own browser.
+3. The server, seeing no challenge, issues a code that is not bound to any verifier. It belongs to the attacker's account.
+4. The attacker sends Asha's browser to PrintShop's callback with that code. PrintShop redeems it, sending **Asha's** verifier.
+5. The server sees a code with no stored challenge and does not check the verifier at all. PrintShop now holds tokens for the attacker's account inside Asha's session, so anything Asha saves through PrintShop goes to the attacker. This is the CSRF goal from Part 3, reached by switching PKCE off.
+
+Checking `state` properly would stop it, but RFC 9700 notes that many clients do not, so it puts the duty on the server: if there was no `code_challenge` in the authorization request, a token request containing a `code_verifier` **must be rejected**. A verifier arriving for a code that never had a challenge is the signature of this attack. A server that requires PKCE on every authorization request, as OAuth 2.1 does, has no unprotected path to begin with.
+
+## PKCE for confidential clients too
+
+PKCE was invented for public clients, and some older guidance treated it as optional for confidential ones. Attack 2 shows why that is no longer the advice. A client secret proves **which client** is redeeming a code; it says nothing about **which sign-in session** the code belongs to. PKCE proves the second.
+
+| Document | What it says |
+| --- | --- |
+| RFC 7636 (2015) | Defined for public clients; usable by any client |
+| RFC 9700 (2025) | Public clients **must** use PKCE; for confidential clients it is **recommended**. Clients must prevent code injection, with PKCE or, for OpenID Connect clients, the `nonce` |
+| OAuth 2.1 draft | PKCE required for all clients using the authorization code flow |
+| Microsoft Entra | Recommended for all application types; required for single-page apps |
+
+PrintShop's web server should therefore send a challenge **and** authenticate with its credential. They protect different things, and together they leave a stolen code with no use at all.
+
+## PKCE, state and nonce compared
+
+Three values in the flow look similar: random, generated per sign-in, checked on the way back. They defend different things.
+
+| Value | Sent in | Checked by | Against | Defined in |
+| --- | --- | --- | --- | --- |
+| `state` | Authorization request; returned in the redirect | The client, against its cookie | CSRF: a response the client never asked for | RFC 6749 |
+| `code_challenge` / `code_verifier` | Challenge in the authorization request; verifier at the token endpoint | The authorization server | Stolen codes, injected codes | RFC 7636 |
+| `nonce` | Authorization request; returned inside the ID token | The client, inside the ID token | Replayed or injected ID tokens | OpenID Connect (Part 9) |
+
+RFC 9700 allows a client to rely on PKCE for CSRF protection **if** it has confirmed that the authorization server supports PKCE, because a forged response's code will not match the client's verifier. Many clients keep `state` anyway: it is cheap, it catches the problem earlier (before any token request), and it gives a place to tie the response to the page the user started from.
+
+## How a client knows the server supports PKCE
+
+Authorization server metadata (RFC 8414) has a field for it:
+
+```json
+{
+  "code_challenge_methods_supported": ["S256"]
+}
+```
+
+A client that finds `S256` there knows PKCE is supported. If the field is missing, RFC 8414 says the server does not support PKCE, but real servers are not always complete: [Customer Identity Part 5](/notes/customer-identity/signing-a-person-in) found that Entra's discovery document omits the field even though Entra supports both methods. The MCP specification requires clients to check this field before proceeding, which matters for the [OAuth for MCP Servers](/notes/mcp-oauth/learning-path) topic.
+
+## Try it
+
+Two experiments make PKCE tangible. Both need a real authorization server: Part 12's ToyAuth, or a test Entra tenant using the script from [Customer Identity Part 5](/notes/customer-identity/signing-a-person-in).
+
+1. **Wrong verifier.** Start a sign-in, then before redeeming the code, replace the verifier with a freshly generated one. The server answers `invalid_grant`. You are now in the position of the interceptor in Attack 1.
+2. **Hash the wrong bytes.** Compute the challenge from the raw random bytes instead of the verifier text, as in the "most common mistake" above. Sign-in succeeds, redemption fails, every time.
+
+## Common questions
+
+**Does PKCE replace the client secret?**
+For a public client, PKCE is the only protection, because it has no secret. For a confidential client, no: the secret proves which client is redeeming, PKCE proves which sign-in the code belongs to. Use both.
+
+**Can the code verifier be reused across sign-ins?**
+No. It must be created fresh for each authorization request and discarded afterwards. A reused verifier means an old challenge, seen once in a log, helps an attacker with every later code.
+
+**Why 43 characters, not more?**
+Thirty-two random bytes is 256 bits of entropy, far beyond guessing, and encodes to exactly 43 Base64URL characters, the RFC's minimum length. Longer verifiers are allowed but add nothing useful.
+
+**Is the challenge a secret?**
+No. It travels in the authorization URL, which can be logged. Its safety comes from SHA-256 being one-way: seeing the challenge does not reveal the verifier.
+
+**Where should a web app keep the verifier between the redirect and the callback?**
+On the server, in the user's session, next to the `state` value, or in an encrypted, HttpOnly cookie. It must survive the round trip through the authorization server and be tied to the browser that started the sign-in.
+
+**What error does a mismatched verifier produce?**
+`invalid_grant` from the token endpoint. Entra adds an `AADSTS` code in the description; [Customer Identity Part 5](/notes/customer-identity/signing-a-person-in) lists the ones for PKCE failures.
+
+**Does PKCE stop someone who steals the access token?**
+No. PKCE protects the code until it is redeemed. Once a bearer token exists, whoever holds it can use it. Short lifetimes help, and Part 11 covers sender-constrained tokens, which bind a token to a key the client holds.
+
+## Further reading
+
+- [RFC 7636: Proof Key for Code Exchange by OAuth Public Clients](https://datatracker.ietf.org/doc/html/rfc7636), including Appendix B
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://datatracker.ietf.org/doc/html/rfc9700), sections 2.1.1, 4.5 and 4.8
+- [RFC 8414: OAuth 2.0 Authorization Server Metadata](https://datatracker.ietf.org/doc/html/rfc8414)
+- [The OAuth 2.1 Authorization Framework (Internet-Draft)](https://datatracker.ietf.org/doc/draft-ietf-oauth-v2-1/)
+- [Microsoft identity platform and the OAuth 2.0 authorization code flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow)
+- [Base64Url class (System.Buffers.Text)](https://learn.microsoft.com/en-us/dotnet/api/system.buffers.text.base64url)

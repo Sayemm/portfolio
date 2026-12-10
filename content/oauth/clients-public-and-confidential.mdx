@@ -1,0 +1,410 @@
+---
+title: "Public and confidential clients: who can keep a secret"
+date: 2026-12-10
+status: written
+minutes: 18
+order: 5
+lead: "Whether a client can keep a secret decides how it proves its identity, where its tokens live and which redirect addresses it can use. This part sorts web server apps, single-page apps, desktop and mobile apps and command-line tools into public and confidential clients; builds a working loopback redirect listener in C#; computes client_secret_basic and a private_key_jwt assertion by hand; explains mutual TLS client authentication; and compares secrets, certificates and federated credentials."
+---
+
+Part 4 introduced two kinds of client in passing: PrintShop's web server, which has a secret, and PrintShop's desktop app, which does not. This part makes the distinction precise, because it decides almost everything about how a client is built: how it authenticates at the token endpoint, where its redirect URI points, and where its tokens are kept.
+
+## Two client types
+
+RFC 6749, section 2.1, defines the two types by one capability: **can the client keep a credential confidential?**
+
+| Type | RFC 6749 definition, in short | PhotoDrop example |
+| --- | --- | --- |
+| **Confidential** | Able to keep its credentials secret, for example because it runs on a server that the user cannot access | PrintShop's website, whose code and configuration live on PrintShop's servers |
+| **Public** | Unable to keep credentials secret, for example because it runs on the user's device | PrintShop's desktop app; a single-page app; an AI assistant on Asha's laptop |
+
+The test is not "is the code secret?" but "can **the person using it** read whatever secret it holds?". Asha cannot read files on PrintShop's servers, so PrintShop's website can hold a secret. Asha (or anyone) can download PrintShop's desktop app and pull every string out of it with free tools, so a "secret" compiled into it is public. RFC 8252, the guide to OAuth for native apps, says such statically embedded secrets should not be treated as confidential.
+
+The OAuth 2.1 draft simplifies the definition further: a confidential client is one that **has credentials** registered with the authorization server; a public client has none. The practical meaning is the same.
+
+<NoteToSelf>"Public" does not mean "insecure" or "unauthenticated user". A public client is a perfectly normal, safe client; it simply proves nothing about **itself** at the token endpoint. PKCE (Part 4) protects its codes, and the user still authenticates normally at the authorization server.</NoteToSelf>
+
+## The kinds of client
+
+RFC 6749 describes three client profiles. Practice adds a fourth, the command-line tool, and Microsoft Entra organizes its registrations by **platform**, which line up with them:
+
+| Kind | Where the code runs | Type | Where tokens live | Entra platform |
+| --- | --- | --- | --- | --- |
+| **Web server app** (ASP.NET Core MVC, Razor Pages, Blazor Server) | On the app's server | Confidential | On the server, tied to the user's session cookie | Web |
+| **Single-page app** (JavaScript or Blazor WebAssembly) | In the browser | Public | In the browser | Single-page application |
+| **Desktop and mobile app** | On the user's device | Public | In the operating system's secure storage | Mobile and desktop applications |
+| **Command-line tool** | On the user's machine | Public | In a protected file or the operating system's credential store | Mobile and desktop applications |
+
+### Web server apps
+
+The browser never sees a token. It holds only the web app's own session cookie (as in the [HTTP topic](/notes/http/cookies-and-sessions)); the server maps that session to the tokens it received over the back channel. This is the strongest arrangement, which is why it is often recommended even for apps that look like single-page apps (see below).
+
+### Single-page apps
+
+A **single-page app** (SPA) is a JavaScript application, or Blazor WebAssembly, that runs entirely in the browser and calls APIs directly. The JavaScript itself is the OAuth client: it builds the authorize URL, receives the code, and calls the token endpoint with `fetch`. That is why, unlike in Part 2's DevTools exercise, an SPA's token request **does** appear in the Network tab.
+
+Consequences of running in the browser:
+
+- There is no secret: anyone can read the JavaScript. PKCE is the only protection for the code, and Entra requires it for SPAs.
+- The token endpoint is on a different origin, so it must allow cross-origin requests (the [HTTP topic](/notes/http/same-origin-and-cors) covers CORS). Entra enables that only for redirect URIs registered with the **SPA** platform type.
+- Tokens live where JavaScript can reach them, so a cross-site scripting bug can steal them. Entra limits refresh tokens issued to SPA redirect URIs to a 24-hour lifetime for this reason.
+
+The common alternative is the **backend-for-frontend** pattern: a small server-side component next to the SPA acts as a confidential client and keeps the tokens, and the SPA talks to it with a cookie. The [JWT topic](/notes/jwt/where-the-client-keeps-the-token) covers where clients should keep tokens, including that pattern.
+
+### Desktop and mobile apps
+
+RFC 8252 sets two rules for native apps:
+
+1. **Use an external user agent.** The sign-in must happen in the system browser (or an in-app browser tab the operating system provides), not in an embedded web view the app controls. RFC 8252 says native apps must not use embedded user agents for authorization requests, because an app that controls the web view can read everything Asha types into it, which is the password anti-pattern from Part 1 in a new form. The system browser also already holds Asha's PhotoDrop session, so she may not need to sign in at all.
+2. **Get the redirect back somehow.** A native app has no web server, so it needs a redirect URI that leads back into the app. There are three ways, compared below.
+
+### Command-line tools
+
+A command-line tool is a native app without a window. It can open the system browser and use a loopback redirect, exactly like a desktop app. When there is no browser on the machine at all (a remote server reached over SSH, for instance), the **device authorization grant** in Part 8 is the answer.
+
+## Redirect URIs for native apps
+
+| Option | Example | How the app receives the code | Notes |
+| --- | --- | --- | --- |
+| **Loopback** | `http://127.0.0.1:51603/callback/` | The app listens on a port on the local machine for one request | Desktop and command-line apps. The port is chosen at run time |
+| **Private-use URI scheme** | `com.printshop.app:/callback` | The operating system opens the app registered for that scheme | Mobile and desktop. RFC 8252 requires a scheme based on a domain the app owner controls, written in reverse |
+| **Claimed `https` scheme** | `https://app.printshop.example/callback` | The operating system routes that `https` address to the app (app links on Android, universal links on Apple platforms) | RFC 8252 says native apps should prefer these where possible, because the domain proves ownership |
+
+### Loopback rules
+
+RFC 8252, section 7.3, defines loopback redirects in detail, and they differ from the exact-matching rule in one deliberate way:
+
+- Use the IP literal `127.0.0.1` (or `[::1]` for IPv6). RFC 8252 says using the name `localhost` is not recommended, because it depends on name resolution and firewall configuration.
+- `http` is acceptable: the request never leaves the machine.
+- The authorization server **must allow any port** at request time, because the app picks a free port when it starts.
+
+Microsoft Entra follows the same idea with its own details, from its redirect URI documentation: the port is ignored when matching `localhost` redirect URIs; `127.0.0.1` is preferred over `localhost`; the IPv6 loopback `[::1]` is not currently supported; and an `http` redirect URI with `127.0.0.1` has to be added through the application manifest rather than the portal's text box.
+
+### Hands-on: a loopback listener in C#
+
+Here is a complete loopback sign-in in .NET 10, with nothing but the base library: pick a free port, create the PKCE pair and `state` from Part 4, listen, open the system browser at the authorization endpoint, and wait for exactly one redirect. Add `Loopback.cs` to the OAuthLab project from Part 4 (it uses that part's `Pkce` class):
+
+```csharp
+using System.Buffers.Text;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+
+public static class Loopback
+{
+    public static async Task<string> SignInAsync(string authorizeEndpoint, string clientId, string scope, bool openBrowser)
+    {
+        // 1. Pick a free port on the loopback interface (RFC 8252 section 7.3).
+        var probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        string redirectUri = $"http://127.0.0.1:{port}/callback/";
+
+        // 2. Fresh values for this one sign-in.
+        string verifier = Pkce.CreateVerifier();
+        string challenge = Pkce.CreateS256Challenge(verifier);
+        string state = Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(16));
+
+        // 3. Listen before sending the browser away.
+        using var listener = new HttpListener();
+        listener.Prefixes.Add(redirectUri);
+        listener.Start();
+
+        string authorizeUrl = authorizeEndpoint + "?" + string.Join("&",
+            $"response_type=code",
+            $"client_id={Uri.EscapeDataString(clientId)}",
+            $"redirect_uri={Uri.EscapeDataString(redirectUri)}",
+            $"scope={Uri.EscapeDataString(scope)}",
+            $"state={state}",
+            $"code_challenge={challenge}",
+            $"code_challenge_method=S256");
+        Console.WriteLine(authorizeUrl);
+        if (openBrowser) Process.Start(new ProcessStartInfo(authorizeUrl) { UseShellExecute = true });
+
+        // 4. Wait for exactly one redirect.
+        HttpListenerContext context = await listener.GetContextAsync();
+        string? returnedState = context.Request.QueryString["state"];
+        string? code = context.Request.QueryString["code"];
+        string? error = context.Request.QueryString["error"];
+
+        bool ok = error is null && code is not null && returnedState == state;
+        byte[] page = System.Text.Encoding.UTF8.GetBytes(ok
+            ? "<html><body>Signed in. You can close this tab.</body></html>"
+            : "<html><body>Sign-in failed. You can close this tab.</body></html>");
+        context.Response.ContentType = "text/html; charset=utf-8";
+        await context.Response.OutputStream.WriteAsync(page);
+        context.Response.Close();
+
+        if (error is not null) throw new InvalidOperationException($"Authorization failed: {error}");
+        if (returnedState != state) throw new InvalidOperationException("State mismatch: ignore this response.");
+        return $"code={code} verifier={verifier} redirect_uri={redirectUri}";
+    }
+}
+```
+
+What each step does:
+
+1. **A free port.** Binding a `TcpListener` to port 0 asks the operating system for any free port; the code reads it and releases it. (There is a tiny window in which another program could take that port; real libraries retry if `listener.Start()` fails.)
+2. **Per-sign-in values.** A new verifier, challenge and `state`, exactly as in Part 4.
+3. **Listen first.** `HttpListener` is .NET's built-in HTTP server for simple cases. It must be listening **before** the browser is sent away, or a fast redirect could arrive at a closed port. On Windows it can listen on a `127.0.0.1` address without administrator rights.
+4. **One request.** The listener accepts the redirect, checks `state`, answers the browser with a small page (so Asha is not left staring at an error), and stops. The `using` declaration closes the listener when the method returns.
+
+The method returns the code, the verifier and the exact redirect URI, which are the three values the token request needs (with `grant_type=authorization_code` and the client ID). It stops short of the token request because PhotoDrop is fictional; Part 12 completes it against ToyAuth.
+
+Because `login.photodrop.example` does not exist, this was tested by playing the authorization server's part by hand: running the listener, then sending the redirect it was waiting for with `curl.exe`. First, a genuine response carrying the right `state`:
+
+```text
+https://login.photodrop.example/authorize?response_type=code&client_id=printshop-desktop&redirect_uri=http%3A%2F%2F127.0.0.1%3A51603%2Fcallback%2F&scope=albums.read%20offline_access&state=Zv8wNq4MRTN0YyO7Qz9gLw&code_challenge=W-KDRlZr4sAnBudzBS4XwUQ4TlneAaY7M4mHxUn2-60&code_challenge_method=S256
+code=SplxlOBeZQQYbYS6WxSbIA verifier=TkHp1tmK7Xdb07MUFzdR3tXd3cBtylrc5PVHz1MLwaE redirect_uri=http://127.0.0.1:51603/callback/
+```
+
+Then a forged response with `state=forged`: the browser received "Sign-in failed" and the method threw `State mismatch: ignore this response.`, as it should.
+
+<Callout label="Watch out">Any program on the same machine can send a request to a loopback port. That is exactly why the listener must check `state`, and why PKCE matters: a local program that guesses the port and injects a code gets nowhere, and one that observes the code cannot redeem it without the verifier, which never left this process.</Callout>
+
+## How a confidential client proves who it is
+
+At the token endpoint, a confidential client must **authenticate**: prove that it really is the registered client. RFC 6749 left the method open, and several are now standardized. Each has a name used in registration metadata (`token_endpoint_auth_method`) and in an authorization server's discovery document (`token_endpoint_auth_methods_supported`).
+
+| Method name | What the client sends | Defined in | Secret shared with the server? |
+| --- | --- | --- | --- |
+| `none` | Only `client_id` (a public client) | RFC 7591 | No credential at all |
+| `client_secret_basic` | Client ID and secret in an `Authorization: Basic` header | RFC 6749 section 2.3.1 | Yes |
+| `client_secret_post` | `client_id` and `client_secret` in the form body | RFC 6749 section 2.3.1 | Yes |
+| `client_secret_jwt` | A JWT signed with HMAC using the client secret | OpenID Connect Core section 9 | Yes |
+| `private_key_jwt` | A JWT signed with the client's **private key** | OpenID Connect Core section 9, RFC 7523 | No: the server holds only the public key |
+| `tls_client_auth` | A client certificate in the TLS handshake, issued by a trusted certificate authority | RFC 8705 | No |
+| `self_signed_tls_client_auth` | A self-signed client certificate in the TLS handshake, registered in advance | RFC 8705 | No |
+
+Entra's discovery document, fetched as in Part 2, lists the ones it supports in `token_endpoint_auth_methods_supported`. On 2026-12-10 that list was:
+
+```text
+client_secret_post, private_key_jwt, client_secret_basic, self_signed_tls_client_auth
+```
+
+### `client_secret_basic`, by hand
+
+RFC 6749, section 2.3.1, says the client ID and secret are each encoded with the `application/x-www-form-urlencoded` algorithm, joined with a colon, and the result is Base64-encoded into an HTTP Basic header. The form-encoding step is easy to forget and only matters when the secret contains reserved characters, which is exactly when it causes mysterious `invalid_client` errors. Add `ClientAuth.cs` to OAuthLab:
+
+```csharp
+using System.Buffers.Text;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+public static class ClientAuth
+{
+    // RFC 6749 section 2.3.1: form-encode id and secret, join with a colon, then Base64 (not Base64URL).
+    public static string BasicHeaderValue(string clientId, string clientSecret)
+    {
+        string pair = FormEncode(clientId) + ":" + FormEncode(clientSecret);
+        return "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes(pair));
+    }
+
+    static string FormEncode(string value) => Uri.EscapeDataString(value).Replace("%20", "+");
+
+    // private_key_jwt (OpenID Connect Core section 9, RFC 7523): a short-lived JWT signed with the client's private key.
+    public static string CreateClientAssertion(RSA privateKey, string keyId, string clientId, string tokenEndpoint)
+    {
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var header = new { alg = "RS256", typ = "JWT", kid = keyId };
+        var payload = new
+        {
+            iss = clientId,                 // the client made this assertion
+            sub = clientId,                 // about itself
+            aud = tokenEndpoint,            // only for this authorization server's token endpoint
+            jti = Guid.NewGuid().ToString(),// unique, so it cannot be replayed
+            iat = now,
+            exp = now + 300                 // five minutes
+        };
+        string signingInput = Encode(header) + "." + Encode(payload);
+        byte[] signature = privateKey.SignData(Encoding.ASCII.GetBytes(signingInput),
+            HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        return signingInput + "." + Base64Url.EncodeToString(signature);
+    }
+
+    static string Encode(object value) => Base64Url.EncodeToString(JsonSerializer.SerializeToUtf8Bytes(value));
+}
+```
+
+Replace `Program.cs` with a small menu, so each exercise from here on runs with `dotnet run -- name`:
+
+```csharp
+using System.Buffers.Text;
+using System.Security.Cryptography;
+using System.Text;
+
+switch (args.FirstOrDefault())
+{
+    case "basic":
+        Console.WriteLine(ClientAuth.BasicHeaderValue("printshop-web", "s3cr3t:with/odd chars"));
+        break;
+
+    case "assertion":
+        using (RSA key = RSA.Create(2048))
+        {
+            string assertion = ClientAuth.CreateClientAssertion(
+                key, "printshop-2026-12", "printshop-web", "https://login.photodrop.example/token");
+            string[] parts = assertion.Split('.');
+            Console.WriteLine(Encoding.UTF8.GetString(Base64Url.DecodeFromChars(parts[0])));
+            Console.WriteLine(Encoding.UTF8.GetString(Base64Url.DecodeFromChars(parts[1])));
+
+            // What the authorization server does with the public key it has on file:
+            bool valid = key.VerifyData(Encoding.ASCII.GetBytes(parts[0] + "." + parts[1]),
+                Base64Url.DecodeFromChars(parts[2]), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            Console.WriteLine($"signature valid: {valid}");
+        }
+        break;
+
+    case "loopback":
+        string result = await Loopback.SignInAsync(
+            "https://login.photodrop.example/authorize", "printshop-desktop",
+            "albums.read offline_access", openBrowser: args.Contains("--open"));
+        Console.WriteLine(result);
+        break;
+}
+```
+
+`dotnet run -- basic` printed:
+
+```text
+Basic cHJpbnRzaG9wLXdlYjpzM2NyM3QlM0F3aXRoJTJGb2RkK2NoYXJz
+```
+
+Decode the Base64 (CyberChef's "From Base64" works, as does `[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(...))` in PowerShell) and you get `printshop-web:s3cr3t%3Awith%2Fodd+chars`. The colon inside the secret became `%3A`, so the server can still split the pair at the one real colon.
+
+Not every server form-decodes Basic credentials as the RFC requires, which is a long-standing interoperability problem. Generated secrets usually avoid reserved characters, which sidesteps it, and it is one more reason to prefer the methods below.
+
+### `client_secret_post`
+
+The same two values as form fields in the body, as Part 3's Entra example did:
+
+```http
+POST /token HTTP/1.1
+Host: login.photodrop.example
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code&code=...&redirect_uri=...&client_id=printshop-web&client_secret=...
+```
+
+RFC 6749 calls this "not recommended" and intended for clients that cannot use the Basic header. It is widely supported anyway. Its practical risk is that request bodies are more likely than headers to be logged by careless middleware.
+
+### The problem with shared secrets
+
+Both secret methods share one weakness: the **same secret** exists in two places, the client's configuration and the authorization server's database, and travels on every token request. It can leak from either end, from a configuration file committed to source control, or from a log. It must be rotated by hand before it expires. And anyone who obtains it can be PrintShop.
+
+The remaining methods avoid all of that with **asymmetric keys** (the [Cryptography topic](/notes/cryptography/key-pairs) explains key pairs): the client keeps a private key that never leaves it, and the authorization server stores only the public key. Nothing secret is shared, and nothing secret travels.
+
+### `private_key_jwt`
+
+The client creates a short-lived JWT, called a **client assertion**, signs it with its private key, and sends it instead of a secret. The method is defined in OpenID Connect Core, section 9, using the JWT client authentication profile of RFC 7523:
+
+| Claim | Value | Why |
+| --- | --- | --- |
+| `iss` | The client ID | The client issued this assertion |
+| `sub` | The client ID | It is about the client itself |
+| `aud` | The authorization server's token endpoint URL | So the assertion is useless at any other server |
+| `jti` | A unique ID | So the server can refuse a replayed assertion |
+| `exp` | A few minutes from now | So a captured assertion soon expires |
+| `iat` | Now | When it was made |
+
+`dotnet run -- assertion` printed the decoded header and payload, then checked the signature with the public key, just as the authorization server would:
+
+```text
+{"alg":"RS256","typ":"JWT","kid":"printshop-2026-12"}
+{"iss":"printshop-web","sub":"printshop-web","aud":"https://login.photodrop.example/token","jti":"afd14079-856d-4791-9170-5676da11d762","iat":1796929560,"exp":1796929860}
+signature valid: True
+```
+
+The token request carries the assertion in two parameters with fixed names:
+
+```http
+POST /token HTTP/1.1
+Host: login.photodrop.example
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code
+&code=SplxlOBeZQQYbYS6WxSbIA
+&redirect_uri=https%3A%2F%2Fprintshop.example%2Fsignin%2Fphotodrop%2Fcallback
+&code_verifier=...
+&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer
+&client_assertion=eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InByaW50c2hvcC0yMDI2LTEyIn0...
+```
+
+The server finds the client's registered public key (by `kid`, from a key set the client published or a certificate uploaded at registration), checks the signature, `iss`, `sub`, `aud` and `exp`, and remembers the `jti` until the assertion expires. The checks are the same ones an API runs on an access token, which the [JWT topic](/notes/jwt/validating-a-token) covers in depth.
+
+Microsoft Entra calls this a **certificate credential**: the public key is uploaded to the app registration as a certificate. Its assertion format has three Entra-specific details, from Microsoft's certificate credentials reference: the header should use `alg` `PS256` (RSA with PSS padding rather than the PKCS #1 padding used above) and carry an `x5t#S256` header, the Base64URL SHA-256 thumbprint of the certificate, to say which certificate signed it; and `aud` is Entra's token endpoint for the tenant. Libraries such as MSAL build this assertion for you from a certificate; the code above is what they do inside.
+
+### Mutual TLS
+
+The two RFC 8705 methods move client authentication into the TLS handshake itself. The client presents a **client certificate** when connecting to the token endpoint, and proves possession of its private key as part of TLS (the [Cryptography topic](/notes/cryptography/inside-the-tls-handshake) shows the handshake). `tls_client_auth` trusts certificates issued by a certificate authority and checks a registered subject name; `self_signed_tls_client_auth` accepts a self-signed certificate registered with the client.
+
+Mutual TLS has a second use: the authorization server can bind the access token to the client's certificate, so that a stolen token is useless without the certificate's private key. That is a **sender-constrained** token, covered in Part 11.
+
+## Secrets, certificates and federated credentials
+
+On a platform such as Entra, a confidential client's credential comes in one of three forms:
+
+| Credential | What is stored where | Risk if the client's configuration leaks | Rotation |
+| --- | --- | --- | --- |
+| **Client secret** | The same string in the client's configuration and at the authorization server | Anyone with the string is the client | By hand, before it expires |
+| **Certificate** (`private_key_jwt` or mutual TLS) | Private key with the client, ideally in a key vault or hardware module; public key at the authorization server | Only if the private key itself leaks; the public key is harmless | Upload the new certificate before the old one expires, then switch |
+| **Federated credential** | Nothing secret with the client. The authorization server is configured to trust tokens from another identity provider | Nothing to leak at rest | None for the credential itself |
+
+**Federated credentials** need one more sentence of explanation. Many places where code runs already give that code a short-lived identity token from their own identity provider: GitHub Actions gives each workflow run an OpenID Connect token, Kubernetes gives each workload a service account token, and other clouds do the same. Entra's **workload identity federation** lets an app registration say "trust tokens from this issuer, with this subject". The workload then sends that external token as its `client_assertion`, and Entra issues an access token. No secret or certificate exists anywhere to be stolen or rotated. Inside Azure, **managed identities** take the same idea further, as the [Azure Identity topic](/notes/azure-identity/managed-identity) explains, and its [credentials part](/notes/azure-identity/credentials) compares all three forms from the Azure side.
+
+The preference order follows from the table: federated credentials or managed identities where the platform offers them; certificates where it does not; client secrets only where nothing else is possible, kept in a vault and rotated.
+
+## Choosing, at a glance
+
+| Building | Client type | Authenticates at the token endpoint with | Redirect URI | PKCE |
+| --- | --- | --- | --- | --- |
+| ASP.NET Core web app | Confidential | Certificate or federated credential; secret if nothing else | `https://` on the app's own domain | Yes |
+| SPA | Public | Nothing | `https://` on the SPA's own origin, SPA platform type | Yes, required by Entra |
+| SPA with a backend-for-frontend | Confidential (the backend) | As for a web app | The backend's `https://` address | Yes |
+| Desktop app | Public | Nothing | Loopback, or a private-use or claimed `https` scheme | Yes |
+| Mobile app | Public | Nothing | Claimed `https` scheme, or a private-use scheme | Yes |
+| Command-line tool | Public | Nothing | Loopback; or the device flow (Part 8) | Yes |
+| Background service with no user | Confidential | Certificate, federated credential or managed identity | None | Not applicable: no code (Part 8) |
+
+## Common questions
+
+**Can a desktop app become a confidential client by obfuscating the secret?**
+No. Obfuscation slows a determined person down; it does not stop them. Every copy of the app contains the same secret, so one extraction exposes all of them. Register the app as public and rely on PKCE.
+
+**Is a Blazor WebAssembly app public or confidential?**
+Public. Its code, including any configuration, is downloaded to the browser. Blazor Server and server-rendered ASP.NET Core apps run on the server and can be confidential.
+
+**Why is `localhost` not recommended for loopback redirects when Entra's own examples use it?**
+RFC 8252 prefers `127.0.0.1` because `localhost` relies on name resolution, which can be misconfigured or resolve to the IPv6 address while the app listens on IPv4. Entra accepts both, ignores the port for both, and its documentation also recommends `127.0.0.1`.
+
+**Why must native apps not use an embedded web view?**
+Because the app controls the web view and can read or alter everything in it, including the password Asha types. The system browser is outside the app's control, shows the real address bar, and already holds Asha's session at the authorization server.
+
+**What does `private_key_jwt` add over a client secret?**
+Nothing secret is shared or sent. The authorization server stores only a public key, the assertion expires in minutes and names one token endpoint, and the private key can live in a vault or hardware module that never releases it.
+
+**Does a confidential client still need PKCE?**
+Yes. Client authentication proves which client is redeeming the code; PKCE proves the code belongs to this sign-in session. Part 4's code injection attack defeats client authentication alone.
+
+**What is the difference between `client_secret_basic` and `client_secret_post`?**
+Only where the secret travels: in the `Authorization` header, or in the form body. RFC 6749 recommends the header. Both share the weaknesses of any shared secret.
+
+**Where should a desktop app store its refresh token?**
+In the operating system's protected storage: on Windows, the Data Protection API or the Credential Manager, which encrypt data for the signed-in user. Never in a plain text file beside the app. Part 7 covers refresh tokens.
+
+## Further reading
+
+- [RFC 6749: The OAuth 2.0 Authorization Framework](https://datatracker.ietf.org/doc/html/rfc6749), sections 2 and 2.3
+- [RFC 8252: OAuth 2.0 for Native Apps](https://datatracker.ietf.org/doc/html/rfc8252)
+- [RFC 7523: JWT Profile for OAuth 2.0 Client Authentication and Authorization Grants](https://datatracker.ietf.org/doc/html/rfc7523)
+- [RFC 8705: OAuth 2.0 Mutual-TLS Client Authentication and Certificate-Bound Access Tokens](https://datatracker.ietf.org/doc/html/rfc8705)
+- [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html), section 9 (client authentication)
+- [Public client and confidential client applications (Microsoft Learn)](https://learn.microsoft.com/en-us/entra/identity-platform/msal-client-applications)
+- [Application types for the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/v2-app-types)
+- [Redirect URI (reply URL) best practices and limitations](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url)
+- [Microsoft identity platform certificate credentials](https://learn.microsoft.com/en-us/entra/identity-platform/certificate-credentials)
+- [Workload identity federation](https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation)
+- [HttpListener class](https://learn.microsoft.com/en-us/dotnet/api/system.net.httplistener)

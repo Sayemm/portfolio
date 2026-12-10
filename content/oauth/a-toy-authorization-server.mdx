@@ -1,0 +1,1416 @@
+---
+title: "A toy authorization server: ToyAuth, built from scratch"
+date: 2026-12-10
+status: written
+minutes: 34
+order: 12
+lead: "Every rule in Parts 1 to 11 is a check that some authorization server performs. This part writes those checks: ToyAuth, a deliberately tiny OAuth 2.0 and OpenID Connect server in one ASP.NET Core project, with discovery, a key set, a login and consent page, a token endpoint that insists on PKCE and single-use codes, refresh token rotation, client credentials, UserInfo, introspection and revocation. Then it drives ToyAuth from PowerShell, breaks it on purpose, and signs in to PrintShop through it with ASP.NET Core's own OpenID Connect handler. For learning only, never for production."
+---
+
+<Callout label="Watch out">ToyAuth is a **learning tool**. It has no passwords, keeps everything in memory, makes a new signing key at every start, and leaves out protections a real server needs (the list is at the end of this part). Never deploy it, never put real data behind it, and never copy it into a product. For real systems use a maintained identity provider such as Microsoft Entra (Part 13).</Callout>
+
+Reading about an authorization server teaches the rules. Writing one teaches **why** each rule exists, because every check you leave out turns into an attack you can perform against your own code a minute later. ToyAuth is about 700 lines of C#, comments included, small enough to read in one sitting, and it implements the flows from the earlier parts faithfully enough that ASP.NET Core's production OpenID Connect handler signs in through it without complaint.
+
+The [OAuth for MCP Servers topic](/notes/mcp-oauth/learning-path) extends this same project later, adding dynamic client registration, client ID metadata documents, resource indicator checks and token exchange. Keep your copy.
+
+## What you are building
+
+<Diagram title="ToyAuth and its two clients">
+  <DiagramRow>
+    <DiagramNode title="PowerShell" sub="a public client" items="photodrop-cli, plays the browser too" />
+    <DiagramArrow label="authorize, token" />
+    <DiagramNode title="ToyAuth" sub="https://localhost:7300" items="discovery, jwks, authorize, token, userinfo, introspect, revoke" />
+    <DiagramArrow label="authorize, token" />
+    <DiagramNode title="PrintShop" sub="https://localhost:7310" items="confidential client, AddOpenIdConnect" />
+  </DiagramRow>
+</Diagram>
+
+| Endpoint | Method | Channel | Part that explained it |
+| --- | --- | --- | --- |
+| `/.well-known/oauth-authorization-server` | GET | Back | Part 9 (discovery), RFC 8414 |
+| `/.well-known/openid-configuration` | GET | Back | Part 9 |
+| `/jwks` | GET | Back | JWT Part 5 |
+| `/authorize` | GET, POST | Front (browser) | Parts 3 and 4 |
+| `/token` | POST | Back | Parts 3, 4, 7 and 8 |
+| `/userinfo` | GET | Back | Part 9 |
+| `/introspect` | POST | Back | Part 10 |
+| `/revoke` | POST | Back | Part 10 |
+
+The project has five files:
+
+| File | Contents |
+| --- | --- |
+| `Model.cs` | The registered clients, the two users, and the in-memory stores for codes and refresh tokens |
+| `TokenIssuer.cs` | The RSA key with key ID `toyauth-1`, JWT signing, the JWKS, and a validator for ToyAuth's own access tokens |
+| `Authorize.cs` | Validation of authorization requests, and the login and consent pages |
+| `TokenEndpoint.cs` | Client authentication and the three grants |
+| `Program.cs` | Wiring, discovery, and the endpoints |
+
+## Step 1: the project
+
+```powershell
+dotnet new web -n ToyAuth
+cd ToyAuth
+dotnet dev-certs https --trust
+```
+
+The last command creates and trusts the local development certificate (the [MCP series](/notes/mcp/oauth-for-mcp-servers) explained why every client must trust it). Replace `Properties/launchSettings.json` so the server always runs on one HTTPS address:
+
+```json
+{
+  "profiles": {
+    "https": {
+      "commandName": "Project",
+      "applicationUrl": "https://localhost:7300",
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development"
+      }
+    }
+  }
+}
+```
+
+Delete `appsettings.Development.json`; nothing here needs it. No NuGet packages are needed either: everything comes from .NET 10 and ASP.NET Core.
+
+## Step 2: clients, users and what the server remembers
+
+`Model.cs`:
+
+```csharp
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace ToyAuth;
+
+// A registered application. Public clients have no secret.
+public sealed record Client(
+    string ClientId,
+    string Name,
+    string[] RedirectUris,
+    bool IsPublic,
+    string? SecretHash,
+    string[] AllowedScopes);
+
+public static class Clients
+{
+    public static readonly ConcurrentDictionary<string, Client> All = new()
+    {
+        ["printshop"] = new Client(
+            ClientId: "printshop",
+            Name: "PrintShop",
+            RedirectUris: ["https://localhost:7310/signin-oidc"],
+            IsPublic: false,
+            SecretHash: Secrets.Hash("printshop-demo-secret-change-me"),
+            AllowedScopes: ["openid", "profile", "offline_access", "albums.read", "photos.read"]),
+
+        ["photodrop-cli"] = new Client(
+            ClientId: "photodrop-cli",
+            Name: "PhotoDrop command line",
+            RedirectUris: ["http://127.0.0.1/callback"],   // any port: see Authorize.cs
+            IsPublic: true,
+            SecretHash: null,
+            AllowedScopes: ["openid", "profile", "offline_access",
+                            "albums.read", "albums.write", "photos.read", "photos.write"]),
+
+        ["backup-job"] = new Client(
+            ClientId: "backup-job",
+            Name: "PhotoDrop nightly backup",
+            RedirectUris: [],
+            IsPublic: false,
+            SecretHash: Secrets.Hash("backup-job-demo-secret-change-me"),
+            AllowedScopes: ["albums.read", "photos.read"]),
+
+        ["photodrop-api"] = new Client(
+            ClientId: "photodrop-api",
+            Name: "PhotoDrop API (introspection only)",
+            RedirectUris: [],
+            IsPublic: false,
+            SecretHash: Secrets.Hash("photodrop-api-demo-secret-change-me"),
+            AllowedScopes: []),
+    };
+}
+
+public sealed record User(string Id, string Name, string Role);
+
+public static class Users
+{
+    public static readonly Dictionary<string, User> All = new()
+    {
+        ["user-1042"] = new User("user-1042", "Asha Rahman", "member"),
+        ["user-2077"] = new User("user-2077", "Ben Okafor", "member"),
+    };
+}
+
+// What the server remembers between /authorize and /token.
+public sealed class AuthCode
+{
+    public required string ClientId { get; init; }
+    public required string RedirectUri { get; init; }
+    public required string UserId { get; init; }
+    public required string[] Scopes { get; init; }
+    public required string Resource { get; init; }
+    public required string CodeChallenge { get; init; }
+    public string? Nonce { get; init; }
+    public required DateTimeOffset AuthTime { get; init; }
+    public required DateTimeOffset ExpiresAt { get; init; }
+    public bool Used { get; set; }
+    public string? RefreshFamilyId { get; set; }
+}
+
+public static class AuthCodes
+{
+    public static readonly ConcurrentDictionary<string, AuthCode> All = new();
+}
+
+public sealed class RefreshToken
+{
+    public required string ClientId { get; init; }
+    public required string UserId { get; init; }
+    public required string[] Scopes { get; init; }
+    public required string Resource { get; init; }
+    public required string FamilyId { get; init; }
+    public required DateTimeOffset ExpiresAt { get; init; }
+    public bool Used { get; set; }
+}
+
+// Keyed by the SHA-256 hash of the token, never by the token itself.
+public static class RefreshTokens
+{
+    public static readonly ConcurrentDictionary<string, RefreshToken> All = new();
+
+    public static string Issue(string clientId, string userId, string[] scopes, string resource, string familyId)
+    {
+        string token = Secrets.NewToken();
+        All[Secrets.Hash(token)] = new RefreshToken
+        {
+            ClientId = clientId,
+            UserId = userId,
+            Scopes = scopes,
+            Resource = resource,
+            FamilyId = familyId,
+            ExpiresAt = DateTimeOffset.UtcNow.AddDays(14),
+        };
+        return token;
+    }
+
+    public static RefreshToken? Find(string token) =>
+        All.TryGetValue(Secrets.Hash(token), out var found) ? found : null;
+
+    public static void RevokeFamily(string familyId)
+    {
+        foreach (var (hash, token) in All)
+        {
+            if (token.FamilyId == familyId) All.TryRemove(hash, out _);
+        }
+    }
+}
+
+// Access tokens are JWTs, so revoking one means remembering its jti until it expires.
+public static class RevokedAccessTokens
+{
+    public static readonly ConcurrentDictionary<string, DateTimeOffset> ByJti = new();
+}
+
+public static class Secrets
+{
+    // 32 random bytes, Base64URL: about 256 bits, unguessable.
+    public static string NewToken() =>
+        System.Buffers.Text.Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
+
+    // Client secrets and refresh tokens are long random strings, so one SHA-256 is enough.
+    // Human passwords would need a slow hash instead (Cryptography, hashing passwords).
+    public static string Hash(string value) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+
+    public static bool Verify(string value, string expectedHash) =>
+        CryptographicOperations.FixedTimeEquals(
+            Encoding.ASCII.GetBytes(Hash(value)),
+            Encoding.ASCII.GetBytes(expectedHash));
+}
+```
+
+Four clients cover every kind of caller from the earlier parts:
+
+| Client | Type | Redirect URIs | Used by |
+| --- | --- | --- | --- |
+| `printshop` | Confidential (has a secret) | `https://localhost:7310/signin-oidc` | The PrintShop web app, later in this part (the earlier parts' `printshop-web` on the imaginary `login.photodrop.example`) |
+| `photodrop-cli` | Public (no secret) | `http://127.0.0.1/callback`, any port | The PowerShell script, playing a command-line tool |
+| `backup-job` | Confidential | None | Client credentials (Part 8) |
+| `photodrop-api` | Confidential | None, and no scopes | The API, only to call `/introspect` (Part 10) |
+
+Design decisions worth noticing:
+
+- **Secrets are stored as hashes**, compared in fixed time. Client secrets and refresh tokens are long random strings, so one SHA-256 is enough; human passwords would need the slow hashes from the [Cryptography topic](/notes/cryptography/hashing-passwords).
+- **Refresh tokens are stored under their hash**, never in plain text, so a copy of the store does not hand out working tokens.
+- **An `AuthCode` remembers everything** the token endpoint will need to check: which client and redirect URI it was issued for, the user, the scopes, the PKCE `CodeChallenge`, the OIDC `Nonce`, when the person signed in, when the code expires, and whether it has been `Used`. `Resource` is the audience the access token will get; this part fills it with a default, and the OAuth for MCP topic validates it.
+- **`RefreshFamilyId`** links a code to the chain of refresh tokens it produced, so reuse of either can revoke the whole chain (Part 7, and Part 11's refresh token theft).
+- **`ConcurrentDictionary`** because ASP.NET Core serves requests in parallel.
+
+## Step 3: signing tokens, and the key set
+
+`TokenIssuer.cs`:
+
+```csharp
+using System.Buffers.Text;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+
+namespace ToyAuth;
+
+public sealed class TokenIssuer
+{
+    public const string Issuer = "https://localhost:7300";
+    public const string KeyId = "toyauth-1";
+    public static readonly TimeSpan AccessTokenLifetime = TimeSpan.FromMinutes(10);
+
+    // Keep characters such as + readable in the JSON (the default encoder escapes them).
+    private static readonly JsonSerializerOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    // A new key every time the server starts: tokens from a previous run stop verifying.
+    private readonly RSA _key = RSA.Create(2048);
+
+    public string IssueAccessToken(string subject, string audience, string[] scopes, string clientId)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var payload = new Dictionary<string, object>
+        {
+            ["iss"] = Issuer,
+            ["sub"] = subject,
+            ["aud"] = audience,
+            ["client_id"] = clientId,
+            ["scope"] = string.Join(' ', scopes),
+            ["iat"] = now.ToUnixTimeSeconds(),
+            ["exp"] = now.Add(AccessTokenLifetime).ToUnixTimeSeconds(),
+            ["jti"] = Guid.NewGuid().ToString("N"),
+        };
+        return Sign("at+jwt", payload);
+    }
+
+    public string IssueIdToken(User user, string clientId, string? nonce, DateTimeOffset authTime)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var payload = new Dictionary<string, object>
+        {
+            ["iss"] = Issuer,
+            ["sub"] = user.Id,
+            ["aud"] = clientId,
+            ["iat"] = now.ToUnixTimeSeconds(),
+            ["exp"] = now.AddMinutes(5).ToUnixTimeSeconds(),
+            ["auth_time"] = authTime.ToUnixTimeSeconds(),
+            ["name"] = user.Name,
+        };
+        if (nonce is not null) payload["nonce"] = nonce;
+        return Sign("JWT", payload);
+    }
+
+    public object GetJwks()
+    {
+        RSAParameters publicKey = _key.ExportParameters(includePrivateParameters: false);
+        return new
+        {
+            keys = new[]
+            {
+                new
+                {
+                    kty = "RSA",
+                    use = "sig",
+                    alg = "RS256",
+                    kid = KeyId,
+                    n = Base64Url.EncodeToString(publicKey.Modulus),
+                    e = Base64Url.EncodeToString(publicKey.Exponent),
+                },
+            },
+        };
+    }
+
+    // Used only by ToyAuth's own /userinfo and /introspect endpoints.
+    public JsonElement? ReadValidAccessToken(string token)
+    {
+        string[] parts = token.Split('.');
+        if (parts.Length != 3) return null;
+        try
+        {
+            using var header = JsonDocument.Parse(Base64Url.DecodeFromChars(parts[0]));
+            if (header.RootElement.GetProperty("alg").GetString() != "RS256"
+                || header.RootElement.GetProperty("typ").GetString() != "at+jwt"
+                || header.RootElement.GetProperty("kid").GetString() != KeyId)
+                return null;
+
+            byte[] signature = Base64Url.DecodeFromChars(parts[2]);
+            byte[] signingInput = Encoding.ASCII.GetBytes($"{parts[0]}.{parts[1]}");
+            if (!_key.VerifyData(signingInput, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1))
+                return null;
+
+            using var document = JsonDocument.Parse(Base64Url.DecodeFromChars(parts[1]));
+            JsonElement payload = document.RootElement.Clone();
+            if (payload.GetProperty("iss").GetString() != Issuer) return null;
+            if (payload.GetProperty("exp").GetInt64() < DateTimeOffset.UtcNow.ToUnixTimeSeconds()) return null;
+            if (RevokedAccessTokens.ByJti.ContainsKey(payload.GetProperty("jti").GetString()!)) return null;
+            return payload;
+        }
+        catch (Exception exception) when (exception is FormatException or JsonException or KeyNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    private string Sign(string type, Dictionary<string, object> payload)
+    {
+        var header = new Dictionary<string, object> { ["alg"] = "RS256", ["typ"] = type, ["kid"] = KeyId };
+        string encodedHeader = Base64Url.EncodeToString(JsonSerializer.SerializeToUtf8Bytes(header, Json));
+        string encodedPayload = Base64Url.EncodeToString(JsonSerializer.SerializeToUtf8Bytes(payload, Json));
+        string signingInput = $"{encodedHeader}.{encodedPayload}";
+        byte[] signature = _key.SignData(
+            Encoding.ASCII.GetBytes(signingInput), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        return $"{signingInput}.{Base64Url.EncodeToString(signature)}";
+    }
+}
+```
+
+There is no JWT library here. `Sign` is the construction from the JWT topic: Base64URL of the header, a dot, Base64URL of the payload, then an RS256 signature over those ASCII bytes. `System.Buffers.Text.Base64Url`, built into .NET 9 and later, replaces the hand-written helper from JwtLab.
+
+- **`IssueAccessToken(subject, audience, scopes, clientId)`** produces an RFC 9068 access token (Part 7): header `typ` of `at+jwt`, and the claims `iss`, `sub`, `aud`, `client_id`, `scope`, `iat`, `exp` and `jti`. The `typ` matters: an API that requires `at+jwt` can never be fooled into accepting an ID token, whose `typ` is `JWT`.
+- **`IssueIdToken`** produces the OpenID Connect ID token (Part 9): audience is the **client**, plus `auth_time`, `name` and the `nonce` when one was sent.
+- **`GetJwks`** publishes only the public half of the key, as a JWK with `kid` `toyauth-1` (JWT Part 5).
+- **`ReadValidAccessToken`** is for ToyAuth's own UserInfo and introspection endpoints. It checks the header (`alg`, `typ`, `kid`), the signature, `iss`, `exp` and the revocation list. It does not check `aud`, because ToyAuth is answering about tokens it issued for any audience.
+
+The key is created in memory at startup. Restart ToyAuth and every token it issued before stops verifying, which is convenient for a lab and exactly what a real server must avoid (keys live in a key vault or HSM, and rotate as JWT Part 5 described).
+
+## Step 4: the authorization endpoint
+
+`Authorize.cs`:
+
+```csharp
+using System.Net;
+using Microsoft.AspNetCore.WebUtilities;
+
+namespace ToyAuth;
+
+public sealed record AuthorizeRequest(
+    Client Client,
+    string RedirectUri,
+    string[] Scopes,
+    string? State,
+    string CodeChallenge,
+    string Resource,
+    string? Nonce);
+
+public static class Authorize
+{
+    public const string DefaultResource = "https://api.photodrop.example";
+
+    // The parameters carried from page to page as hidden form fields.
+    static readonly string[] OAuthParameters =
+        ["response_type", "client_id", "redirect_uri", "scope", "state",
+         "code_challenge", "code_challenge_method", "nonce", "resource"];
+
+    static readonly Dictionary<string, string> ScopeDescriptions = new()
+    {
+        ["openid"] = "Know who you are",
+        ["profile"] = "See your name",
+        ["offline_access"] = "Keep access while you are away",
+        ["albums.read"] = "See your albums",
+        ["albums.write"] = "Create and change your albums",
+        ["photos.read"] = "See your photos",
+        ["photos.write"] = "Upload and delete your photos",
+    };
+
+    // Returns either a valid request, or the response to send instead.
+    public static (AuthorizeRequest? Request, IResult? Failure) Validate(IReadOnlyDictionary<string, string> p)
+    {
+        // Problems with client_id or redirect_uri: show an error page, never redirect.
+        if (!p.TryGetValue("client_id", out var clientId) || !Clients.All.TryGetValue(clientId, out var client))
+            return (null, ErrorPage("Unknown client_id."));
+
+        if (!p.TryGetValue("redirect_uri", out var redirectUri) || !IsRegisteredRedirectUri(client, redirectUri))
+            return (null, ErrorPage("This redirect_uri is not registered for this client."));
+
+        // From here on the redirect URI is trusted, so errors go back to the client.
+        string? state = p.GetValueOrDefault("state");
+
+        if (p.GetValueOrDefault("response_type") != "code")
+            return (null, RedirectError(redirectUri, state, "unsupported_response_type", "Only response_type=code."));
+
+        string? challenge = p.GetValueOrDefault("code_challenge");
+        if (string.IsNullOrEmpty(challenge) || p.GetValueOrDefault("code_challenge_method") != "S256")
+            return (null, RedirectError(redirectUri, state, "invalid_request", "PKCE with S256 is required."));
+
+        string[] scopes = (p.GetValueOrDefault("scope") ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (scopes.Length == 0 || scopes.Except(client.AllowedScopes).Any())
+            return (null, RedirectError(redirectUri, state, "invalid_scope", "Scope missing or not allowed."));
+
+        string resource = p.GetValueOrDefault("resource") ?? DefaultResource;
+
+        return (new AuthorizeRequest(client, redirectUri, scopes, state, challenge, resource,
+            p.GetValueOrDefault("nonce")), null);
+    }
+
+    // Exact string match, with one exception from RFC 8252 and RFC 9700: a native app on the
+    // loopback address picks a free port at run time, so the port is ignored for http://127.0.0.1.
+    static bool IsRegisteredRedirectUri(Client client, string redirectUri) =>
+        client.RedirectUris.Any(registered => registered == redirectUri || SameLoopbackIgnoringPort(registered, redirectUri));
+
+    static bool SameLoopbackIgnoringPort(string registered, string requested) =>
+        Uri.TryCreate(registered, UriKind.Absolute, out var r)
+        && Uri.TryCreate(requested, UriKind.Absolute, out var q)
+        && r.Scheme == "http" && q.Scheme == "http"
+        && r.Host is "127.0.0.1" or "[::1]"
+        && r.Host == q.Host
+        && r.PathAndQuery == q.PathAndQuery;
+
+    public static IResult LoginPage(IReadOnlyDictionary<string, string> p) => Html($"""
+        <h1>Sign in to PhotoDrop</h1>
+        <p>ToyAuth has no passwords. Pick a demo user.</p>
+        <form method="post" action="/authorize">
+          {HiddenFields(p)}
+          <input type="hidden" name="step" value="login">
+          <button name="user" value="user-1042">Asha Rahman</button>
+          <button name="user" value="user-2077">Ben Okafor</button>
+        </form>
+        """);
+
+    public static IResult ConsentPage(IReadOnlyDictionary<string, string> p, AuthorizeRequest request, User user)
+    {
+        string items = string.Concat(request.Scopes.Select(scope =>
+            $"<li>{Encode(ScopeDescriptions.GetValueOrDefault(scope, scope))} <code>{Encode(scope)}</code></li>"));
+
+        return Html($"""
+            <h1>{Encode(request.Client.Name)} wants to</h1>
+            <ul>{items}</ul>
+            <p>Signed in as {Encode(user.Name)}.</p>
+            <form method="post" action="/authorize">
+              {HiddenFields(p)}
+              <input type="hidden" name="step" value="consent">
+              <input type="hidden" name="user" value="{Encode(user.Id)}">
+              <button name="decision" value="allow">Allow</button>
+              <button name="decision" value="deny">Deny</button>
+            </form>
+            """);
+    }
+
+    public static IResult RedirectWithCode(AuthorizeRequest request, string code) =>
+        Results.Redirect(QueryHelpers.AddQueryString(request.RedirectUri, new Dictionary<string, string?>
+        {
+            ["code"] = code,
+            ["state"] = request.State,
+            ["iss"] = TokenIssuer.Issuer,
+        }));
+
+    public static IResult RedirectError(string redirectUri, string? state, string error, string description) =>
+        Results.Redirect(QueryHelpers.AddQueryString(redirectUri, new Dictionary<string, string?>
+        {
+            ["error"] = error,
+            ["error_description"] = description,
+            ["state"] = state,
+            ["iss"] = TokenIssuer.Issuer,
+        }));
+
+    public static IResult ErrorPage(string message) =>
+        Html($"<h1>Sign-in error</h1><p>{Encode(message)}</p>", StatusCodes.Status400BadRequest);
+
+    static string HiddenFields(IReadOnlyDictionary<string, string> p) => string.Concat(
+        OAuthParameters.Where(p.ContainsKey).Select(name =>
+            $"""<input type="hidden" name="{name}" value="{Encode(p[name])}">"""));
+
+    static string Encode(string value) => WebUtility.HtmlEncode(value);
+
+    static IResult Html(string body, int status = 200) => Results.Content(
+        $"<!doctype html><html><body style=\"font-family:sans-serif\">{body}</body></html>",
+        "text/html; charset=utf-8", statusCode: status);
+}
+```
+
+`Validate` is the heart of the front channel, and its **order** is the security design:
+
+1. **`client_id`, then `redirect_uri`**, and on failure an **error page, never a redirect**. Until both are known good, the server has no trustworthy address to send anything to; redirecting to an unverified `redirect_uri` would make ToyAuth an open redirector (Part 11).
+2. **Exact matching** of the redirect URI, with the loopback exception from RFC 8252: for `http://127.0.0.1` or `http://[::1]`, the port is ignored, because a native app picks a free port when it starts. The `photodrop-cli` registration has no port at all.
+3. After that, errors go **back to the client** as `error`, `error_description`, `state` and `iss` on the redirect URI, which is how OAuth reports them (RFC 6749 section 4.1.2.1).
+4. **PKCE is mandatory, and only `S256`**. A request without a `code_challenge` is refused, which also closes the downgrade attack from Part 11.
+5. **Every requested scope must be allowed** for this client.
+
+The pages are plain HTML. Two details keep them safe even in a toy: **every value is HTML-encoded** before it is written into the page (the `state` came from the browser and could contain markup), and the OAuth parameters are carried from page to page as hidden fields, which the server **validates again** on every POST, because hidden fields come back from the browser and can be edited.
+
+Successful and failed redirects both include **`iss`**, the RFC 9207 mix-up defence from Part 11, and discovery advertises it.
+
+## Step 5: the token endpoint
+
+`TokenEndpoint.cs`:
+
+```csharp
+using System.Buffers.Text;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace ToyAuth;
+
+public static class TokenEndpoint
+{
+    public static async Task<IResult> Handle(HttpRequest request, TokenIssuer issuer)
+    {
+        // Token responses must never be cached (RFC 6749, section 5.1).
+        request.HttpContext.Response.Headers.CacheControl = "no-store";
+
+        if (!request.HasFormContentType)
+            return Error("invalid_request", "Send application/x-www-form-urlencoded.");
+
+        IFormCollection form = await request.ReadFormAsync();
+        Client? client = AuthenticateClient(request, form);
+        if (client is null)
+            return Error("invalid_client", "Unknown client or wrong secret.", StatusCodes.Status401Unauthorized);
+
+        return form["grant_type"].ToString() switch
+        {
+            "authorization_code" => RedeemCode(client, form, issuer),
+            "refresh_token" => Refresh(client, form, issuer),
+            "client_credentials" => ClientCredentials(client, form, issuer),
+            _ => Error("unsupported_grant_type", "Use authorization_code, refresh_token or client_credentials."),
+        };
+    }
+
+    // client_secret_basic (Authorization header), client_secret_post (form fields), or none (public clients).
+    public static Client? AuthenticateClient(HttpRequest request, IFormCollection form)
+    {
+        string? clientId = form["client_id"];
+        string? secret = form["client_secret"];
+
+        string? authorization = request.Headers.Authorization;
+        if (authorization is not null && authorization.StartsWith("Basic ", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                string decoded = Encoding.UTF8.GetString(Convert.FromBase64String(authorization["Basic ".Length..]));
+                string[] pair = decoded.Split(':', 2);
+                clientId = WebUtility.UrlDecode(pair[0]);
+                secret = pair.Length == 2 ? WebUtility.UrlDecode(pair[1]) : null;
+            }
+            catch (FormatException)
+            {
+                return null;
+            }
+        }
+
+        if (string.IsNullOrEmpty(clientId) || !Clients.All.TryGetValue(clientId, out var client))
+            return null;
+
+        if (client.IsPublic)
+            return string.IsNullOrEmpty(secret) ? client : null;
+
+        return secret is not null && Secrets.Verify(secret, client.SecretHash!) ? client : null;
+    }
+
+    static IResult RedeemCode(Client client, IFormCollection form, TokenIssuer issuer)
+    {
+        if (!AuthCodes.All.TryGetValue(form["code"].ToString(), out var authCode))
+            return Error("invalid_grant", "Unknown code.");
+
+        lock (authCode)
+        {
+            if (authCode.Used)
+            {
+                // A second use means the code leaked. Revoke what the first use produced.
+                if (authCode.RefreshFamilyId is not null) RefreshTokens.RevokeFamily(authCode.RefreshFamilyId);
+                return Error("invalid_grant", "Code already used.");
+            }
+            authCode.Used = true;
+        }
+
+        if (authCode.ClientId != client.ClientId)
+            return Error("invalid_grant", "Code was issued to another client.");
+        if (authCode.ExpiresAt < DateTimeOffset.UtcNow)
+            return Error("invalid_grant", "Code expired.");
+        // OAuth 2.0 requires redirect_uri here; OAuth 2.1 drops it because PKCE binds the code.
+        // Accept both styles: if it is sent, it must match.
+        if (form.ContainsKey("redirect_uri") && form["redirect_uri"] != authCode.RedirectUri)
+            return Error("invalid_grant", "redirect_uri does not match the authorization request.");
+
+        // PKCE: hash the verifier and compare it with the challenge stored at /authorize.
+        string verifier = form["code_verifier"].ToString();
+        if (verifier.Length is < 43 or > 128)
+            return Error("invalid_grant", "code_verifier missing or the wrong length.");
+        string computed = Base64Url.EncodeToString(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
+        if (!CryptographicOperations.FixedTimeEquals(
+                Encoding.ASCII.GetBytes(computed), Encoding.ASCII.GetBytes(authCode.CodeChallenge)))
+            return Error("invalid_grant", "PKCE verification failed.");
+
+        authCode.RefreshFamilyId = Guid.NewGuid().ToString("N");
+        return Tokens(issuer, client, authCode.UserId, authCode.Scopes, authCode.Resource,
+            authCode.Nonce, authCode.AuthTime, authCode.RefreshFamilyId);
+    }
+
+    static IResult Refresh(Client client, IFormCollection form, TokenIssuer issuer)
+    {
+        RefreshToken? old = RefreshTokens.Find(form["refresh_token"].ToString());
+        if (old is null || old.ClientId != client.ClientId)
+            return Error("invalid_grant", "Unknown refresh token.");
+
+        lock (old)
+        {
+            if (old.Used)
+            {
+                // Rotation: each refresh token works once. Reuse means theft, so end the whole family.
+                RefreshTokens.RevokeFamily(old.FamilyId);
+                return Error("invalid_grant", "Refresh token reused. All tokens in this family are revoked.");
+            }
+            old.Used = true;
+        }
+
+        if (old.ExpiresAt < DateTimeOffset.UtcNow)
+            return Error("invalid_grant", "Refresh token expired.");
+
+        return Tokens(issuer, client, old.UserId, old.Scopes, old.Resource,
+            nonce: null, authTime: null, old.FamilyId);
+    }
+
+    static IResult ClientCredentials(Client client, IFormCollection form, TokenIssuer issuer)
+    {
+        if (client.IsPublic)
+            return Error("unauthorized_client", "Public clients cannot use client_credentials.");
+
+        string[] scopes = form["scope"].ToString().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (scopes.Length == 0 || scopes.Except(client.AllowedScopes).Any() || scopes.Contains("openid"))
+            return Error("invalid_scope", "Scope missing or not allowed.");
+
+        string resource = form["resource"].FirstOrDefault() ?? Authorize.DefaultResource;
+
+        // No user: the client is the subject. No refresh token: it can simply ask again.
+        return Results.Json(new Dictionary<string, object>
+        {
+            ["access_token"] = issuer.IssueAccessToken(client.ClientId, resource, scopes, client.ClientId),
+            ["token_type"] = "Bearer",
+            ["expires_in"] = (int)TokenIssuer.AccessTokenLifetime.TotalSeconds,
+            ["scope"] = string.Join(' ', scopes),
+        });
+    }
+
+    static IResult Tokens(TokenIssuer issuer, Client client, string userId, string[] scopes, string resource,
+        string? nonce, DateTimeOffset? authTime, string familyId)
+    {
+        var response = new Dictionary<string, object>
+        {
+            ["access_token"] = issuer.IssueAccessToken(userId, resource, scopes, client.ClientId),
+            ["token_type"] = "Bearer",
+            ["expires_in"] = (int)TokenIssuer.AccessTokenLifetime.TotalSeconds,
+            ["scope"] = string.Join(' ', scopes),
+        };
+
+        // An ID token describes a sign-in, so only the code exchange returns one.
+        if (scopes.Contains("openid") && authTime is not null)
+            response["id_token"] = issuer.IssueIdToken(Users.All[userId], client.ClientId, nonce, authTime.Value);
+
+        if (scopes.Contains("offline_access"))
+            response["refresh_token"] = RefreshTokens.Issue(client.ClientId, userId, scopes, resource, familyId);
+
+        return Results.Json(response);
+    }
+
+    public static IResult Error(string error, string description, int status = StatusCodes.Status400BadRequest) =>
+        Results.Json(new Dictionary<string, string>
+        {
+            ["error"] = error,
+            ["error_description"] = description,
+        }, statusCode: status);
+}
+```
+
+**Client authentication** comes first, for every grant. ToyAuth accepts `client_secret_basic` (the `Authorization: Basic` header, with the ID and secret form-decoded as RFC 6749 section 2.3.1 requires), `client_secret_post` (the same values as form fields) and, for public clients, just a `client_id` with no secret. A public client that sends a secret, or a confidential client without one, is refused (Part 5).
+
+**Redeeming a code** performs every check from Parts 3 and 4, in an order chosen so failures are safe:
+
+| Check | Why | Error |
+| --- | --- | --- |
+| The code exists | Obviously | `invalid_grant` |
+| Not used before; mark it used **inside a lock** | Single use (RFC 9700). The lock stops two parallel requests both seeing "unused" | `invalid_grant`, and the refresh tokens from the first use are revoked |
+| Issued to this client | A code stolen from PrintShop cannot be redeemed by another client | `invalid_grant` |
+| Not expired (2 minutes) | Codes must be short-lived | `invalid_grant` |
+| `redirect_uri` matches, if sent | OAuth 2.0 requires it, OAuth 2.1 drops it because PKCE binds the code (Part 11); ToyAuth accepts both | `invalid_grant` |
+| PKCE: `BASE64URL(SHA256(code_verifier))` equals the stored challenge, compared in fixed time | Only the client that started the flow knows the verifier (Part 4) | `invalid_grant` |
+
+The code is marked used **before** the other checks, so a failed attempt still burns it. That is deliberate: an attacker gets one try per stolen code, not one try per guess.
+
+**Refreshing** implements rotation with reuse detection (Part 7): each refresh token works once and returns a new one in the same family; presenting a used one revokes the whole family, because the server cannot tell whether the legitimate client or a thief is presenting it. A refresh returns no new ID token, since no new sign-in happened.
+
+**Client credentials** is refused for public clients, rejects `openid` (there is no person to describe), and issues a token whose `sub` is the client (Part 8), with no refresh token.
+
+`Cache-Control: no-store` on every response follows RFC 6749 section 5.1: token responses must never be cached by a browser or proxy.
+
+## Step 6: wiring, discovery and the remaining endpoints
+
+`Program.cs`:
+
+```csharp
+// ToyAuth: a deliberately tiny OAuth 2.0 / OpenID Connect authorization server.
+// FOR LEARNING ONLY. Never deploy it, never point a real application at it.
+using System.Text.Json;
+using ToyAuth;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddSingleton<TokenIssuer>();
+var app = builder.Build();
+
+const string Issuer = TokenIssuer.Issuer;
+
+// ---- Discovery and keys ------------------------------------------------------
+var metadata = new
+{
+    issuer = Issuer,
+    authorization_endpoint = $"{Issuer}/authorize",
+    token_endpoint = $"{Issuer}/token",
+    jwks_uri = $"{Issuer}/jwks",
+    userinfo_endpoint = $"{Issuer}/userinfo",
+    introspection_endpoint = $"{Issuer}/introspect",
+    revocation_endpoint = $"{Issuer}/revoke",
+    response_types_supported = new[] { "code" },
+    response_modes_supported = new[] { "query" },
+    grant_types_supported = new[] { "authorization_code", "refresh_token", "client_credentials" },
+    code_challenge_methods_supported = new[] { "S256" },
+    token_endpoint_auth_methods_supported = new[] { "client_secret_basic", "client_secret_post", "none" },
+    scopes_supported = new[] { "openid", "profile", "offline_access",
+                               "albums.read", "albums.write", "photos.read", "photos.write" },
+    subject_types_supported = new[] { "public" },
+    id_token_signing_alg_values_supported = new[] { "RS256" },
+    authorization_response_iss_parameter_supported = true,
+};
+
+app.MapGet("/.well-known/oauth-authorization-server", () => metadata);
+app.MapGet("/.well-known/openid-configuration", () => metadata);
+app.MapGet("/jwks", (TokenIssuer issuer) => issuer.GetJwks());
+
+// ---- Authorization endpoint: front channel, a browser is talking ----------------
+app.MapGet("/authorize", (HttpRequest request) =>
+{
+    var p = request.Query.ToDictionary(q => q.Key, q => q.Value.ToString());
+    var (authorizeRequest, failure) = Authorize.Validate(p);
+    return authorizeRequest is null ? failure! : Authorize.LoginPage(p);
+});
+
+app.MapPost("/authorize", async (HttpRequest request) =>
+{
+    var form = await request.ReadFormAsync();
+    var p = form.ToDictionary(f => f.Key, f => f.Value.ToString());
+
+    // Hidden fields come back from the browser, so everything is validated again.
+    var (authorizeRequest, failure) = Authorize.Validate(p);
+    if (authorizeRequest is null) return failure!;
+
+    // A toy shortcut: a real server keeps the signed-in user in its own session cookie.
+    if (!Users.All.TryGetValue(p.GetValueOrDefault("user") ?? "", out var user))
+        return Authorize.ErrorPage("Unknown user.");
+
+    if (p.GetValueOrDefault("step") == "login")
+        return Authorize.ConsentPage(p, authorizeRequest, user);
+
+    if (p.GetValueOrDefault("decision") != "allow")
+        return Authorize.RedirectError(authorizeRequest.RedirectUri, authorizeRequest.State,
+            "access_denied", "The user said no.");
+
+    string code = Secrets.NewToken();
+    AuthCodes.All[code] = new AuthCode
+    {
+        ClientId = authorizeRequest.Client.ClientId,
+        RedirectUri = authorizeRequest.RedirectUri,
+        UserId = user.Id,
+        Scopes = authorizeRequest.Scopes,
+        Resource = authorizeRequest.Resource,
+        CodeChallenge = authorizeRequest.CodeChallenge,
+        Nonce = authorizeRequest.Nonce,
+        AuthTime = DateTimeOffset.UtcNow,
+        ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(2),
+    };
+    return Authorize.RedirectWithCode(authorizeRequest, code);
+});
+
+// ---- Token endpoint: back channel, the client is talking ------------------------
+app.MapPost("/token", TokenEndpoint.Handle);
+
+// ---- OpenID Connect UserInfo (Part 9) -------------------------------------------
+app.MapGet("/userinfo", (HttpRequest request, TokenIssuer issuer) =>
+{
+    string? authorization = request.Headers.Authorization;
+    JsonElement? token = authorization?.StartsWith("Bearer ") == true
+        ? issuer.ReadValidAccessToken(authorization["Bearer ".Length..])
+        : null;
+    if (token is null || !token.Value.GetProperty("scope").GetString()!.Split(' ').Contains("openid"))
+        return Results.Json(new { error = "invalid_token" }, statusCode: StatusCodes.Status401Unauthorized);
+
+    var user = Users.All[token.Value.GetProperty("sub").GetString()!];
+    return Results.Json(new { sub = user.Id, name = user.Name });
+});
+
+// ---- Introspection, RFC 7662 (Part 10) ------------------------------------------
+app.MapPost("/introspect", async (HttpRequest request, TokenIssuer issuer) =>
+{
+    var form = await request.ReadFormAsync();
+    var caller = TokenEndpoint.AuthenticateClient(request, form);
+    if (caller is null || caller.IsPublic)
+        return TokenEndpoint.Error("invalid_client", "Authenticate to introspect.", StatusCodes.Status401Unauthorized);
+
+    string token = form["token"].ToString();
+    if (issuer.ReadValidAccessToken(token) is JsonElement claims)
+    {
+        return Results.Json(new
+        {
+            active = true,
+            token_type = "access_token",
+            scope = claims.GetProperty("scope").GetString(),
+            client_id = claims.GetProperty("client_id").GetString(),
+            sub = claims.GetProperty("sub").GetString(),
+            aud = claims.GetProperty("aud").GetString(),
+            iss = claims.GetProperty("iss").GetString(),
+            exp = claims.GetProperty("exp").GetInt64(),
+            iat = claims.GetProperty("iat").GetInt64(),
+            jti = claims.GetProperty("jti").GetString(),
+        });
+    }
+
+    if (RefreshTokens.Find(token) is { Used: false } refresh && refresh.ExpiresAt > DateTimeOffset.UtcNow)
+    {
+        return Results.Json(new
+        {
+            active = true,
+            token_type = "refresh_token",
+            scope = string.Join(' ', refresh.Scopes),
+            client_id = refresh.ClientId,
+            sub = refresh.UserId,
+            exp = refresh.ExpiresAt.ToUnixTimeSeconds(),
+        });
+    }
+
+    // Unknown, expired, revoked or malformed: all look the same from outside.
+    return Results.Json(new { active = false });
+});
+
+// ---- Revocation, RFC 7009 (Part 10) ---------------------------------------------
+app.MapPost("/revoke", async (HttpRequest request, TokenIssuer issuer) =>
+{
+    var form = await request.ReadFormAsync();
+    var client = TokenEndpoint.AuthenticateClient(request, form);
+    if (client is null)
+        return TokenEndpoint.Error("invalid_client", "Unknown client or wrong secret.", StatusCodes.Status401Unauthorized);
+
+    string token = form["token"].ToString();
+
+    if (RefreshTokens.Find(token) is { } refresh && refresh.ClientId == client.ClientId)
+        RefreshTokens.RevokeFamily(refresh.FamilyId);
+    else if (issuer.ReadValidAccessToken(token) is JsonElement claims
+             && claims.GetProperty("client_id").GetString() == client.ClientId)
+        RevokedAccessTokens.ByJti[claims.GetProperty("jti").GetString()!] =
+            DateTimeOffset.FromUnixTimeSeconds(claims.GetProperty("exp").GetInt64());
+
+    // 200 whether or not the token existed, so the endpoint cannot be used to probe for tokens.
+    return Results.Ok();
+});
+
+app.Run();
+```
+
+- **Discovery** returns one document at both well-known addresses. Each field is something a client can rely on: only `response_type=code`, only `S256`, the three grants, the three client authentication methods, and `authorization_response_iss_parameter_supported`.
+- **`/authorize`** reads the query string on GET and the form on POST through `HttpRequest`, rather than parameter binding, so ASP.NET Core does not demand an antiforgery token for the form. A real server would keep the signed-in user in a session cookie and protect the consent POST against CSRF; ToyAuth carries the user in a hidden field, which is the toy shortcut the comment admits.
+- **`/userinfo`** accepts an access token whose `scope` includes `openid`, and returns `sub` and `name` (Part 9).
+- **`/introspect`** requires an authenticated confidential client, answers with RFC 7662 fields for live access and refresh tokens, and `{"active": false}` for everything else (Part 10).
+- **`/revoke`** revokes a refresh token's whole family, or records an access token's `jti` until it expires, and always answers 200 (RFC 7009).
+
+Run it:
+
+```powershell
+dotnet run
+```
+
+```text
+info: Microsoft.Hosting.Lifetime[14]
+      Now listening on: https://localhost:7300
+```
+
+In a second PowerShell window, check discovery and the key set:
+
+```powershell
+curl.exe -s https://localhost:7300/.well-known/openid-configuration
+curl.exe -s https://localhost:7300/jwks
+```
+
+The first returns the metadata document; the second a single RSA key with `"kid":"toyauth-1"`, `"alg":"RS256"`, and Base64URL values for `n` and `e`.
+
+## Step 7: drive it from PowerShell
+
+PowerShell can play both the command-line client **and** the browser, because ToyAuth's pages are plain HTML forms. Two script files keep the experiments short. Both run in Windows PowerShell 5.1 and PowerShell 7, and use the `curl.exe` that ships with Windows for the browser steps, because its `-w '%{redirect_url}'` option prints a redirect's `Location` without following it.
+
+`toyauth-helpers.ps1`, the shared functions:
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$auth = 'https://localhost:7300'
+$meta = Invoke-RestMethod "$auth/.well-known/openid-configuration"
+
+# Base64URL without padding, both ways (Cryptography, Part 1).
+function ConvertTo-Base64Url([byte[]] $bytes) {
+    [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+function ConvertFrom-Base64UrlToBytes([string] $text) {
+    $text = $text.Replace('-', '+').Replace('_', '/')
+    switch ($text.Length % 4) { 2 { $text += '==' } 3 { $text += '=' } }
+    [Convert]::FromBase64String($text)
+}
+function ConvertFrom-Base64Url([string] $text) {
+    [Text.Encoding]::UTF8.GetString((ConvertFrom-Base64UrlToBytes $text))
+}
+
+# 32 random bytes, Base64URL: 43 characters.
+function New-RandomString {
+    $bytes = New-Object byte[] 32
+    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    ConvertTo-Base64Url $bytes
+}
+
+# The PKCE challenge for a verifier: Base64URL(SHA-256(verifier)), as in Part 4.
+function Get-CodeChallenge([string] $verifier) {
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    ConvertTo-Base64Url $sha256.ComputeHash([Text.Encoding]::ASCII.GetBytes($verifier))
+}
+
+# Check a JWT's RS256 signature with the public key from /jwks, the way an API would.
+function Test-JwtSignature([string] $jwt) {
+    $parts = $jwt.Split('.')
+    $kid = (ConvertFrom-Base64Url $parts[0] | ConvertFrom-Json).kid
+    $jwk = (Invoke-RestMethod $meta.jwks_uri).keys | Where-Object { $_.kid -eq $kid }
+    $rsaParameters = New-Object Security.Cryptography.RSAParameters
+    $rsaParameters.Modulus  = ConvertFrom-Base64UrlToBytes $jwk.n
+    $rsaParameters.Exponent = ConvertFrom-Base64UrlToBytes $jwk.e
+    $rsa = [Security.Cryptography.RSA]::Create()
+    $rsa.ImportParameters($rsaParameters)
+    $rsa.VerifyData([Text.Encoding]::ASCII.GetBytes("$($parts[0]).$($parts[1])"),
+        (ConvertFrom-Base64UrlToBytes $parts[2]),
+        [Security.Cryptography.HashAlgorithmName]::SHA256,
+        [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+}
+```
+
+`sign-in.ps1`, one complete trip through the front channel:
+
+```powershell
+param([string] $User = 'user-1042', [string] $Decision = 'allow')
+
+# Fresh secrets for this one sign-in (Parts 3, 4 and 9).
+$verifier = New-RandomString
+$state    = New-RandomString
+$nonce    = New-RandomString
+
+$clientId    = 'photodrop-cli'
+$redirectUri = 'http://127.0.0.1:7399/callback'
+$authorizeFields = @(
+    '--data-urlencode', 'response_type=code',
+    '--data-urlencode', "client_id=$clientId",
+    '--data-urlencode', "redirect_uri=$redirectUri",
+    '--data-urlencode', 'scope=openid profile offline_access albums.read',
+    '--data-urlencode', "state=$state",
+    '--data-urlencode', "nonce=$nonce",
+    '--data-urlencode', "code_challenge=$(Get-CodeChallenge $verifier)",
+    '--data-urlencode', 'code_challenge_method=S256'
+)
+
+# Play the browser: GET the login page, "click" a user, then "click" Allow or Deny.
+curl.exe -s -G "$auth/authorize" @authorizeFields | Select-String -Pattern '<h1>.*?</h1>' | ForEach-Object { $_.Matches.Value }
+curl.exe -s "$auth/authorize" @authorizeFields -d step=login -d user=$User |
+    Select-String -Pattern '<h1>.*?</h1>|<li>.*?</li>' -AllMatches | ForEach-Object { $_.Matches.Value }
+$location = curl.exe -s -o NUL -w '%{redirect_url}' "$auth/authorize" @authorizeFields `
+    -d step=consent -d user=$User -d decision=$Decision
+"Redirected to: $location"
+
+# Back at the client: parse the query string, check state and iss.
+$query = @{}
+foreach ($pair in ([Uri]$location).Query.TrimStart('?').Split('&')) {
+    $name, $value = $pair.Split('=', 2)
+    $query[$name] = [Uri]::UnescapeDataString($value)
+}
+if ($query.state -ne $state)      { throw 'state does not match: possible CSRF' }
+if ($query.iss -ne $meta.issuer)  { throw 'iss does not match: possible mix-up' }
+if ($query.error)                 { throw "Authorization failed: $($query.error) $($query.error_description)" }
+$code = $query.code
+```
+
+Dot-source both, so their variables stay in your session:
+
+```powershell
+. .\toyauth-helpers.ps1
+. .\sign-in.ps1
+```
+
+```text
+<h1>Sign in to PhotoDrop</h1>
+<h1>PhotoDrop command line wants to</h1>
+<li>Know who you are <code>openid</code></li>
+<li>See your name <code>profile</code></li>
+<li>Keep access while you are away <code>offline_access</code></li>
+<li>See your albums <code>albums.read</code></li>
+Redirected to: http://127.0.0.1:7399/callback?code=NYI8hpzPhysbBKAJQ6wGcNvO_ogn-eofKIW0g39fWm8&state=FSQDDbIHB_zXgvACtk9nARpSetS1PlewnUJMQf6VBDs&iss=https%3A%2F%2Flocalhost%3A7300
+```
+
+That is the whole front channel from Part 3: the login page, the consent page listing the four scopes, and the redirect carrying `code`, `state` and `iss`. Nothing listens on port 7399; the script reads the address instead of following it. Now the back channel:
+
+```powershell
+$tokens = Invoke-RestMethod -Method Post -Uri $meta.token_endpoint -Body @{
+    grant_type    = 'authorization_code'
+    client_id     = $clientId
+    code          = $code
+    redirect_uri  = $redirectUri
+    code_verifier = $verifier
+}
+$tokens | Format-List token_type, expires_in, scope
+ConvertFrom-Base64Url $tokens.access_token.Split('.')[0]
+ConvertFrom-Base64Url $tokens.access_token.Split('.')[1]
+$idClaims = ConvertFrom-Base64Url $tokens.id_token.Split('.')[1] | ConvertFrom-Json
+$idClaims | Format-List
+if ($idClaims.nonce -ne $nonce) { throw 'nonce does not match' }
+Test-JwtSignature $tokens.access_token
+```
+
+```text
+token_type : Bearer
+expires_in : 600
+scope      : openid profile offline_access albums.read
+
+{"alg":"RS256","typ":"at+jwt","kid":"toyauth-1"}
+{"iss":"https://localhost:7300","sub":"user-1042","aud":"https://api.photodrop.example","client_id":"photodrop-cli","scope":"openid profile offline_access albums.read","iat":1796930222,"exp":1796930822,"jti":"d9eb229ded8f4f06ac95634b5f1a2fb3"}
+
+iss       : https://localhost:7300
+sub       : user-1042
+aud       : photodrop-cli
+iat       : 1796930222
+exp       : 1796930522
+auth_time : 1796930222
+name      : Asha Rahman
+nonce     : TUjOkLTi0ykdxcn6qGjSG0hRfAX2be9ZM6UYhjOSawg
+
+True
+```
+
+Read the two payloads side by side. The access token's audience is the **API** (`https://api.photodrop.example`) and it names the client; the ID token's audience is the **client** (`photodrop-cli`) and it carries the `nonce` the script invented. `True` is the RS256 signature, verified by hand with the public key from `/jwks`, exactly as an API would.
+
+You can also point Part 9's `IdTokenCheck` program at it: `dotnet run -- https://localhost:7300 photodrop-cli $tokens.id_token $nonce` prints the claims, the same command with `printshop` as the client ID fails with `IDX10214: Audience validation failed`, and a wrong nonce fails with `Rejected: nonce does not match.`.
+
+## Step 8: break it on purpose
+
+Each experiment below attacks one check. The outputs shown are what ToyAuth returned.
+
+**Replay the code.** Send the same code again, as an attacker who copied it from a log would:
+
+```powershell
+curl.exe -s $meta.token_endpoint -d grant_type=authorization_code -d client_id=$clientId -d code=$code -d code_verifier=$verifier
+curl.exe -s $meta.token_endpoint -d grant_type=refresh_token -d client_id=$clientId -d refresh_token=$($tokens.refresh_token)
+```
+
+```text
+{"error":"invalid_grant","error_description":"Code already used."}
+{"error":"invalid_grant","error_description":"Unknown refresh token."}
+```
+
+The replay fails, and it also **killed the refresh token** issued by the first, legitimate exchange: a reused code means it leaked, so everything it produced is suspect. (This second request also shows `redirect_uri` being optional at the token endpoint, the OAuth 2.1 style.)
+
+**A stolen code without the verifier.** Get a fresh code (as Ben this time) and redeem it with a verifier the attacker made up, then with the right one:
+
+```powershell
+. .\sign-in.ps1 -User user-2077 | Out-Null
+curl.exe -s $meta.token_endpoint -d grant_type=authorization_code -d client_id=$clientId -d code=$code -d code_verifier=$(New-RandomString)
+curl.exe -s $meta.token_endpoint -d grant_type=authorization_code -d client_id=$clientId -d code=$code -d code_verifier=$verifier
+```
+
+```text
+{"error":"invalid_grant","error_description":"PKCE verification failed."}
+{"error":"invalid_grant","error_description":"Code already used."}
+```
+
+PKCE stops the attacker, and the failed attempt burned the code, so it is gone for good.
+
+**Refresh token rotation and reuse.** Sign in again, refresh once, then replay the **old** refresh token:
+
+```powershell
+. .\sign-in.ps1 | Out-Null
+$tokens = Invoke-RestMethod -Method Post -Uri $meta.token_endpoint -Body @{
+    grant_type = 'authorization_code'; client_id = $clientId; code = $code; code_verifier = $verifier }
+$first  = $tokens.refresh_token
+$second = Invoke-RestMethod -Method Post -Uri $meta.token_endpoint -Body @{
+    grant_type = 'refresh_token'; client_id = $clientId; refresh_token = $first }
+$second.refresh_token -ne $first
+curl.exe -s $meta.token_endpoint -d grant_type=refresh_token -d client_id=$clientId -d refresh_token=$first
+curl.exe -s $meta.token_endpoint -d grant_type=refresh_token -d client_id=$clientId -d refresh_token=$($second.refresh_token)
+```
+
+```text
+True
+{"error":"invalid_grant","error_description":"Refresh token reused. All tokens in this family are revoked."}
+{"error":"invalid_grant","error_description":"Unknown refresh token."}
+```
+
+The refresh returned a **new** refresh token (`True`). Replaying the old one is treated as theft, and the punishment lands on the **newest** token too: whoever holds it, legitimate client or thief, must sign in again.
+
+**Client credentials, and its limits:**
+
+```powershell
+$machine = Invoke-RestMethod -Method Post -Uri $meta.token_endpoint -Body @{
+    grant_type = 'client_credentials'; client_id = 'backup-job'
+    client_secret = 'backup-job-demo-secret-change-me'; scope = 'albums.read photos.read' }
+$machine | Format-List token_type, expires_in, scope
+ConvertFrom-Base64Url $machine.access_token.Split('.')[1]
+curl.exe -s $meta.token_endpoint -d grant_type=client_credentials -d client_id=photodrop-cli -d scope=albums.read
+curl.exe -s $meta.token_endpoint -d grant_type=client_credentials -d client_id=backup-job -d client_secret=wrong -d scope=albums.read
+```
+
+```text
+token_type : Bearer
+expires_in : 600
+scope      : albums.read photos.read
+
+{"iss":"https://localhost:7300","sub":"backup-job","aud":"https://api.photodrop.example","client_id":"backup-job","scope":"albums.read photos.read","iat":1796930223,"exp":1796930823,"jti":"dcb398d6bb38414eabfba877754fe225"}
+{"error":"unauthorized_client","error_description":"Public clients cannot use client_credentials."}
+{"error":"invalid_client","error_description":"Unknown client or wrong secret."}
+```
+
+`sub` equals `client_id`: no person (Part 8). Part 8's `MachineClient` program runs against this as it is; with the environment variable `BACKUP_JOB_SECRET` set to the demo secret it prints `Same token reused: True`.
+
+**An attacker's redirect URI, and a request without PKCE:**
+
+```powershell
+curl.exe -s -i "$auth/authorize?response_type=code&client_id=photodrop-cli&redirect_uri=https%3A%2F%2Fattacker.example%2Fcallback" |
+    Select-String 'HTTP/1.1|Location:|<p>'
+curl.exe -s -o NUL -w '%{redirect_url}' "$auth/authorize?response_type=code&client_id=photodrop-cli&redirect_uri=http%3A%2F%2F127.0.0.1%3A51234%2Fcallback&scope=albums.read&state=xyz"
+```
+
+```text
+HTTP/1.1 400 Bad Request
+<!doctype html><html><body style="font-family:sans-serif"><h1>Sign-in error</h1><p>This redirect_uri is not registered for this client.</p></body></html>
+http://127.0.0.1:51234/callback?error=invalid_request&error_description=PKCE%20with%20S256%20is%20required.&state=xyz&iss=https%3A%2F%2Flocalhost%3A7300
+```
+
+The attacker's address gets an error **page** and no `Location` header. The second request uses a loopback redirect on a port never seen before (51234), which is accepted, and the missing PKCE parameters are reported back to the client with its `state`.
+
+**Asha says no:**
+
+```powershell
+. .\sign-in.ps1 -Decision deny
+```
+
+The script stops with `Authorization failed: access_denied The user said no.`, after first confirming the error response carried the right `state` and `iss`.
+
+**UserInfo, introspection and revocation (Parts 9 and 10):**
+
+```powershell
+. .\sign-in.ps1 | Out-Null
+$tokens = Invoke-RestMethod -Method Post -Uri $meta.token_endpoint -Body @{
+    grant_type = 'authorization_code'; client_id = $clientId; code = $code; code_verifier = $verifier }
+Invoke-RestMethod $meta.userinfo_endpoint -Headers @{ Authorization = "Bearer $($tokens.access_token)" } | ConvertTo-Json -Compress
+
+$api = @{ client_id = 'photodrop-api'; client_secret = 'photodrop-api-demo-secret-change-me' }
+Invoke-RestMethod -Method Post $meta.introspection_endpoint -Body ($api + @{ token = $tokens.access_token }) | ConvertTo-Json -Compress
+Invoke-RestMethod -Method Post $meta.revocation_endpoint -Body @{ client_id = $clientId; token = $tokens.access_token }
+Invoke-RestMethod -Method Post $meta.introspection_endpoint -Body ($api + @{ token = $tokens.access_token }) | ConvertTo-Json -Compress
+Test-JwtSignature $tokens.access_token
+```
+
+```text
+{"sub":"user-1042","name":"Asha Rahman"}
+{"active":true,"token_type":"access_token","scope":"openid profile offline_access albums.read","client_id":"photodrop-cli","sub":"user-1042","aud":"https://api.photodrop.example","iss":"https://localhost:7300","exp":1796930823,"iat":1796930223,"jti":"5c0a7c37f09a4d17a7d0da04985c5ba5"}
+{"active":false}
+True
+```
+
+This is Part 10's lesson in four lines. After revocation, ToyAuth's introspection says `active: false`. The signature, checked locally, is still perfectly valid: an API that validates JWTs on its own would keep accepting this token for the rest of its ten minutes. With ToyAuth running, Part 10's `AlbumsApi` shows the same thing from the API side, including the extra minute its introspection cache adds.
+
+## Step 9: PrintShop signs in through ToyAuth
+
+The PowerShell client did every step by hand. A real web app uses a library, and the point of this step is to see that the library does **the same steps**. PrintShop is a confidential client (it runs on a server) using ASP.NET Core's built-in OpenID Connect handler.
+
+```powershell
+dotnet new web -n PrintShop
+cd PrintShop
+dotnet add package Microsoft.AspNetCore.Authentication.OpenIdConnect --version "10.0.*"
+dotnet user-secrets init
+dotnet user-secrets set "ToyAuth:ClientSecret" "printshop-demo-secret-change-me"
+```
+
+The `--version "10.0.*"` matters: once .NET 11 packages are published, the newest version of this package targets .NET 11 only and refuses to install into a .NET 10 project. Set `Properties/launchSettings.json` to `https://localhost:7310`, the address ToyAuth has registered:
+
+```json
+{
+  "profiles": {
+    "https": {
+      "commandName": "Project",
+      "applicationUrl": "https://localhost:7310",
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development"
+      }
+    }
+  }
+}
+```
+
+`Program.cs`:
+
+```csharp
+using System.Net;
+using System.Text;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.Authentication.OpenIdConnect;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services
+    .AddAuthentication(options =>
+    {
+        options.DefaultScheme = CookieAuthenticationDefaults.AuthenticationScheme;
+        options.DefaultChallengeScheme = OpenIdConnectDefaults.AuthenticationScheme;
+    })
+    .AddCookie()
+    .AddOpenIdConnect(options =>
+    {
+        options.Authority = "https://localhost:7300";        // discovery: /.well-known/openid-configuration
+        options.ClientId = "printshop";
+        options.ClientSecret = builder.Configuration["ToyAuth:ClientSecret"];
+        options.ResponseType = "code";                        // authorization code flow
+        options.ResponseMode = "query";                       // ToyAuth supports only query
+        options.UsePkce = true;                               // already the default; stated for clarity
+        options.Scope.Clear();
+        options.Scope.Add("openid");
+        options.Scope.Add("profile");
+        options.Scope.Add("offline_access");
+        options.Scope.Add("albums.read");
+        options.GetClaimsFromUserInfoEndpoint = true;         // calls /userinfo after the code exchange
+        options.SaveTokens = true;                            // keep the tokens in the auth cookie
+        options.MapInboundClaims = false;                     // keep claim names as ToyAuth sent them
+        options.TokenValidationParameters.NameClaimType = "name";
+    });
+
+builder.Services.AddAuthorization();
+
+var app = builder.Build();
+
+app.UseAuthentication();
+app.UseAuthorization();
+
+app.MapGet("/", async (HttpContext context) =>
+{
+    string accessToken = await context.GetTokenAsync("access_token") ?? "";
+    string payload = Encoding.UTF8.GetString(
+        System.Buffers.Text.Base64Url.DecodeFromChars(accessToken.Split('.')[1]));
+
+    var claims = string.Concat(context.User.Claims.Select(c =>
+        $"<li><code>{WebUtility.HtmlEncode(c.Type)}</code>: {WebUtility.HtmlEncode(c.Value)}</li>"));
+
+    return Results.Content($"""
+        <!doctype html><html><body style="font-family:sans-serif">
+        <h1>PrintShop: hello, {WebUtility.HtmlEncode(context.User.Identity!.Name)}</h1>
+        <h2>Claims in PrintShop's sign-in cookie</h2><ul>{claims}</ul>
+        <h2>Access token payload (meant for the API, shown here only to learn)</h2>
+        <pre>{WebUtility.HtmlEncode(payload)}</pre>
+        <p>Refresh token stored: {!string.IsNullOrEmpty(await context.GetTokenAsync("refresh_token"))}</p>
+        <form method="post" action="/signout"><button>Sign out of PrintShop</button></form>
+        </body></html>
+        """, "text/html; charset=utf-8");
+}).RequireAuthorization();
+
+app.MapPost("/signout", async (HttpContext context) =>
+{
+    // Ends PrintShop's own session only: ToyAuth has no end_session_endpoint.
+    await context.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+    return Results.Redirect("/");
+});
+
+app.Run();
+```
+
+Each option maps to something from the earlier parts:
+
+| Option | Meaning |
+| --- | --- |
+| `Authority` | The issuer; the handler fetches `/.well-known/openid-configuration` from it, then `/jwks` (Part 9) |
+| `ClientId`, `ClientSecret` | The registration in `Model.cs`; the secret comes from user-secrets, never from source |
+| `ResponseType = "code"` | The authorization code flow |
+| `ResponseMode = "query"` | The handler's default is `form_post` (Part 9); ToyAuth supports only `query` |
+| `UsePkce = true` | The default already; it creates the verifier and challenge per sign-in |
+| `Scope` | `openid` makes it OIDC; `offline_access` asks for a refresh token |
+| `GetClaimsFromUserInfoEndpoint` | After the code exchange, calls `/userinfo` with the access token and merges the claims, checking `sub` |
+| `SaveTokens` | Keeps the access, refresh and ID tokens inside the encrypted authentication cookie, where `GetTokenAsync` reads them |
+| `MapInboundClaims = false` | Keeps `sub` and `name` instead of renaming them to long Microsoft claim type URIs (the Customer Identity topic met the same switch) |
+
+Start ToyAuth in one window and PrintShop in another (`dotnet run` in each), then open Edge at `https://localhost:7310`. Open DevTools (F12), select the **Network** tab and tick **Preserve log** before you start, so the requests survive the redirects. You land on ToyAuth's login page; choose **Asha Rahman**, then **Allow**, and PrintShop greets "hello, Asha Rahman" with the claims in its cookie and the access token's payload.
+
+### What the handler did
+
+In the Network tab, the sign-in is a handful of requests. Every one of them is something you built by hand in Step 7:
+
+| Request | What happened | By hand in Step 7 |
+| --- | --- | --- |
+| `GET https://localhost:7310/` | Not signed in, so the handler issues a challenge: `302` to ToyAuth, and sets two cookies, `.AspNetCore.OpenIdConnect.Nonce...` and `.AspNetCore.Correlation...` | Generating `state`, `nonce` and the verifier |
+| `GET https://localhost:7300/authorize?client_id=printshop&redirect_uri=...&response_type=code&scope=openid profile offline_access albums.read&code_challenge=...&code_challenge_method=S256&nonce=...&state=...` | The authorization request. The `state` is long because the handler encrypts its own data (including the PKCE verifier and the return URL) into it with ASP.NET Core Data Protection | The `-G` request with `@authorizeFields` |
+| `POST /authorize` twice | Login and consent | `step=login`, `step=consent` |
+| `GET https://localhost:7310/signin-oidc?code=...&state=...&iss=...` | The callback. The handler decrypts `state`, checks the correlation cookie (the CSRF defence), then, on the back channel you cannot see in the browser, POSTs to `/token` with `client_id`, `client_secret` (`client_secret_post`), `code`, `redirect_uri` and `code_verifier`, validates the ID token (signature from `/jwks`, `iss`, `aud`, `exp`, and the `nonce` against its cookie), calls `/userinfo`, and finally sets PrintShop's own authentication cookie | Parsing the redirect, the `Invoke-RestMethod` to `/token`, the nonce check, `Test-JwtSignature` |
+| `GET https://localhost:7310/` | Signed in: the cookie is there | |
+
+The handler also adds `x-client-SKU` and `x-client-ver` parameters to the authorization request, which identify the library version; ToyAuth ignores them, as servers should ignore parameters they do not understand.
+
+The **claims** on PrintShop's page are fewer than the ID token's: `sub`, `auth_time` and `name`. The handler deliberately drops protocol claims such as `nonce`, `aud`, `iss`, `iat` and `exp` from the user's identity, because they describe the token, not the person, and an app should never make decisions with them after sign-in.
+
+Two experiments are worth doing in the browser:
+
+- **Sign out, then sign in again.** **Sign out of PrintShop** only clears PrintShop's cookie. ToyAuth has no session of its own, so it shows the login page again. A real provider would remember Asha and sign her straight back in, which is why Part 9 needs RP-initiated logout; ToyAuth has no `end_session_endpoint`, so that is left as an exercise.
+- **Restart ToyAuth while PrintShop is signed in.** PrintShop's page still works, because its own cookie is valid. But the stored access token was signed with the old key; any API validating it against the new `/jwks` would reject it. Key rotation (JWT Part 5) exists so that this never happens in a real system.
+
+## What ToyAuth leaves out
+
+Everything below is missing on purpose, to keep the code readable. Each is something a real authorization server must have:
+
+| Missing | Why it matters | Covered in |
+| --- | --- | --- |
+| Real authentication: passwords, MFA, passkeys | Anyone can "sign in" as Asha | The Passwords, MFA and Passkeys topic |
+| A session cookie for the signed-in user | The hidden `user` field can be edited; no single sign-on | Part 9 |
+| CSRF protection on the login and consent forms | A forged POST could approve consent | Part 11 |
+| `frame-ancestors` and `X-Frame-Options` headers | The consent page can be clickjacked | Part 11 |
+| Remembered consent, and a way for Asha to see and withdraw it | Every sign-in asks again; nothing to revoke from her side | Part 6 |
+| Persistent storage | A restart forgets every client, code and refresh token | |
+| Key storage and rotation | A restart invalidates every token; the private key lives in process memory | JWT Part 5 |
+| Rate limiting and lockout | The token and introspection endpoints can be hammered | Part 10 |
+| Per-client grant restrictions | `printshop` could use client credentials too | Part 8 |
+| Validation of the `resource` parameter | Any audience can be requested | The OAuth for MCP topic |
+| `end_session_endpoint`, front- and back-channel logout | No single sign-out | Part 9 |
+| DPoP or mutual TLS | All tokens are bearer tokens | Part 11 |
+| Audit logging, monitoring, alerting | Nobody would notice an attack | |
+
+Stop both servers with Ctrl+C in their windows when you are done.
+
+## Common questions
+
+**Why build ToyAuth with no JWT library?**
+Because the point is to see every byte. Signing a JWT is a dozen lines once Base64URL and RSA are in hand, and the JWT topic already built it. A real server would use a maintained library, but nothing in token signing is magic.
+
+**Why is the code marked as used before checking the verifier?**
+So that a wrong guess destroys the code. If a failed attempt left the code usable, an attacker holding a stolen code could try many verifiers. With the code burned on first use, the legitimate client's later attempt fails too, which is noisy, and noise is what you want when something is wrong.
+
+**Why does the server return an HTML page, not a redirect, for an unknown redirect URI?**
+Because redirecting to an address that has not been verified would make the authorization endpoint an open redirector, and could deliver codes or error details to an attacker. RFC 9700 section 4.11.2 requires the error page.
+
+**Why does ToyAuth put `openid` and `offline_access` in the access token's `scope`?**
+It simply records every granted scope, which many servers do. An API only looks for the scopes it understands, such as `albums.read`. A stricter server could remove the OpenID Connect scopes from access tokens meant for other APIs.
+
+**PrintShop sends `redirect_uri` to the token endpoint, the PowerShell script sometimes does not. Which is right?**
+Both, depending on the version of the rules. OAuth 2.0 requires it when it was sent to `/authorize`; OAuth 2.1 drops it because PKCE already binds the code to the client. ToyAuth checks it when present and accepts its absence.
+
+**Could the hidden `user` field be abused?**
+Yes: anyone can change it to Ben's ID. In ToyAuth that changes nothing, because anyone can click Ben's button anyway. In a real server the signed-in user always comes from the server's own session, never from the form.
+
+**Can a real application be pointed at ToyAuth for testing?**
+Only an application you are learning with, on your own machine. Its weaknesses are listed above; it is not even a reasonable test double for a production identity provider, which behaves differently in many details. Part 13 uses the real thing.
+
+## Further reading
+
+- [RFC 6749: The OAuth 2.0 Authorization Framework](https://datatracker.ietf.org/doc/html/rfc6749): sections 4.1 (authorization code), 5 (token responses and errors)
+- [RFC 7636: Proof Key for Code Exchange](https://datatracker.ietf.org/doc/html/rfc7636)
+- [RFC 9068: JWT Profile for OAuth 2.0 Access Tokens](https://datatracker.ietf.org/doc/html/rfc9068)
+- [RFC 8414: OAuth 2.0 Authorization Server Metadata](https://datatracker.ietf.org/doc/html/rfc8414)
+- [RFC 9207: OAuth 2.0 Authorization Server Issuer Identification](https://datatracker.ietf.org/doc/html/rfc9207)
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://datatracker.ietf.org/doc/html/rfc9700)
+- [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html)
+- [OpenIdConnectOptions class](https://learn.microsoft.com/en-us/dotnet/api/microsoft.aspnetcore.authentication.openidconnect.openidconnectoptions): every option used by PrintShop
+- [Base64Url class](https://learn.microsoft.com/en-us/dotnet/api/system.buffers.text.base64url)
+- [Safe storage of app secrets in development in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/app-secrets): user-secrets

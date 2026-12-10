@@ -1,0 +1,476 @@
+---
+title: "The authorization code flow, request by request"
+date: 2026-12-10
+status: written
+minutes: 17
+order: 3
+lead: "The authorization code flow is the one behind almost every 'Connect your account' and 'Sign in with' button. This part traces it one HTTP message at a time: the redirect to the authorization endpoint and every parameter on it, the state value, sign-in and consent, the redirect carrying a code, the token request and the token response, with the checks each side makes at each step. Then it looks at the same messages on Microsoft Entra, captures them in Edge DevTools, sends a deliberately broken request to read a real error, and answers the question of why the flow returns a code before a token."
+---
+
+Part 2 established the roles, the endpoints and the two channels. This part puts them in motion. Asha is on PrintShop's site and clicks **Connect your PhotoDrop albums**. Nine messages later, PrintShop is reading her albums from PhotoDrop's API.
+
+The messages below follow RFC 6749, section 4.1, exactly. PhotoDrop is fictional, so its traffic uses the example values printed in the RFC itself (such as the code `SplxlOBeZQQYbYS6WxSbIA`), on PhotoDrop's addresses. Later in the part the same flow appears on Microsoft Entra's real, documented endpoints.
+
+This part shows the flow as RFC 6749 defined it in 2012. Part 4 adds two parameters, for PKCE, that every client should now send. Keeping them out for one part makes it clearer what the original flow does, and what it leaves open.
+
+## The flow at a glance
+
+<Diagram title="Authorization code flow">
+  <DiagramRow>
+    <DiagramNode title="1. Redirect out" sub="client to browser" items="302 to the authorization endpoint, state in a cookie" />
+    <DiagramArrow />
+    <DiagramNode title="2. Authorize request" sub="browser to AS" items="client_id, redirect_uri, scope, state" />
+    <DiagramArrow />
+    <DiagramNode title="3 and 4. Sign in, consent" sub="browser and AS" items="password, MFA, Allow" />
+  </DiagramRow>
+  <DiagramArrow down label="front channel above, results below" align="start" />
+  <DiagramRow>
+    <DiagramNode title="5. Redirect back" sub="AS to browser to client" items="code and state in the query string" />
+    <DiagramArrow />
+    <DiagramNode title="6 to 8. Check, redeem" sub="client to AS, back channel" items="state check, POST /token, JSON response" />
+    <DiagramArrow />
+    <DiagramNode title="9. Call the API" sub="client to resource server" items="Authorization: Bearer" />
+  </DiagramRow>
+</Diagram>
+
+Steps 1 to 5 travel on the front channel, through Asha's browser. Steps 7 to 9 are direct HTTPS calls from PrintShop's server: the back channel.
+
+## Step 1: PrintShop sends the browser away
+
+Asha clicks the button, which sends `GET /connect/photodrop` to PrintShop's server. PrintShop does not answer with a page. It prepares one random value and answers with a redirect:
+
+```http
+HTTP/1.1 302 Found
+Location: https://login.photodrop.example/authorize?response_type=code&client_id=s6BhdRkqt3&redirect_uri=https%3A%2F%2Fprintshop.example%2Fsignin%2Fphotodrop%2Fcallback&scope=albums.read&state=xyz
+Set-Cookie: oauth_state=xyz; Path=/signin/photodrop; Secure; HttpOnly; SameSite=Lax; Max-Age=600
+```
+
+Two things happened:
+
+- The `Location` header holds the **authorization request**, a URL pointing at PhotoDrop's authorization endpoint, with parameters in the query string.
+- The `Set-Cookie` header stores the same `state` value in Asha's browser, scoped to PrintShop's callback path. The [HTTP topic](/notes/http/cookies-and-sessions) explains each cookie attribute; `SameSite=Lax` matters here because it lets the cookie travel on the top-level redirect back from PhotoDrop, while still blocking it on cross-site sub-requests.
+
+In real traffic `state` is a long random value, not `xyz`. The RFC uses short examples for readability.
+
+### Why `state` exists
+
+The `state` parameter is an opaque value that the authorization server returns unchanged. Its main job, in RFC 6749 section 10.12, is to protect against **cross-site request forgery** (CSRF): an attacker's page making Asha's browser visit PrintShop's callback with a code the attacker chose, for example a code from the attacker's own PhotoDrop account. Without a check, PrintShop would link Asha's PrintShop account to the attacker's albums, and anything Asha uploaded "to PhotoDrop" through PrintShop would land in the attacker's account.
+
+`state` stops that because the value must match something only Asha's browser has: the cookie PrintShop set in step 1. An attacker can make Asha's browser visit the callback, but cannot read or set PrintShop's cookie, so their forged request carries the wrong `state` (or none).
+
+Good `state` values are:
+
+| Property | Why |
+| --- | --- |
+| Random, at least 128 bits, from a cryptographic generator | So an attacker cannot guess it (the [Cryptography topic](/notes/cryptography/randomness) covers generators) |
+| Bound to this browser | Stored in a cookie or server-side session, so it proves "the same browser that started" |
+| Single use, short-lived | Deleted as soon as the response arrives |
+| Free of sensitive data | It travels in URLs. If the app needs to remember "return to the album page", store that server-side under the state value rather than putting a URL in it |
+
+Part 4 shows that PKCE gives similar protection, and Part 11 shows the CSRF attack in full.
+
+## Step 2: the authorization request
+
+The browser follows the redirect. The request PhotoDrop receives, with line breaks added for reading:
+
+```http
+GET /authorize?response_type=code
+    &client_id=s6BhdRkqt3
+    &redirect_uri=https%3A%2F%2Fprintshop.example%2Fsignin%2Fphotodrop%2Fcallback
+    &scope=albums.read
+    &state=xyz HTTP/1.1
+Host: login.photodrop.example
+```
+
+| Parameter | RFC 6749 says | Meaning |
+| --- | --- | --- |
+| `response_type` | Required; `code` | "Send me an authorization code". Other values select other, mostly retired, flows (Part 11) |
+| `client_id` | Required | Which registered client claims to be asking |
+| `redirect_uri` | Optional in the RFC if exactly one is registered; always send it | Where to send the result. Must match a registered value |
+| `scope` | Optional | Space-separated list of permissions requested (Part 6) |
+| `state` | Recommended | Returned unchanged; the CSRF defence above |
+
+Every value is percent-encoded, the URL-safe encoding the [HTTP topic](/notes/http/urls-piece-by-piece) covers: `https://` becomes `https%3A%2F%2F` and a space between scopes becomes `%20` (or `+` in some encoders).
+
+Before showing anything to Asha, the authorization server checks the request, in roughly this order:
+
+1. Is `client_id` a registered client? If not, show an error page. **Do not redirect.**
+2. Is `redirect_uri` exactly one of that client's registered URIs? If not, show an error page. **Do not redirect.**
+3. From here on, problems can be reported to the client, by redirecting to the now-trusted redirect URI with an `error` parameter: an unsupported `response_type`, an unknown or forbidden scope, or a client not allowed to use this flow.
+
+The order matters. Until the redirect URI is verified, the server has nowhere safe to send anything, which is why RFC 6749 forbids redirecting on those two errors (Part 2 explained the attack).
+
+## Step 3: Asha signs in
+
+If Asha has no session at PhotoDrop, the authorization server shows its own sign-in page. She enters her password, or uses a passkey, and perhaps a second factor. RFC 6749 says nothing about this step: the "how" of authentication belongs to the authorization server, and the [Passwords, MFA and Passkeys](/notes/passwords-mfa-passkeys/learning-path) topic covers it.
+
+What matters for OAuth is where it happens: in the address bar, Asha sees `login.photodrop.example`, with PhotoDrop's certificate. PrintShop sees none of it. When she is done, PhotoDrop usually sets its **own** session cookie, so that the next sign-in for any client can skip this step. That cookie belongs to PhotoDrop's domain and is never sent to PrintShop.
+
+## Step 4: Asha consents
+
+Next, PhotoDrop checks whether Asha has already granted PrintShop the requested scopes. If not, it shows a **consent page**:
+
+```text
+PrintShop (printshop.example) would like to:
+  - Read your albums
+
+  [ Allow ]   [ Cancel ]
+```
+
+The name, address and wording come from PrintShop's registration and from PhotoDrop's own description of each scope. Part 6 covers consent screens and what a user may change on them. Clicking **Allow** sends a `POST` back to PhotoDrop's own server (a normal form submission, protected by PhotoDrop's own anti-forgery token), and PhotoDrop records the **grant**: Asha, PrintShop, `albums.read`.
+
+## Step 5: the redirect back, carrying a code
+
+PhotoDrop now creates an **authorization code** and sends the browser back to PrintShop:
+
+```http
+HTTP/1.1 302 Found
+Location: https://printshop.example/signin/photodrop/callback?code=SplxlOBeZQQYbYS6WxSbIA&state=xyz
+```
+
+The browser follows it, so PrintShop's server receives:
+
+```http
+GET /signin/photodrop/callback?code=SplxlOBeZQQYbYS6WxSbIA&state=xyz HTTP/1.1
+Host: printshop.example
+Cookie: oauth_state=xyz
+```
+
+The code is a short random string that means nothing outside PhotoDrop's authorization server. PhotoDrop stores, against the code: which client it was issued to, the redirect URI used, which user, which scopes were granted, when it expires, and whether it has been used. RFC 6749, section 4.1.2, sets the rules:
+
+- It must expire shortly after it is issued; a maximum lifetime of **10 minutes** is recommended. Entra's codes typically expire after about one minute.
+- The client must not use it more than once. If a code is presented twice, the server must refuse, and should revoke the tokens already issued from it, because a second use suggests it was stolen.
+- It is bound to the client ID and redirect URI it was issued for.
+
+### When something goes wrong
+
+If Asha clicks **Cancel**, or the request had a problem after the redirect URI was verified, the redirect carries an error instead:
+
+```http
+HTTP/1.1 302 Found
+Location: https://printshop.example/signin/photodrop/callback?error=access_denied&state=xyz
+```
+
+The `error` values are fixed by RFC 6749, section 4.1.2.1. An optional `error_description` gives a human-readable explanation, and `state` is still returned.
+
+| `error` | Meaning | What PrintShop should do |
+| --- | --- | --- |
+| `invalid_request` | A parameter is missing, repeated or malformed | A bug: fix the request |
+| `unauthorized_client` | This client may not use this flow | A registration problem |
+| `access_denied` | The user or the server said no | Show a friendly "not connected" message; do not retry in a loop |
+| `unsupported_response_type` | The server does not support this `response_type` | A bug or wrong server |
+| `invalid_scope` | A requested scope is unknown or not allowed | Fix the scope list |
+| `server_error` | The server failed unexpectedly | Retry later |
+| `temporarily_unavailable` | The server is overloaded or in maintenance | Retry later |
+
+## Step 6: PrintShop checks the response
+
+Before doing anything with the code, PrintShop's callback handler checks:
+
+1. **`state` matches the cookie**, exactly. If not, stop and show an error. This one check is the CSRF defence.
+2. **There is no `error` parameter.** If there is, show the matching message.
+3. Then delete the state cookie, so the value cannot be used again.
+
+Only then does the code go anywhere.
+
+## Step 7: the token request
+
+PrintShop's server calls PhotoDrop's token endpoint directly, over the back channel:
+
+```http
+POST /token HTTP/1.1
+Host: login.photodrop.example
+Authorization: Basic czZCaGRSa3F0MzpnWDFmQmF0M2JW
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code&code=SplxlOBeZQQYbYS6WxSbIA&redirect_uri=https%3A%2F%2Fprintshop.example%2Fsignin%2Fphotodrop%2Fcallback
+```
+
+| Part of the request | RFC 6749 says | Why |
+| --- | --- | --- |
+| `POST`, form-encoded body | Required | Parameters must not travel in a URL that could be logged |
+| `grant_type=authorization_code` | Required | Which kind of exchange this is; the same endpoint handles refresh and other grants |
+| `code` | Required | The code from step 5 |
+| `redirect_uri` | Required if it was in the authorization request, with an identical value | Proves the code is being redeemed for the same redirect it was issued to |
+| `client_id` | Required if the client does not authenticate | Names the client when nothing else does |
+| `Authorization: Basic ...` | One way for a confidential client to authenticate | Proves this really is PrintShop |
+
+The `Basic` header holds the client ID and client secret, joined with a colon and Base64-encoded. In the RFC's example, `czZCaGRSa3F0MzpnWDFmQmF0M2JW` decodes to `s6BhdRkqt3:gX1fBat3bV`. Base64 is an encoding, not encryption (the [Cryptography topic](/notes/cryptography/base64-and-base64url) shows why), so this is safe only because the back channel is TLS. Part 5 covers this method, called `client_secret_basic`, and the stronger alternatives.
+
+The authorization server now checks, and refuses on any failure:
+
+1. The client authenticates correctly (or, for a public client, is allowed to use no authentication).
+2. The code exists, has not expired and has not been used.
+3. The code was issued to **this** client.
+4. The `redirect_uri` is identical to the one in the authorization request.
+
+Then it marks the code as used and issues tokens.
+
+## Step 8: the token response
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json;charset=UTF-8
+Cache-Control: no-store
+Pragma: no-cache
+
+{
+  "access_token": "2YotnFZFEjr1zCsicMWpAA",
+  "token_type": "Bearer",
+  "expires_in": 3600,
+  "refresh_token": "tGzv3JOkF0XG5Qx2TlKWIA",
+  "scope": "albums.read"
+}
+```
+
+| Field | RFC 6749 section 5.1 | Meaning |
+| --- | --- | --- |
+| `access_token` | Required | The token for the API |
+| `token_type` | Required | How to use it; `Bearer` means "send it in the `Authorization` header" (RFC 6750) |
+| `expires_in` | Recommended | Lifetime in seconds from now |
+| `refresh_token` | Optional | A token for getting new access tokens later (Part 7) |
+| `scope` | Optional if identical to what was requested, required otherwise | What was actually granted (Part 6) |
+
+The `Cache-Control: no-store` and `Pragma: no-cache` headers are required by the RFC on any response containing tokens, so that no proxy or browser cache keeps a copy. If an OpenID Connect sign-in was requested, an `id_token` field appears too; Part 7 explains which token is for whom.
+
+### Token endpoint errors
+
+Failures come back as HTTP 400 (or 401 for a failed client authentication through the `Authorization` header) with a JSON body:
+
+```http
+HTTP/1.1 400 Bad Request
+Content-Type: application/json;charset=UTF-8
+Cache-Control: no-store
+Pragma: no-cache
+
+{
+  "error": "invalid_grant",
+  "error_description": "The authorization code has expired"
+}
+```
+
+| `error` | Meaning |
+| --- | --- |
+| `invalid_request` | A required parameter is missing or malformed |
+| `invalid_client` | Client authentication failed: unknown client, wrong secret, or no authentication when it is required |
+| `invalid_grant` | The code (or refresh token) is invalid, expired, already used, issued to another client, or the redirect URI does not match |
+| `unauthorized_client` | This client may not use this grant type |
+| `unsupported_grant_type` | The server does not support this grant type |
+| `invalid_scope` | A requested scope is invalid or exceeds what was granted |
+
+`invalid_grant` covers many causes on purpose: the server tells the client that the exchange failed, not which secret detail was wrong.
+
+## Step 9: calling the API
+
+PrintShop stores the tokens on its server, against Asha's PrintShop account, and calls PhotoDrop's API:
+
+```http
+GET /albums HTTP/1.1
+Host: api.photodrop.example
+Authorization: Bearer 2YotnFZFEjr1zCsicMWpAA
+```
+
+The API checks the token, sees `albums.read` for Asha, and returns her albums. Asha's browser was not involved, and the token never touched it.
+
+## Why a code, and then a token?
+
+The flow could have been shorter: PhotoDrop could put the access token in the redirect in step 5. That was the **implicit** flow, and OAuth 2.1 removes it. The reasons follow directly from Part 2's comparison of the channels:
+
+| Reason | What the extra step buys |
+| --- | --- |
+| **Front-channel exposure** | The redirect URL lands in history, logs and possibly referrer headers. A code that expires in a minute and works once is nearly worthless there; an access token valid for an hour is not |
+| **Client authentication** | The front channel cannot prove who receives the result. The token endpoint can require the client's credential, so a code stolen from a log is useless without PrintShop's secret (Part 4 extends this to clients without secrets) |
+| **Detection of theft** | A code used twice reveals that someone else had it, and the server can revoke what it already issued. A token in a URL can be copied silently |
+| **A safe place for long-lived tokens** | Refresh tokens are only ever issued on the back channel, to a client that authenticated |
+| **Tokens never touch the browser** | For a server-side client, no script in the page, and no extension, can read the access token |
+
+The cost is one extra HTTPS request, made once per sign-in.
+
+## The same flow on Microsoft Entra
+
+Entra's v2.0 endpoints implement the same flow, documented in Microsoft Learn's protocol reference. Here is Microsoft's own example authorize request, with line breaks for reading:
+
+```http
+https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize?
+client_id=00001111-aaaa-2222-bbbb-3333cccc4444
+&response_type=code
+&redirect_uri=http%3A%2F%2Flocalhost%2Fmyapp%2F
+&response_mode=query
+&scope=https%3A%2F%2Fgraph.microsoft.com%2Fmail.read
+&state=12345
+&code_challenge=YTFjNjI1OWYzMzA3MTI4ZDY2Njg5M2RkNmVjNDE5YmEyZGRhOGYyM2IzNjdmZWFhMTQ1ODg3NDcxY2Nl
+&code_challenge_method=S256
+```
+
+The successful redirect, also from Microsoft's reference:
+
+```http
+GET http://localhost?
+code=AwABAAAAvPM1KaPlrEqdFSBzjqfTGBCmLdgfSTLEMPGYuNHSUYBrq...
+&state=12345
+```
+
+And the documented token request for a confidential web app:
+
+```http
+POST /{tenant}/oauth2/v2.0/token HTTP/1.1
+Host: https://login.microsoftonline.com
+Content-Type: application/x-www-form-urlencoded
+
+client_id=11112222-bbbb-3333-cccc-4444dddd5555
+&scope=https%3A%2F%2Fgraph.microsoft.com%2Fmail.read
+&code=OAAABAAAAiL9Kn2Z27UubvWFPbm0gLWQJVzCTE9UkP3pSx1aXxUjq3n8b2JRLk4OxVXr...
+&redirect_uri=http%3A%2F%2Flocalhost%2Fmyapp%2F
+&grant_type=authorization_code
+&code_verifier=ThisIsntRandomButItNeedsToBe43CharactersLong
+&client_secret=sampleCredentia1s
+```
+
+(The `Host` header in Microsoft's sample includes `https://`; on the wire, a `Host` header holds only the host name, `login.microsoftonline.com`.)
+
+Every RFC 6749 parameter is there, in the same role. The differences are Entra's additions and choices:
+
+| Entra detail | What it means |
+| --- | --- |
+| `{tenant}` in the path | Which directory signs the user in: a tenant ID, `common`, `organizations` or `consumers` |
+| `response_mode` | Where the code comes back: `query` (default for a code), `fragment` or `form_post`, which sends it in a `POST` body instead of the URL |
+| `scope` at the token endpoint | A Microsoft extension to say which API the token is for; the scopes must all belong to one resource. [Customer Identity Part 5](/notes/customer-identity/signing-a-person-in) explains how Entra picks the audience |
+| `client_secret` in the body | Entra accepts the secret in the body (`client_secret_post`) or in the `Authorization: Basic` header (`client_secret_basic`) |
+| `code_challenge`, `code_verifier` | PKCE, which Part 4 covers. Microsoft recommends it for all client types |
+| Code lifetime | Typically about one minute |
+| Errors | Standard `error` values, plus `error_codes` (numeric `AADSTS` codes), `trace_id`, `correlation_id` and `timestamp` |
+
+## Hands-on
+
+Three exercises, none of which need an account.
+
+### 1. Build an authorize URL in PowerShell
+
+The authorize URL is just a string. Building it yourself removes any mystery about what a library sends:
+
+```powershell
+$authorizeEndpoint = 'https://login.photodrop.example/authorize'
+
+$bytes = New-Object byte[] 16
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($bytes); $rng.Dispose()
+$state = [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+
+$query = [ordered]@{
+    response_type = 'code'
+    client_id     = 'printshop-web'
+    redirect_uri  = 'https://printshop.example/signin/photodrop/callback'
+    scope         = 'albums.read'
+    state         = $state
+}
+$pairs = foreach ($entry in $query.GetEnumerator()) {
+    $entry.Key + '=' + [uri]::EscapeDataString($entry.Value)
+}
+$authorizeUrl = $authorizeEndpoint + '?' + ($pairs -join '&')
+$authorizeUrl
+```
+
+One run printed:
+
+```text
+https://login.photodrop.example/authorize?response_type=code&client_id=printshop-web&redirect_uri=https%3A%2F%2Fprintshop.example%2Fsignin%2Fphotodrop%2Fcallback&scope=albums.read&state=o0725qrIUg98FL2242EfAQ
+```
+
+`[uri]::EscapeDataString` percent-encodes every reserved character in each value. Building the query by concatenating unencoded strings is a classic bug: a scope list with a space, or a redirect URI with its own query string, silently changes the meaning of the URL. [Customer Identity Part 5](/notes/customer-identity/signing-a-person-in) uses the same technique against a real Entra tenant and completes a full sign-in, which is the natural next step if you have a test tenant.
+
+### 2. The token request as a `.http` file
+
+Visual Studio and VS Code (with the REST Client extension) can send requests written in a `.http` file. The token request from step 7 looks like this:
+
+```http
+@tokenEndpoint = https://login.photodrop.example/token
+@code = SplxlOBeZQQYbYS6WxSbIA
+
+POST {{tokenEndpoint}}
+Authorization: Basic czZCaGRSa3F0MzpnWDFmQmF0M2JW
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code&code={{code}}&redirect_uri=https%3A%2F%2Fprintshop.example%2Fsignin%2Fphotodrop%2Fcallback
+```
+
+Variables are defined with `@name = value` and used with double curly braces. PhotoDrop does not exist, so this file is a template. Part 12 builds ToyAuth, a real local authorization server, and sends this same token request to it from PowerShell (plus the PKCE verifier that Part 4 adds), where every line produces a response.
+
+### 3. Read a real error from Entra
+
+Entra's token endpoint is public. A token request with a made-up client ID and code is harmless and shows the real error format:
+
+```powershell
+$body = @{
+    client_id     = '00000000-0000-0000-0000-000000000001'
+    grant_type    = 'authorization_code'
+    code          = 'not-a-real-code'
+    redirect_uri  = 'http://localhost'
+}
+try {
+    Invoke-RestMethod -Method Post -Uri 'https://login.microsoftonline.com/common/oauth2/v2.0/token' `
+        -Body $body -ContentType 'application/x-www-form-urlencoded'
+} catch {
+    $_.ErrorDetails.Message
+}
+```
+
+Run on 2026-12-10, the script printed the JSON body of the error. Sending the same request with `curl.exe -i` also shows the status line and headers; trimmed, the full response was:
+
+```text
+HTTP/1.1 400 Bad Request
+Cache-Control: no-store, no-cache
+Pragma: no-cache
+Content-Type: application/json; charset=utf-8
+
+{"error":"invalid_grant","error_description":"AADSTS9002313: Invalid request. Request is malformed or invalid. Trace ID: 9437e930-... Correlation ID: f9d6eee5-... Timestamp: 2026-12-10 18:52:58Z","error_codes":[9002313],"timestamp":"2026-12-10 18:52:58Z","trace_id":"9437e930-...","correlation_id":"f9d6eee5-...","error_uri":"https://login.microsoftonline.com/error?code=9002313"}
+```
+
+Everything from step 8 is visible: status 400, the `no-store` caching headers, the standard `error` value `invalid_grant`, a human-readable `error_description`, and Entra's own diagnostic fields alongside. Note what the server did **not** say: it did not reveal whether the client ID exists. A token endpoint that answered "unknown client" for one guess and "bad code" for another would help an attacker map its registrations.
+
+### Capturing a real sign-in in Edge DevTools
+
+With any site that signs you in through an OAuth or OpenID Connect provider:
+
+1. Open DevTools (F12), select **Network**, tick **Preserve log**, and clear the list.
+2. Start the sign-in.
+3. Type `authorize` in the filter box. Select the request to the authorization endpoint and open its **Payload** tab: the parameters from step 2 are listed one by one, already decoded.
+4. Clear the filter and find the response that sent the browser **back** to the site. On its **Headers** tab, the response's `Location` header (or, with `response_mode=form_post`, the form data of the next request) shows `code` and `state`.
+5. Look for the token request. For a server-side app, it is not there, as Part 2 explained.
+
+<Callout label="Watch out">A captured `code` is short-lived and single-use, but everything else in a DevTools capture (cookies, and for single-page apps, access and refresh tokens) can be live credentials. Do not paste captures into tickets, chats or screenshots without removing them first.</Callout>
+
+## Common questions
+
+**Is the authorization code a token?**
+No. It is a one-time voucher that only the authorization server understands, valid for minutes and only for the client and redirect URI it was issued to. It grants nothing at the API; it can only be exchanged at the token endpoint.
+
+**What happens if the user presses Back or refreshes the callback page?**
+The browser sends the same code a second time. The client should already have redeemed it and deleted the state cookie, so the state check fails or the token endpoint returns `invalid_grant`. A well-built client handles both by redirecting to a sensible page rather than showing an error.
+
+**Does `state` have to be random? Many examples use `12345`.**
+Yes, for real use. Documentation examples use short values to be readable. A guessable `state` offers no CSRF protection, because an attacker can include the right value in a forged request.
+
+**Why must `redirect_uri` be sent again at the token endpoint?**
+To bind the code to the redirect it was delivered to. If an attacker managed to get a code issued to a different redirect URI, redemption with the client's real redirect URI fails. OAuth 2.1 refines this rule; Part 11 covers it.
+
+**Why does the token response say `no-store`?**
+Because it contains live credentials. The header tells every cache between the server and the client, including the client's own HTTP stack, not to keep a copy.
+
+**Can the client put the access token in the URL when calling the API?**
+RFC 6750 allowed a query parameter as a last resort; OAuth 2.1 removes it. Always use the `Authorization: Bearer` header, so the token does not end up in logs and browser history.
+
+**What if PrintShop needs PhotoDrop scopes and its own sign-in in one go?**
+That is OpenID Connect: add the `openid` scope and the token response also contains an ID token describing who signed in. Part 7 introduces the ID token and Part 9 covers OpenID Connect.
+
+**Why does Entra's example have `code_challenge` in it?**
+Because current guidance adds PKCE to every authorization code flow. Part 4 explains it.
+
+## Further reading
+
+- [RFC 6749: The OAuth 2.0 Authorization Framework](https://datatracker.ietf.org/doc/html/rfc6749), sections 4.1, 5 and 10.12
+- [RFC 6750: Bearer Token Usage](https://datatracker.ietf.org/doc/html/rfc6750)
+- [Microsoft identity platform and the OAuth 2.0 authorization code flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow)
+- [Microsoft Entra authentication and authorization error codes](https://learn.microsoft.com/en-us/entra/identity-platform/reference-error-codes)
+- [Use .http files in Visual Studio](https://learn.microsoft.com/en-us/aspnet/core/test/http-files)
+- [Inspect network activity in Microsoft Edge DevTools](https://learn.microsoft.com/en-us/microsoft-edge/devtools/network/)
+- [OAuth 2.0 Cheat Sheet (OWASP)](https://cheatsheetseries.owasp.org/cheatsheets/OAuth2_Cheat_Sheet.html)
