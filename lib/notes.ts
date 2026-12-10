@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import matter from "gray-matter";
 import GithubSlugger from "github-slugger";
-import { topics, type Topic } from "@/content/topics";
+import { topics, topicGroups, type Topic } from "@/content/topics";
 
 const CONTENT_DIR = path.join(process.cwd(), "content");
 
@@ -102,6 +102,20 @@ export function sortedTopics(): Topic[] {
     const byCount = (counts.get(b.id) ?? 0) - (counts.get(a.id) ?? 0);
     return byCount !== 0 ? byCount : a.order - b.order;
   });
+}
+
+/** Topics under their groups, in the order set in content/topics.ts. Inside a
+ *  group topics run by `order`, so they read as a path. Empty groups drop out. */
+export function groupedTopics(): { id: string; name: string; topics: Topic[] }[] {
+  return topicGroups
+    .map((group) => ({
+      id: group.id,
+      name: group.name,
+      topics: topics
+        .filter((t) => t.group === group.id)
+        .sort((a, b) => a.order - b.order),
+    }))
+    .filter((group) => group.topics.length > 0);
 }
 
 export function getTopic(topicId: string): Topic | undefined {
