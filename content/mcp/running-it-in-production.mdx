@@ -1,0 +1,258 @@
+---
+title: "Running it in production, and every gotcha met along the way"
+date: 2026-11-29
+status: written
+minutes: 24
+order: 14
+lead: "A server that works is not yet a server that can be trusted with other people's data and other people's AI assistants. This last part covers what production adds: an audit log of every tool call (built with an SDK filter, which also surfaced a claim-naming surprise), limits at more than one layer, monitoring and alerts, cost, versioning and change, and incident readiness. It ends with every gotcha this topic ran into, gathered into one checklist."
+---
+
+Thirteen parts built a working MCP server: it speaks the protocol over HTTP, checks real tokens, keeps each account's data apart, offers well-designed tools, and can be packaged and deployed. That is the point where most tutorials stop. This part covers what it takes to **run** such a server for real: knowing what it is doing, keeping it inside its limits, paying for it sensibly, changing it safely, and being ready when something goes wrong. It finishes with a single checklist of every problem met along the way.
+
+## An audit log of every tool call
+
+An MCP server acts on behalf of users, driven by models that can be wrong or be steered (Part 10). When something unexpected happens, the first question will be "who called what, and when?". Production servers answer it with an **audit log**: one structured record per tool call.
+
+### Where to put it
+
+Part 6 argued that cross-cutting concerns belong in front of the tools, written once, rather than inside each tool. The C# SDK provides exactly that hook: **request filters**, which wrap the handling of specific MCP requests. A **call-tool filter** runs around every tool call, whichever tool it is:
+
+```csharp
+builder.Services
+    .AddMcpServer()
+    .WithHttpTransport()
+    .WithToolsFromAssembly()
+    .WithRequestFilters(filters =>
+    {
+        // Audit log: one structured line per tool call: who, which tool, outcome, how long.
+        filters.AddCallToolFilter(next => async (context, cancellationToken) =>
+        {
+            var logger = context.Services!.GetRequiredService<ILoggerFactory>().CreateLogger("McpAudit");
+            var account = context.User?.FindFirst("sub")?.Value
+                ?? context.User?.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value
+                ?? "anonymous";
+            var started = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                var result = await next(context, cancellationToken);
+                logger.LogInformation("Tool {Tool} called by {Account}: {Outcome} in {ElapsedMs} ms",
+                    context.Params?.Name, account, result.IsError == true ? "error" : "ok", started.ElapsedMilliseconds);
+                return result;
+            }
+            catch (ModelContextProtocol.McpException ex)
+            {
+                logger.LogWarning("Tool {Tool} called by {Account} rejected: {Reason}",
+                    context.Params?.Name, account, ex.Message);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Tool {Tool} called by {Account} failed after {ElapsedMs} ms",
+                    context.Params?.Name, account, started.ElapsedMilliseconds);
+                throw;
+            }
+        });
+    });
+```
+
+The shape is the same as ASP.NET Core middleware from Part 6: the filter receives `next`, does something before, calls `next` to run the tool, and does something after. Three calls against HelloMcpHttp produced:
+
+```
+info: McpAudit[0]
+      Tool who_am_i called by user-dyn-517e3324063e46b2bc78502dc346bed4: ok in 6 ms
+info: McpAudit[0]
+      Tool count_my_photos called by user-dyn-517e3324063e46b2bc78502dc346bed4: ok in 15 ms
+warn: McpAudit[0]
+      Tool count_my_photos called by user-dyn-517e3324063e46b2bc78502dc346bed4 rejected: The date range can be at most 366 days. Try a shorter range, such as one month or one year, and ask several times if needed.
+```
+
+A few design choices are worth noticing:
+
+- **Structured logging.** The message uses named placeholders (`{Tool}`, `{Account}`, `{Outcome}`) rather than string concatenation. Logging systems such as Application Insights store those as separate fields, so "every call by this account last Tuesday" becomes a query instead of a text search.
+- **Three outcomes, three levels.** A successful call is information. A call the tool rejected with an `McpException` (bad input the model can fix) is a warning: worth watching in aggregate, not an alarm. Anything else is an error: something broke.
+- **What is not logged.** The tool's arguments and results are deliberately left out. They can contain personal data, and results can be large; an audit log that copies them becomes a second copy of the data, with all the obligations that brings. Log identifiers and outcomes; log content only deliberately, with a reason, and with retention rules.
+- **Durable storage.** Console logs vanish with the container. In production, the audit log must go somewhere durable and queryable (Application Insights, Log Analytics, or a dedicated store), with a retention period that matches the organization's obligations.
+
+### A claim-naming surprise
+
+The first version of this filter logged every caller as **anonymous**, even though every call carried a valid token. The filter looked for a claim named `sub`, and found none.
+
+The cause is a long-standing behaviour of ASP.NET Core's JWT handling: by default it **renames** some standard short claim names to long .NET claim types as tokens are read. `sub` becomes `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier` (the value of `ClaimTypes.NameIdentifier`). The token still says `sub`; the application sees something else. Part 9's `who_am_i` tool only worked because it already had a fallback to `ClaimTypes.NameIdentifier`.
+
+There are two fixes. Code can look for both names, as the filter above now does. Or the renaming can be switched off when configuring JWT bearer authentication, so claims keep the names they have in the token:
+
+```csharp
+.AddJwtBearer(options =>
+{
+    options.MapInboundClaims = false;   // keep "sub", "name", "scope" exactly as the token has them
+    // ...the rest as before
+})
+```
+
+Turning the mapping off is usually the clearer choice for new code, because the claim names in code then match the claim names in tokens and documentation. Whichever is chosen, it should be chosen once and applied everywhere, because the rest of the server (the account service, the audit log, any authorization rules) all depend on finding the right claim.
+
+## Limits at every layer
+
+Part 11 built limits into the tools: date-range caps and page sizes. Production adds limits around them, at more than one layer, because each layer protects against something different.
+
+| Layer | Limit | Protects against |
+| --- | --- | --- |
+| **Tool** | Date-range caps, page sizes, summaries instead of raw lists | Any single call being too heavy |
+| **Server** | Per-account rate limits (ASP.NET Core has built-in rate limiting middleware), request timeouts | One account making too many calls, a slow call tying up the server |
+| **Gateway** | Rate limits and quotas per caller (Part 12) | Floods reaching the server at all |
+| **Data** | Query timeouts, read replicas for read-only traffic, indexes that match the tools' filters | Agent traffic slowing down everything else using the same database |
+
+Agents make this more important than it would be for a human-driven app. A confused model can call the same tool dozens of times in a row, or page through results that it does not need. Per-account limits, applied by user or organization rather than by application, make sure one runaway agent affects only its own account.
+
+When a limit is hit, the response should say so clearly, with when to try again, so that a well-behaved client (or a model reading the error) can back off.
+
+## Monitoring and alerts
+
+Logs answer questions after the fact. **Monitoring** watches the server continuously, and **alerts** wake someone up when it misbehaves.
+
+The signals worth tracking for an MCP server:
+
+| Signal | Why it matters |
+| --- | --- |
+| **Calls per tool, per minute** | Shows usage, and sudden spikes that suggest a looping agent |
+| **Error and rejection rates per tool** | Errors mean something broke; a high rejection rate often means a description is misleading the model |
+| **401 and 403 rates** | A jump can mean an authorization server problem, an expired configuration, or someone probing |
+| **Latency per tool** (median and the slow tail) | Agents wait on every call; slow tools make assistants feel broken |
+| **Response sizes** | Creeping sizes erode the context-window savings from Part 11 |
+| **Dependency health** | The authorization server's key endpoint, the database, any API behind the server |
+
+.NET's built-in support for **OpenTelemetry**, sent to **Azure Monitor and Application Insights**, collects requests, dependencies and logs with very little code, and **health check** endpoints let the hosting platform restart a copy that has stopped answering. Alerts are best kept few and meaningful: a sustained error rate, a spike in authentication failures, a dependency down. Alerts that fire constantly get ignored.
+
+## Cost
+
+An MCP server's bill has two halves, as Part 2 described: the AI tokens belong to whoever uses the assistant, and everything on the server side belongs to whoever runs it.
+
+| Cost | What drives it | How to keep it down |
+| --- | --- | --- |
+| **Compute** | Copies running, and how long they run | Right-size; scale on demand; consider scaling to zero where cold starts are acceptable |
+| **Gateway** | The tier, and sometimes call volume | Choose the tier for the features actually needed (Part 12) |
+| **Database** | Query load from tools | Summaries, caps, paging, read replicas, and caching where it is safe |
+| **Logging and monitoring** | Volume stored and retention | Log identifiers and outcomes, not payloads; set retention deliberately; sample high-volume traces |
+| **Data transfer** | Bytes leaving the cloud | Small responses (Part 11) help here too |
+
+Two habits from the Azure series apply directly: set **budgets** with alerts, so a surprise appears in days rather than at month end, and **tag** resources, so the cost of the MCP server can be seen separately from everything else.
+
+## Changing it safely
+
+### Versioning tools
+
+To the models and hosts that use them, a server's tools are a **contract**: their names, their inputs, and the shape of their outputs. Changing them carelessly breaks agents and integrations in ways that may not be noticed for a while.
+
+- **Adding** a new tool, or a new optional input with a sensible default, is safe.
+- **Renaming** a tool, removing one, making an optional input required, or changing an output's shape is a **breaking change**.
+- For breaking changes, add the new form alongside the old one, give the old one a description that points to the replacement, watch its usage fall in the audit log, and only then remove it.
+
+### Keeping up with the protocol and the SDK
+
+MCP is moving quickly: this topic itself saw a major specification revision and a new major version of the C# SDK. Production servers should pin SDK versions (Part 3), read release notes before upgrading, and keep the operating platform current too, since library versions eventually drop support for older .NET versions.
+
+### Deploying without surprises
+
+The deployment practices from Part 13 carry the weight here: the same image promoted through environments, configuration from outside, Infrastructure as Code, and the after-deployment check that the 401 pointer and the Protected Resource Metadata show the public address. A staged rollout (a new revision receiving a small share of traffic before all of it) catches problems before every user sees them.
+
+## When something goes wrong
+
+A little preparation turns an incident from panic into routine:
+
+- **Know how to switch a tool off.** A misbehaving tool should be removable or disabled quickly, by configuration, without a full release.
+- **Know how to cut off one caller.** Revoking an account's or a client's access (at the authorization server, the gateway, or both) should be a documented step, not an improvisation.
+- **Know how to roll back.** Revisions and pinned images make "go back to yesterday's version" a single command.
+- **Know where the evidence is.** The audit log, request traces and gateway logs should be findable by whoever is on call, with enough retention to investigate.
+
+## Every gotcha, in one checklist
+
+These are the problems this topic actually ran into, in the order they appeared, each with its fix and the part that covers it.
+
+### Protocol and SDK
+
+| Gotcha | Fix | Part |
+| --- | --- | --- |
+| A model can only pick tools from their names and descriptions | Write descriptions that say when to use a tool, what it returns and its limits | 1, 11 |
+| A tool result is resent to the model on every later turn | Keep results small; summarize | 2, 11 |
+| With stdio, anything written to standard output corrupts the protocol | Send all logs to standard error | 3, 4 |
+| `dotnet run` can print build messages to standard output | Add `--verbosity quiet` when a host starts the server | 3 |
+| A new chat can miss a server started after it | Start a new chat, or tick the server's tools | 3 |
+| Two servers offering the same tool name confuse the model | Give tools distinct names; stop duplicates | 5 |
+| Older tutorials use the deprecated HTTP+SSE transport | Use Streamable HTTP | 4 |
+| A stateful server ties each caller to one copy | Stay stateless unless server-initiated messages are truly needed | 5 |
+| A collection-typed setting gains duplicates when bound from configuration | Leave defaults for arrays empty; supply values from configuration | 13 |
+| A package's newest version may not support the project's .NET version | Pin a compatible version; keep .NET current | 3, 9 |
+
+### Identity and tokens
+
+| Gotcha | Fix | Part |
+| --- | --- | --- |
+| A host that receives a bare 401 cannot find where to sign in | Return `WWW-Authenticate` with `resource_metadata`, and publish Protected Resource Metadata | 9 |
+| A token for another server can be replayed against this one | Always validate the audience | 8, 9 |
+| An edited token looks valid until its signature is checked | Validate signature, issuer, audience and lifetime, with pinned algorithms | 8 |
+| A JWT is readable by anyone | Never put secrets in tokens; HTTPS only; never log tokens | 8 |
+| Hosts may identify themselves with a client ID metadata document | Use an authorization server that supports how hosts actually register | 9 |
+| One client trusting a certificate does not mean all clients do | Use publicly trusted certificates; plan local certificates deliberately | 9 |
+| A configuration placeholder for a secret may not reach every client session | Check placeholders first when a configured server is missing from a chat | 6 |
+| Standard claim names are renamed when tokens are read | Set `MapInboundClaims = false`, or check both names consistently | 14 |
+| Forwarding the user's token to another API breaks its audience model | No token passthrough: call downstream with the server's own identity | 9, 13 |
+| A subscription key identifies an application, not a person | Use tokens to identify users; keys for metering applications | 12 |
+
+### Data and tools
+
+| Gotcha | Fix | Part |
+| --- | --- | --- |
+| A tool that takes an account id as an argument leaks data with a valid token | Take the account from the token; never from arguments | 6, 10 |
+| Long random ids feel safe but leak through links and logs | Check access on every object, every time | 10 |
+| "Forbidden" confirms that an object exists elsewhere | Answer "not found" for objects outside the caller's account | 10 |
+| A singleton that caches identity hands it to the next request | Scope per-request services per request | 10 |
+| One tool returning everything costs tens of thousands of tokens | Task-shaped summaries, paging, caps | 11 |
+| Paging without a stable order repeats or skips items | Sort before paging; use opaque cursors | 11 |
+| Text in stored data can steer the model | Treat results as data; return only what is needed; start read-only | 10, 11 |
+| Tool annotations are only hints | Make safety a property of the code, not of the annotation | 11 |
+| Caching per-user responses can serve them to the wrong user | Vary cache keys by user or organization, or do not cache | 12 |
+
+### Hosting and operations
+
+| Gotcha | Fix | Part |
+| --- | --- | --- |
+| Hard-coded addresses tie a build to one environment | Configuration from outside; one build, many environments | 13 |
+| A misconfigured deployment fails on the first real request | Validate settings at startup and fail fast | 13 |
+| Local launch settings are never deployed | Configure listening addresses through the platform | 13 |
+| Inside a container, `localhost` is the container | Use reachable public addresses for dependencies | 13 |
+| Behind a proxy, the server sees an internal address | Apply forwarded headers; check the 401 pointer from outside | 13 |
+| A gateway can be bypassed if the backend is public | Make the backend reachable only through the gateway | 12 |
+| A forgotten `<base />` skips broader policies | Put `<base />` first in each policy section | 12 |
+| A gateway does not reduce the work the backend does | Limits, caps, caching and read replicas | 12, 14 |
+| Logging payloads copies personal data into logs | Log identifiers and outcomes; set retention | 14 |
+
+## Common questions
+
+**Why log tool calls in a filter rather than in each tool?**
+For the same reason authentication lives in front of the tools: written once, applied to every tool automatically, impossible to forget when a new tool is added.
+
+**Why not log the tool's arguments and results?**
+They can contain personal data and can be large. An audit log needs who, what, when and the outcome; copying content into it creates another place where that data must be protected and retained correctly.
+
+**Why did the audit log say "anonymous" for signed-in users?**
+ASP.NET Core renamed the token's `sub` claim to a long .NET claim type when reading it. Turning off inbound claim mapping, or checking both names, fixes it.
+
+**Where should rate limits live: the server or the gateway?**
+Both can, and often should. The gateway stops floods before they arrive; the server enforces limits that depend on its own knowledge, such as per-account allowances; the tools cap the weight of each call.
+
+**What counts as a breaking change for an MCP server?**
+Renaming or removing a tool, making an optional input required, or changing the shape of an output. Add new forms alongside old ones and retire the old ones once usage has stopped.
+
+**What is the single most useful check after deploying?**
+Call the MCP endpoint without a token from outside, and confirm that the 401's `resource_metadata` pointer and the Protected Resource Metadata both name the public HTTPS address.
+
+## Sources
+
+- [Filters in the MCP C# SDK](https://github.com/modelcontextprotocol/csharp-sdk/blob/main/docs/concepts/filters.md)
+- [Mapping, customizing and transforming claims in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/claims)
+- [Rate limiting middleware in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/performance/rate-limit)
+- [Health checks in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/host-and-deploy/health-checks)
+- [.NET observability with OpenTelemetry](https://learn.microsoft.com/en-us/dotnet/core/diagnostics/observability-with-otel) and [enabling Azure Monitor OpenTelemetry](https://learn.microsoft.com/en-us/azure/azure-monitor/app/opentelemetry-enable)
+- [Create and manage budgets](https://learn.microsoft.com/en-us/azure/cost-management-billing/costs/tutorial-acm-create-budgets)
+- [Azure Well-Architected Framework](https://learn.microsoft.com/en-us/azure/well-architected/)
+- [MCP security best practices](https://modelcontextprotocol.io/docs/2025-11-25/tutorials/security/security_best_practices)

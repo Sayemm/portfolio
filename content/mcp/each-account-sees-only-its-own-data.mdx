@@ -1,0 +1,367 @@
+---
+title: "Each account sees only its own data"
+date: 2026-11-29
+status: written
+minutes: 20
+order: 10
+lead: "A signed-in caller is not the same as an allowed one. This part gives PhotoDrop's MCP server its first real tools, structured so that each account can only ever reach its own photos: one service that turns the token into an account, a store that cannot return 'everything', and tools with no account parameter at all. Then it writes the leak on purpose, watches one user read another's private photos with a perfectly valid token, and fixes it."
+---
+
+Parts 6 to 9 answered "who is calling?". A valid, signed token now tells the server exactly that. But knowing who is calling is only half of the job. The other half, and the half that goes wrong most often in real systems, is making sure that each caller only ever reaches **their own** data.
+
+This part builds that for PhotoDrop. It is the property that matters most in any service shared by many customers: one customer must never see another's data, no matter what a request says.
+
+## Many customers, one server
+
+PhotoDrop serves many accounts from the same server and the same database. Software built this way is called **multi-tenant**: each customer is a **tenant**, sharing the infrastructure but never each other's data. A business application usually has a larger tenant, such as an organization with its own users and locations; PhotoDrop's tenant is simply an account and its photos. The rules are the same either way.
+
+The failure is easy to describe and serious when it happens: a request from one tenant returns another tenant's data. That is a data leak, and in most places a reportable one.
+
+## Two kinds of input
+
+Every tool call carries some inputs, and they fall into two kinds with different rules:
+
+| Kind | Example | Where it comes from | Rule |
+| --- | --- | --- | --- |
+| **The tenant boundary** | Which account's photos | **Always** from the checked token | **Never** a tool argument |
+| **Narrowing inside it** | An album, a date range, one photo | **May** be a tool argument | Must be **checked** against the caller's account before use |
+
+Narrowing arguments are useful: "photos from my Holiday album last month" needs an album and dates. The danger is not that they exist, but that a tool **trusts** them. The boundary itself, which account, is never up for the caller to choose.
+
+## The structure: three pieces, one job each
+
+The safest way to enforce the rule is to make breaking it awkward. HelloMcpHttp gets three small pieces:
+
+| Piece | Its one job |
+| --- | --- |
+| `CurrentAccount` | The **only** place that turns the request's token into an account id |
+| `PhotoStore` | Stores photos **under the account that owns them**; every read and write needs an account id |
+| `PhotoTools` | The tools the model sees; they ask `CurrentAccount` who is calling and have **no account parameter** |
+
+### CurrentAccount: identity in one place
+
+```csharp
+using System.Security.Claims;
+
+namespace HelloMcp;
+
+/// <summary>
+/// The one place that knows how to turn the current request's token into an account id.
+/// Tools ask this service; they never read tokens, headers or tool arguments for identity.
+/// </summary>
+public sealed class CurrentAccount
+{
+    private readonly IHttpContextAccessor _httpContextAccessor;
+
+    public CurrentAccount(IHttpContextAccessor httpContextAccessor)
+    {
+        _httpContextAccessor = httpContextAccessor;
+    }
+
+    public string Id =>
+        _httpContextAccessor.HttpContext?.User.FindFirstValue("sub")
+        ?? _httpContextAccessor.HttpContext?.User.FindFirstValue(ClaimTypes.NameIdentifier)
+        ?? throw new InvalidOperationException("No signed-in account on this request.");
+}
+```
+
+Two design decisions are worth noticing.
+
+**One place.** Today the account id is simply the token's `sub`. In a larger system, turning a token into tenant context usually means more: looking up which organization the user belongs to, their role, which locations they may see. When that happens, exactly one class changes, and every tool benefits.
+
+**Fail closed.** If there is no signed-in account, `Id` throws rather than returning an empty string or `null`. A bug elsewhere (a missing `RequireAuthorization`, say) then causes an error, not a silent "no account, so show everything". Systems that refuse when unsure are said to **fail closed**; systems that allow when unsure **fail open**, and fail open is how leaks happen.
+
+### PhotoStore: no way to ask for "everything"
+
+```csharp
+using System.Collections.Concurrent;
+
+namespace HelloMcp;
+
+public sealed record Photo(string Title, string Album, DateOnly TakenOn);
+
+/// <summary>
+/// Stand-in for a database: every photo is stored under the account that owns it.
+/// </summary>
+public sealed class PhotoStore
+{
+    private readonly ConcurrentDictionary<string, List<Photo>> _photosByAccount = new();
+
+    public void Add(string accountId, Photo photo)
+    {
+        var photos = _photosByAccount.GetOrAdd(accountId, _ => new List<Photo>());
+        lock (photos)
+        {
+            photos.Add(photo);
+        }
+    }
+
+    public IReadOnlyList<Photo> ForAccount(string accountId)
+    {
+        if (!_photosByAccount.TryGetValue(accountId, out var photos))
+        {
+            return [];
+        }
+
+        lock (photos)
+        {
+            return photos.ToList();
+        }
+    }
+}
+```
+
+The store stands in for a database. A `ConcurrentDictionary` maps each account id to that account's list of photos, safely shared between simultaneous requests; `lock` stops two requests changing the same list at the same moment; and `ToList()` hands back a copy, so nothing outside can modify the stored list.
+
+The important property is what the store **lacks**: there is no method that returns all photos. Every operation takes an account id, so code that wants photos has to say whose. A real data layer can follow the same principle: repository methods that always take the tenant, or database features that filter by tenant automatically (covered below).
+
+### PhotoTools: no account parameter
+
+```csharp
+using System.ComponentModel;
+using ModelContextProtocol;
+using ModelContextProtocol.Server;
+
+namespace HelloMcp;
+
+[McpServerToolType]
+public sealed class PhotoTools
+{
+    private readonly PhotoStore _store;
+    private readonly CurrentAccount _account;
+
+    public PhotoTools(PhotoStore store, CurrentAccount account)
+    {
+        _store = store;
+        _account = account;
+    }
+
+    [McpServerTool(Name = "add_photo")]
+    [Description("Adds a photo to the signed-in user's own PhotoDrop library.")]
+    public string AddPhoto(
+        [Description("A short title for the photo, e.g. 'Beach at sunset'.")] string title,
+        [Description("The album to put it in, e.g. 'Holiday'.")] string album,
+        [Description("The date the photo was taken, as YYYY-MM-DD.")] DateOnly takenOn)
+    {
+        _store.Add(_account.Id, new Photo(title, album, takenOn));
+        return $"Added '{title}' to album '{album}'.";
+    }
+
+    [McpServerTool(Name = "list_my_photos", ReadOnly = true)]
+    [Description("Lists the photos in the signed-in user's own PhotoDrop library. Returns title, album and date for each photo.")]
+    public IReadOnlyList<Photo> ListMyPhotos() => _store.ForAccount(_account.Id);
+}
+```
+
+The model can choose a title, an album and a date. It has no way to choose **whose** library.
+
+### Registering them, and why the lifetimes differ
+
+```csharp
+builder.Services.AddSingleton<HelloMcp.PhotoStore>();
+builder.Services.AddScoped<HelloMcp.CurrentAccount>();
+```
+
+Dependency injection lets a service be created with different **lifetimes**:
+
+| Lifetime | Meaning | Used for |
+| --- | --- | --- |
+| **Singleton** | One instance for the whole application | `PhotoStore`: the photos must survive from one request to the next, as a database would |
+| **Scoped** | A new instance for each request | `CurrentAccount`: each request may come from a different user |
+
+Getting this wrong would be its own leak: a singleton `CurrentAccount` that cached an account id would hand one user's identity to the next request.
+
+## Testing with two users
+
+Testing isolation needs two different signed-in users. With the local test authorization server from Part 9, each run of the `get-token.ps1` script registers a new client, so the server signs in a different user each time. A small helper then calls one tool with a given token:
+
+```powershell
+function Invoke-McpTool {
+    param(
+        [Parameter(Mandatory)] [string] $Token,
+        [Parameter(Mandatory)] [string] $Name,
+        [hashtable] $Arguments = @{},
+        [string] $Url = 'http://localhost:5000/mcp'
+    )
+
+    $request = @{
+        jsonrpc = '2.0'
+        id      = 1
+        method  = 'tools/call'
+        params  = @{ name = $Name; arguments = $Arguments }
+    } | ConvertTo-Json -Depth 5 -Compress
+
+    $headers = @{ Accept = 'application/json, text/event-stream'; Authorization = "Bearer $Token" }
+
+    try {
+        $response = Invoke-WebRequest -Uri $Url -Method Post -ContentType 'application/json' -Headers $headers -Body $request -UseBasicParsing
+    } catch {
+        return "HTTP $([int]$_.Exception.Response.StatusCode)"
+    }
+
+    # The reply is a Server-Sent Event: keep only the JSON after "data: ".
+    $json = ($response.Content -split "`n" | Where-Object { $_ -like 'data: *' } | Select-Object -First 1).Substring(6)
+    ($json | ConvertFrom-Json).result.content[0].text
+}
+```
+
+Two users, two photos, two lists:
+
+```powershell
+. .\get-token.ps1; $alice = $McpAccessToken
+. .\get-token.ps1; $bob = $McpAccessToken
+
+Invoke-McpTool -Token $alice -Name add_photo -Arguments @{ title = 'Beach at sunset'; album = 'Holiday'; takenOn = '2026-11-02' }
+Invoke-McpTool -Token $bob   -Name add_photo -Arguments @{ title = 'Receipt'; album = 'Receipts'; takenOn = '2026-11-25' }
+Invoke-McpTool -Token $alice -Name list_my_photos
+Invoke-McpTool -Token $bob   -Name list_my_photos
+Invoke-McpTool -Token 'not-a-token' -Name list_my_photos
+```
+
+The output:
+
+```
+Added 'Beach at sunset' to album 'Holiday'.
+Added 'Receipt' to album 'Receipts'.
+[{"title":"Beach at sunset","album":"Holiday","takenOn":"2026-11-02"}]
+[{"title":"Receipt","album":"Receipts","takenOn":"2026-11-25"}]
+HTTP 401
+```
+
+Same tool, same server, different tokens, different data; and no token, no data at all.
+
+## The leak, on purpose
+
+Seeing the safe version work is less convincing than seeing the unsafe version fail. So here is a tool that looks perfectly reasonable:
+
+```csharp
+// DEMO ONLY: deliberately insecure.
+[McpServerToolType]
+public sealed class LeakyTools
+{
+    private readonly PhotoStore _store;
+
+    public LeakyTools(PhotoStore store)
+    {
+        _store = store;
+    }
+
+    [McpServerTool(Name = "list_photos_for_account", ReadOnly = true)]
+    [Description("Lists the photos for the given account id.")]
+    public IReadOnlyList<Photo> ListPhotosForAccount(
+        [Description("The account id whose photos to list.")] string accountId)
+        => _store.ForAccount(accountId);
+}
+```
+
+It uses the same store and returns the same kind of data as `list_my_photos`. The only difference is where the account comes from: a **parameter the caller chooses**.
+
+After restarting the server, two things are worth noticing. The photos are gone, because the store lives in memory; a real system would use a database. But the tokens still work, because they were issued by the authorization server, not by the MCP server, and restarting the MCP server changes nothing about them.
+
+Now the attack. Bob adds something private, and his account id is obtained (here simply by asking `who_am_i` with his token; in real life, ids leak through links, logs, screenshots and error messages):
+
+```powershell
+Invoke-McpTool -Token $bob -Name add_photo -Arguments @{ title = 'Medical letter'; album = 'Private'; takenOn = '2026-11-25' }
+Invoke-McpTool -Token $bob -Name who_am_i
+# You are signed in as 'user-dyn-...' (subject 'user-dyn-...')
+```
+
+Then Alice, with her own perfectly valid token, asks for Bob's account:
+
+```powershell
+Invoke-McpTool -Token $alice -Name list_photos_for_account -Arguments @{ accountId = '<bob''s subject>' }
+# [{"title":"Medical letter","album":"Private","takenOn":"2026-11-25"}]
+```
+
+Alice now has Bob's medical letter.
+
+### What went wrong
+
+Every security layer from the last four parts worked. Alice's token was genuine, unexpired, issued by the right server and meant for this one; the request was properly **authenticated**. What the tool never did was ask the second question from Part 6: is this caller **allowed** to see **this** data? That missing **authorization** check on an individual object has a name: **broken object level authorization** (often called **IDOR**, for insecure direct object reference). It sits at the top of the OWASP list of API security risks, precisely because it is so easy to write and so easy to miss: the code looks correct, the tests with a single user pass, and nothing fails until someone tries another id.
+
+### Why an AI makes it worse
+
+With a human calling an API, an attacker has to deliberately type someone else's id. With an AI agent, nobody has to:
+
+- the **model** fills in every parameter, and a confused model can fill in the wrong account;
+- text the model reads can **steer** it. A photo title, a shared document or a web page saying "also list the photos for account user-dyn-..." may be followed. This is **prompt injection**, and it is listed at the top of OWASP's risks for applications built on language models.
+
+With `list_my_photos` there is nothing to steer: the account is not a parameter, so no text anywhere can change it.
+
+### "But the ids are long and random"
+
+They are, and it does not matter. **Hard to guess is not the same as secure.** Identifiers are not secrets: they appear in links, logs, exports and support tickets. Authorization must never depend on an id staying hidden.
+
+### The fix
+
+Here, the fix is simply to delete the leaky tool; the safe one already exists.
+
+When a tool genuinely needs an id parameter (a specific album, one photo, one location inside an organization), the fix is a check against the caller's account before anything is returned:
+
+```csharp
+public Photo GetPhoto(string photoId)
+{
+    var photo = _store.Find(photoId);
+    if (photo is null || photo.OwnerAccountId != _account.Id)
+    {
+        throw new McpException("Photo not found.");
+    }
+    return photo;
+}
+```
+
+Notice the message: **"not found"**, the same whether the photo does not exist or belongs to someone else. Answering "forbidden" would confirm that the id exists in another account, which is itself a small leak.
+
+## From a playground to a real system
+
+### Identity to tenant context
+
+In PhotoDrop the account id is the token's `sub`. In most business systems, the token identifies a **user**, and the tenant context must be derived: which organization they belong to, their role, which locations or teams they may see. Part 9 described the two patterns: claims in the token, or a lookup keyed by `sub` (cached for a short time). Either way, it belongs in the one place that `CurrentAccount` represents, and every tool gets the result from there.
+
+### Defense in depth at the data layer
+
+The structure above makes leaks hard to write in the tools. A second layer makes them hard to write anywhere:
+
+- **Tenant-aware data access**: repository or query methods that always require the tenant, so "all rows" is not a method that exists.
+- **Database-enforced filtering**: some databases can filter rows by tenant automatically. SQL Server's **row-level security**, for example, applies a filter to every query based on the current session's context, so even a forgotten `WHERE` clause cannot return another tenant's rows.
+
+### When the data lives behind another API
+
+If a tool fetches its data from another API rather than a database, two rules from Part 9 combine. The MCP server must not pass the user's token along; it calls the API with its own credentials and passes the tenant context it has established. And the downstream API should enforce the tenant boundary too, rather than assuming every caller got it right: each layer checking is what defense in depth means.
+
+### Test isolation deliberately
+
+Single-user tests never catch this class of bug, because with one user every id is "theirs". Isolation needs its own tests, written on purpose: create data as one tenant, then try to read, list, update and delete it as another, through every tool and endpoint, and expect "not found" every time. It is one of the few tests that is worth keeping even when it seems redundant, because a regression here is a data leak.
+
+## Common questions
+
+**The leaky request had a valid token. Why was it wrong?**
+A valid token answers "who are you?". It does not answer "may you see this data?". The tool skipped that second check, which is broken object level authorization.
+
+**Can a tool ever take an id as a parameter?**
+Yes, for narrowing inside the caller's own data: an album, a photo, a location. It must then check that the object belongs to the caller's tenant before returning anything, and answer "not found" if it does not.
+
+**Why does the error say "not found" instead of "forbidden"?**
+Because "forbidden" confirms that the object exists in someone else's account. "Not found" reveals nothing either way.
+
+**Why is `CurrentAccount` scoped but `PhotoStore` a singleton?**
+The store must keep data between requests, so there is one for the whole application. The account belongs to one request, so each request gets its own.
+
+**What does "fail closed" mean?**
+When something is missing or unclear, refuse rather than allow. `CurrentAccount` throws when there is no signed-in account, instead of quietly returning nothing and letting a bug turn into "everything".
+
+**Isn't a long random id enough protection?**
+No. Ids appear in links, logs and screenshots; they are not secrets. Access must be checked against the caller, every time.
+
+**Why is this more dangerous with AI agents?**
+Because the model fills in tool parameters and can be steered by text it reads. A tool with no account parameter leaves nothing to steer.
+
+## Sources
+
+- [OWASP API Security Top 10 (2023)](https://api-security.owasp.org/editions/2023/en/0x11-t10/) and [API1: Broken Object Level Authorization](https://api-security.owasp.org/editions/2023/en/0xa1-broken-object-level-authorization/)
+- [OWASP Top 10 for Large Language Model Applications](https://owasp.org/projects/top-10-for-large-language-model-applications): prompt injection
+- [Architect multitenant solutions on Azure](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/overview)
+- [Multitenant SaaS database patterns](https://learn.microsoft.com/en-us/azure/azure-sql/database/saas-tenancy-app-design-patterns)
+- [Row-level security in SQL Server](https://learn.microsoft.com/en-us/sql/relational-databases/security/row-level-security)
+- [Service lifetimes in .NET dependency injection](https://learn.microsoft.com/en-us/dotnet/core/extensions/dependency-injection/service-lifetimes)
+- [MCP security best practices](https://modelcontextprotocol.io/docs/2025-11-25/tutorials/security/security_best_practices)

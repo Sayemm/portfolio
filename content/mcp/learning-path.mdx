@@ -1,0 +1,66 @@
+---
+title: "Learning path: MCP servers from zero"
+date: 2026-11-28
+status: written
+minutes: 5
+order: 0
+lead: "The ordered path through the Model Context Protocol: what it is and why it exists, how an AI agent actually uses a tool, building a first MCP server in C#, then moving it from a laptop to the internet, securing it, designing good tools and running it in Azure. Two small projects grow through it, and every part ends by answering the questions that most often cause confusion at that stage."
+---
+
+This is the map for learning MCP servers from the ground up. It assumes no prior knowledge of how AI agents talk to other systems: having used a chat assistant is enough. Words such as "tool", "agent", "host", "transport" and "token" are easy to nod along to without really understanding, so each one is built up from scratch. The parts are ordered so that each idea rests on the one before, and each part ends with the common questions at that stage, answered properly.
+
+The same two rules as every series in this notebook apply. **No forward references**: no part leans on a term an earlier part has not built. And **no permanent black boxes**: every "the AI just does X" gets opened at least once.
+
+## The two projects
+
+Concepts stick when they have to do a job, so two small projects run through the path.
+
+**HelloMcp** is the warm-up: a tiny MCP server with two tools, one that greets someone by name and one that rolls a die. It has no data and no security. Its whole purpose is to make the moving parts visible: what the AI sees, what it sends, and what comes back.
+
+**PhotoDrop** is the real one. It is the photo-upload service from the Azure series, and later parts give it an MCP server so that an AI assistant can answer questions such as "how many photos did I upload this month?" or "which of my albums is the largest?". That raises every hard question at once: the server must be reachable over the internet, it must know who is asking, and each account must only ever see its own photos.
+
+<Diagram title="Where the path goes">
+  <DiagramRow>
+    <DiagramNode title="HelloMcp" sub="on your laptop" items="two toy tools, no security" />
+    <DiagramArrow label="grows into" />
+    <DiagramNode title="An HTTP MCP server" sub="reachable by URL" items="same tools, new door" />
+    <DiagramArrow label="grows into" />
+    <DiagramNode title="PhotoDrop MCP" sub="hosted in Azure" items="signed-in users, only their own photos" />
+  </DiagramRow>
+</Diagram>
+
+**Local first.** Everything up to hosting runs on a laptop with the .NET SDK, VS Code and an AI assistant that supports MCP. The hosting parts reuse what the Azure series already set up.
+
+## The parts
+
+**Part 1: What MCP is and why it exists.** A model knows a lot, but nothing about your data. The three roles (host, client, server), why an agent and an MCP server are different things, how tools, resources and prompts work together (a prompt is a ready-written recipe that tells the model which tools to use), where agent skills fit, and when a model calls a tool versus answering from what it already knows.
+
+**Part 2: The agent loop.** Exactly what happens between typing a prompt and reading the answer: who sends what to whom, why a tool's result goes back to the model instead of straight to the screen, why the model needs the whole conversation every time, and who pays for which part.
+
+**Part 3: Your first MCP server in C#.** Building HelloMcp step by step with the official C# SDK: why that "SDK" is really a set of NuGet packages, how NuGet picks the right build for your .NET version, the packages and why each is there, the attributes that turn a method into a tool, why the description is the most important line you write, connecting it to VS Code, and proving the answer really came from your code.
+
+**Part 4: stdio, plainly.** What "stdio" actually means, why a stray `Console.WriteLine` can break a server, and the difference between how the AI reaches your server and what your server reaches.
+
+**Part 5: HTTP transport and stateless servers.** Giving the same tools a URL: a small web app, calling it by hand with plain HTTP requests, connecting VS Code by address, and the idea underneath it all: what the initialize greeting is, stateful versus stateless servers, and why a public server should be stateless.
+
+**Part 6: Who is calling?** Authentication versus authorization, the system that issues tokens versus the systems that check them, why the checks belong in front of the tools, and a first lock on HelloMcpHttp: a token check in middleware and a tool that learns the caller from the request.
+
+**Part 7: OAuth from the beginning.** The problem OAuth solves, its four roles, the journey from a click to a token, scopes and consent, access, refresh and ID tokens, the flows for apps with and without a person present, PKCE, how an authorization server knows which app is asking, and discovery.
+
+**Part 8: Inside a token.** JSON Web Tokens taken apart: base64url, the header and the claims, how a signature lets anyone check what only one server could make, key sets and rotation, the four checks and the attack each one stops, and a hands-on forgery that fails.
+
+**Part 9: OAuth for MCP servers.** The rules MCP adds to OAuth, the seven-step journey from a server's address to a tool call, a full local build with a test authorization server, the whole sign-in performed by hand, two lessons from connecting a real host, and what changes in production.
+
+Parts 7 to 9 are the overview; the full treatments are the [OAuth 2.0 and OpenID Connect](/notes/oauth/learning-path) and [OAuth for MCP Servers](/notes/mcp-oauth/learning-path) topics.
+
+**Part 10: Each account sees only its own data.** Multi-tenancy, the two kinds of tool input, a structure that makes leaks hard to write (one place for identity, a store that cannot return everything, tools with no account parameter), a deliberate leak with a valid token, and how to fix and test for it.
+
+**Part 11: Designing good tools.** What one careless tool costs, measured, and eight rules for better ones: task-shaped tools, descriptions that say when to use them, constrained inputs, small outputs, limits and cursor paging, errors that teach, read-only first, and results treated as data.
+
+**Part 12: Azure API Management.** Why gateways exist, APIM's three components and the journey of a request, APIs, backends, products and subscription keys (and why a key is not a user), policies and their inheritance, passing the caller's identity to the backend safely, networking, tiers, and APIM's MCP features and how to secure them.
+
+**Part 13: Hosting an MCP server in Azure.** What a host must provide, where an MCP server can run, the common shapes a hosted server takes, configuration out of the code, a container, two lessons learned locally (localhost inside a container, and addresses behind a proxy), and a full deployment to Azure Container Apps, step by step.
+
+**Part 14: Running it in production.** An audit log of every tool call built with an SDK filter (and the claim-naming surprise it surfaced), limits at every layer, monitoring and alerts, cost, versioning tools, incident readiness, and every gotcha from the whole path gathered into one checklist.
+
+<NoteToSelf>MCP is moving quickly. The specification had a major revision in July 2026, and the C# SDK followed with version 2. Wherever a detail depends on a version, the part says which one, and the topic's links page points at the official sources to check against.</NoteToSelf>

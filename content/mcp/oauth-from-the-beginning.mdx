@@ -1,0 +1,307 @@
+---
+title: "OAuth from the beginning: how permission becomes a token"
+date: 2026-11-29
+status: written
+minutes: 24
+order: 7
+lead: "OAuth is the standard behind every 'Sign in with...' button and every AI assistant that connects to a remote MCP server. This part builds it from nothing: the problem it solves, the four roles every OAuth setup has, the journey from a click to a token, scopes and consent, the three kinds of token, the flows for apps with and without a human present, PKCE, how an authorization server knows which app is asking, and how all of it is discovered automatically."
+---
+
+Part 6 separated two questions (who are you, and what may you do) and two moments (getting a token, and showing it). It also promised that real sign-in would replace the demo tokens. Before building that, the standard behind it deserves a proper explanation, because almost every confusing word in the next two parts comes from it.
+
+This part assumes no knowledge of OAuth at all. It uses one running example from start to finish, then connects each idea back to MCP at the end. The next part opens up a token itself, and the part after that builds everything on HelloMcpHttp.
+
+## The problem: sharing a password
+
+Imagine two services:
+
+- **PhotoDrop**, where you keep your photos;
+- **PrintShop**, a separate company that prints photos and posts them to you.
+
+You want PrintShop to print some of your PhotoDrop photos. PrintShop therefore needs to read them. The oldest and worst way to make that happen is for PrintShop to ask for **your PhotoDrop username and password**, sign in as you, and download what it needs.
+
+Everything about that is bad:
+
+| Problem | Why it hurts |
+| --- | --- |
+| **Too much power** | With your password, PrintShop can do anything you can: delete photos, change your email, close your account |
+| **No end date** | It keeps working until you change your password |
+| **No way to take it back selectively** | To stop PrintShop, you must change your password, which also logs out everything else you use |
+| **Your password spreads** | It now sits in PrintShop's database too; if PrintShop is breached, so is your PhotoDrop account |
+| **PhotoDrop cannot tell who is who** | Every request looks like you, so PhotoDrop cannot see that a third party is involved |
+
+What you actually want to say is much narrower: "PrintShop may **read** my photos, **for a while**, and I can **cancel** that at any time, and PrintShop never learns my password."
+
+## The idea: a limited pass instead of a password
+
+That narrower thing is called **delegated access**, and **OAuth** is the standard way to grant it. Instead of a password, PrintShop receives a **token**: a pass that carries a specific, limited permission.
+
+A car's **valet key** is the classic picture. You hand the valet a special key that starts the car but cannot open the boot or the glovebox. The valet can do the one job they need, nothing more, and you never hand over your own key.
+
+OAuth produces valet keys for software. The current version in use everywhere is **OAuth 2.0**; a consolidated revision, **OAuth 2.1**, folds in a decade of security lessons (and removes some unsafe options, covered below).
+
+## The four roles
+
+Every OAuth setup has the same four participants. Learning their names is most of the battle, because every document about OAuth, including the MCP specification, uses them.
+
+| Role | Who it is | In the PrintShop story | In an MCP setup |
+| --- | --- | --- | --- |
+| **Resource owner** | The person whose data it is | You | The person using the AI assistant |
+| **Client** | The app that wants access | PrintShop | The AI host, such as VS Code or an AI assistant |
+| **Authorization server** | Confirms who the user is, asks their consent, and **issues tokens** | PhotoDrop's sign-in service | The sign-in system the MCP server trusts |
+| **Resource server** | Holds the data and **checks tokens** | PhotoDrop's photo API | **The MCP server** |
+
+Two things are worth noticing.
+
+**"Client" does not mean "the user's computer".** In OAuth, the client is the *application* asking for access. PrintShop's servers are a client; so is a desktop app or an AI host.
+
+**The authorization server and the resource server are often run by the same company but are different jobs.** PhotoDrop's sign-in service hands out tokens; PhotoDrop's photo API only checks them. In larger setups they are entirely separate systems, sometimes run by different companies: a hosted identity service issues tokens, and many independent APIs accept them. This is exactly the split from Part 6: reception prints the badge, the security desk checks it.
+
+## The journey from a click to a token
+
+Here is the whole story at walking pace. You are on PrintShop's website and click **Connect your PhotoDrop account**.
+
+<Diagram title="From a click to a token">
+  <DiagramRow>
+    <DiagramNode title="1. Redirect" sub="client to browser" items="PrintShop sends your browser to PhotoDrop's sign-in page" />
+    <DiagramArrow />
+    <DiagramNode title="2. Sign in" sub="at the authorization server" items="you prove who you are to PhotoDrop" />
+    <DiagramArrow />
+    <DiagramNode title="3. Consent" sub="at the authorization server" items="PrintShop wants to read your photos: allow?" />
+  </DiagramRow>
+  <DiagramArrow down label="you click Allow" />
+  <DiagramRow>
+    <DiagramNode title="4. A code comes back" sub="through the browser" items="a short-lived one-time code" />
+    <DiagramArrow />
+    <DiagramNode title="5. Code for token" sub="client to authorization server" items="PrintShop swaps the code for an access token" />
+    <DiagramArrow />
+    <DiagramNode title="6. Use the token" sub="client to resource server" items="PrintShop calls the photo API with the token" />
+  </DiagramRow>
+</Diagram>
+
+1. **PrintShop redirects your browser** to PhotoDrop's authorization server, with a message attached in the address: "this is PrintShop; it would like permission to read photos; when you are done, send the user back to this address".
+2. **You sign in at PhotoDrop.** You type your password into **PhotoDrop's own page**. PrintShop never sees it. This is authentication.
+3. **PhotoDrop asks for your consent**: "PrintShop would like to read your photos. Allow?" This is where you decide what PrintShop may do.
+4. **PhotoDrop sends your browser back to PrintShop** with a **code** in the address: a short, random, single-use string.
+5. **PrintShop swaps the code for an access token**, by calling PhotoDrop's authorization server directly, server to server, not through your browser.
+6. **PrintShop calls PhotoDrop's photo API** with the token in the `Authorization` header. The API checks the token and returns your photos.
+
+From then on, PrintShop repeats step 6 whenever it needs to, until the token expires.
+
+### Why a code, and then a token?
+
+Step 4 and step 5 look like a detour. Why not hand PrintShop the token directly in step 4?
+
+Because of **which channel** each step uses. Steps 1 to 4 travel through the **browser**: redirects and addresses that can end up in browser history, in server logs, or in front of a malicious browser extension. This is called the **front channel**, and it is the less trustworthy of the two. Step 5 is a direct call from the client to the authorization server, over HTTPS, called the **back channel**.
+
+So the valuable thing, the token, only ever travels on the back channel. The front channel carries a **code**, which on its own is nearly worthless: it expires within minutes, works only once, and (as the PKCE section below shows) is useless to anyone except the app that started the sign-in.
+
+### Why the redirect address must be registered
+
+In step 1, PrintShop says where to send the user back. If anyone could choose that address, an attacker could start a sign-in pretending to be PrintShop and ask for the code to be sent to **their** site. So the authorization server only ever sends codes to **redirect addresses registered in advance** for that client, and rejects anything else. That is why redirect addresses keep appearing in OAuth configuration.
+
+## Scopes and consent
+
+In step 3, the consent screen did not say "PrintShop wants access to your account". It said "PrintShop wants to **read your photos**". That precision comes from **scopes**.
+
+A **scope** is a named permission that a client asks for, such as `photos.read`, `photos.write` or `profile`. The client lists the scopes it wants in step 1; the user sees them on the consent screen; the token issued in step 5 records the ones that were granted. Good clients ask for the **smallest set of scopes** that does the job, which is called **least privilege**.
+
+### Scopes are not roles
+
+This distinction clears up a lot of confusion later:
+
+| | A scope | A role |
+| --- | --- | --- |
+| Describes | What the **app** may do on the user's behalf | What the **user** may do at all |
+| Decided by | The user, at consent | The service, in its own records |
+| Example | PrintShop may *read photos* | This user is an *album admin* |
+
+What an app can actually do is the **overlap** of the two. If you can only view an album (your role), granting PrintShop `photos.write` does not let it edit that album: it can never do more than you can. And if you are an admin but granted PrintShop only `photos.read`, it cannot use your admin powers. A resource server should check **both**: the scope in the token, and the user's own permissions.
+
+## Three kinds of token
+
+OAuth and its companion standard use three kinds of token, with different jobs:
+
+| Token | What it says | Lifetime | Who reads it |
+| --- | --- | --- | --- |
+| **Access token** | "This client may do these things for this user" | Short: minutes to an hour | The **resource server**, on every request |
+| **Refresh token** | "This client may get new access tokens for this user" | Long: days to months | Only the **authorization server** |
+| **ID token** | "This is who just signed in" | Short | Only the **client app** itself, never an API |
+
+### Why access tokens are short-lived
+
+An access token is a **bearer** token: whoever holds it can use it, with no further proof. If one leaks, through a log file, a compromised machine or a bug, the thief can use it until it expires. Short lifetimes limit that damage to minutes.
+
+But nobody wants to sign in every hour. That is the **refresh token**'s job: when the access token expires, the client quietly sends its refresh token to the authorization server and receives a fresh access token, with no browser and no user involved. Refresh tokens are guarded more carefully (they stay with the client and are only ever sent to the authorization server), and the authorization server can cancel them, which is how "remove access for PrintShop" actually works.
+
+### Where the ID token comes from
+
+OAuth itself only deals in access: what an app may do. It was never designed to tell an app **who** the user is. A standard built on top of it, **OpenID Connect**, adds exactly that: an **ID token** describing the signed-in user, for the client app's own use ("Welcome back, Sam"). Part 6 explained why the same sign-in system is called an *authorization server* in OAuth and an *identity provider* in OpenID Connect: it plays both roles.
+
+Two rules keep the tokens straight:
+
+- **APIs accept access tokens, never ID tokens.** An ID token is addressed to the client app, not to any API.
+- **Clients should not try to read access tokens.** The access token is addressed to the resource server; its format is the resource server's business and may change.
+
+## The flows: how a client gets a token
+
+The journey above is one **flow** (also called a **grant**). OAuth defines several, for different situations. Two matter most today.
+
+### Authorization code with PKCE: a person is present
+
+This is the journey above: a browser, a sign-in page, a consent screen, a code, a token. It is the flow for any app acting **on behalf of a person who is there to sign in**: websites, desktop and mobile apps, command-line tools, and AI hosts connecting to MCP servers. The "with PKCE" part is a protection added on top, explained in its own section below.
+
+### Client credentials: no person at all
+
+Sometimes there is no user. A nightly job at PrintShop that tidies up its own print queue, or a backend service calling another backend service, acts as **itself**. In the **client credentials** flow, the client proves its own identity directly to the authorization server, with a secret or a certificate, and receives an access token **for itself**. No browser, no sign-in page, no consent screen, no refresh token (it can simply ask again).
+
+| | Authorization code with PKCE | Client credentials |
+| --- | --- | --- |
+| Is a person present? | Yes, to sign in | No |
+| Whose identity is in the token? | The user's (with the client noted too) | Only the client's |
+| Typical use | Apps acting for people | Backend services, scheduled jobs, automated agents |
+| Consent screen | Yes | No; an administrator grants permissions in advance |
+
+### Refreshing, and the rest
+
+Using a refresh token is technically a flow of its own (the **refresh token** grant). There is also a **device code** flow for devices without a good browser, such as a TV or a terminal: the device shows a short code, and you type it into a browser on your phone.
+
+And two older flows are worth recognizing only so they can be avoided. The **implicit** flow returned the token directly through the browser, on the front channel; the **password** flow had the app collect the user's password, exactly the problem OAuth exists to solve. OAuth 2.1 **removes both**.
+
+## PKCE: making a stolen code useless
+
+PKCE (pronounced "pixie", short for Proof Key for Code Exchange) fixes one specific weakness in the authorization code flow.
+
+### The problem
+
+Some clients cannot keep a secret. A **confidential client** runs on a server its owner controls, so it can hold a secret that proves its identity when swapping a code. A **public client** runs on the user's own device (a desktop app, a mobile app, a command-line tool, an AI host), where any secret built into it can be extracted by anyone who downloads the app. So a public client has nothing that proves "the app swapping this code is the same app that asked for it".
+
+That leaves a gap. If a malicious app on the same device intercepts the code as the browser hands it back (for example by registering to receive the same kind of redirect), it can race the real app to the token endpoint and swap the code first.
+
+### The fix
+
+PKCE adds a one-time secret that is created fresh for **each** sign-in:
+
+1. **Before** sending the user to sign in, the client invents a long random string, the **code verifier**, and keeps it to itself.
+2. It computes a **fingerprint** of the verifier (a SHA-256 hash, explained in the next part), called the **code challenge**, and sends **only the challenge** with the sign-in request.
+3. The authorization server remembers the challenge alongside the code it issues.
+4. When **swapping** the code for a token, the client must send the **verifier itself**.
+5. The authorization server computes the verifier's fingerprint and checks that it matches the remembered challenge. If it does not, no token.
+
+A thief who intercepts the code never saw the verifier: it was never sent anywhere until the final, direct swap. And the challenge that did travel through the browser cannot be turned back into the verifier, because a fingerprint only works one way.
+
+A coat check is a good picture. Handing in your coat, you keep half of a torn ticket and the attendant keeps the other half. Someone who overhears your ticket number still cannot collect the coat; only the half in your pocket matches.
+
+PKCE was invented for public clients but costs nothing, so OAuth 2.1 requires it for **every** client using the authorization code flow. The method that uses SHA-256 is called `S256`; a weaker method that sends the verifier unchanged also exists and should not be used.
+
+## How the authorization server knows which app is asking
+
+Every OAuth request names its client with a **client ID**. That raises a practical question: how does the authorization server learn about a client in the first place, including which redirect addresses are allowed? There are three answers.
+
+| Method | How it works | Good for |
+| --- | --- | --- |
+| **Pre-registration** | An administrator registers the app in advance, by hand, and receives a client ID | A known, fixed set of apps |
+| **Dynamic client registration** | The app registers **itself** by calling a registration endpoint, and receives a client ID on the spot | Many apps, unknown in advance |
+| **Client ID metadata document** | The client ID **is a URL** pointing at a small public JSON file that describes the app; the server fetches it when the app first appears | Many apps, without anyone keeping a registration list |
+
+Pre-registration is simple and strict, but breaks down when there are many possible clients: every AI host that might ever connect to a server cannot be registered by hand. Dynamic registration solved that, but leaves the server with a growing pile of registrations from apps that may have connected once.
+
+The **client ID metadata document** is the newest approach. An app publishes, at a stable web address it controls, a document like this:
+
+```json
+{
+  "client_id": "https://app.example.com/oauth/client.json",
+  "client_name": "Example App",
+  "redirect_uris": ["http://127.0.0.1:33418/", "https://app.example.com/redirect"],
+  "token_endpoint_auth_method": "none"
+}
+```
+
+and simply uses that address as its client ID. An authorization server that sees an unfamiliar URL as a client ID downloads the document, learns the app's name and allowed redirect addresses, and carries on. Nothing needs registering, and because the document lives on the app maker's own domain, the address itself is evidence of who the app is.
+
+## Discovery: how a client finds everything
+
+A client needs several addresses to run a flow: where to send the user to sign in, where to swap codes for tokens, where to register. Rather than configuring them by hand, an authorization server publishes them in a **metadata document** at a well-known address, by convention `/.well-known/oauth-authorization-server` (or the OpenID Connect equivalent, `/.well-known/openid-configuration`). It is the server's address book:
+
+```json
+{
+  "issuer": "https://auth.example.com",
+  "authorization_endpoint": "https://auth.example.com/authorize",
+  "token_endpoint": "https://auth.example.com/token",
+  "registration_endpoint": "https://auth.example.com/register",
+  "jwks_uri": "https://auth.example.com/.well-known/jwks.json",
+  "scopes_supported": ["openid", "profile", "photos.read"],
+  "code_challenge_methods_supported": ["S256"]
+}
+```
+
+| Field | Used for |
+| --- | --- |
+| `issuer` | The server's own name; every token it issues carries it |
+| `authorization_endpoint` | Where the browser is sent to sign in (step 1) |
+| `token_endpoint` | Where codes and refresh tokens are swapped for access tokens (step 5) |
+| `registration_endpoint` | Where apps can register themselves, if supported |
+| `jwks_uri` | Where the server publishes its public keys, so others can check its tokens (next part) |
+| `scopes_supported` | The permissions apps can ask for |
+| `code_challenge_methods_supported` | Which PKCE methods it accepts |
+
+With discovery, a client needs to know only **one** address, the authorization server's, and can work out everything else.
+
+## How it all maps to MCP
+
+Every piece above reappears when an AI host connects to a remote MCP server:
+
+| OAuth idea | In an MCP connection |
+| --- | --- |
+| Resource owner | The person using the AI assistant |
+| Client | The AI host (a public client: it runs on the user's machine) |
+| Resource server | The MCP server, which only checks tokens |
+| Authorization server | Whatever sign-in system the MCP server trusts |
+| Authorization code with PKCE | How the host gets a token when the user connects the server |
+| Scopes | What the host may do on the MCP server, such as `mcp:tools` |
+| Refresh tokens | How the host stays connected without repeated sign-ins |
+| Client ID metadata documents | How hosts usually identify themselves to an authorization server they have never met |
+| Discovery | How the host finds the sign-in system starting from nothing but the MCP server's address |
+
+One link in that chain is missing: how does the host find the **authorization server** in the first place, when all it knows is the MCP server's address? MCP adds a small piece for that, covered in the part after next. First, the next part opens up the access token itself.
+
+## Common questions
+
+**Is OAuth a login system?**
+Not by itself. OAuth grants an app permission to act for a user. Signing in happens along the way, but telling the app *who* the user is belongs to OpenID Connect, built on top of OAuth, which adds the ID token.
+
+**Why not just give the app the password?**
+Because a password grants everything, forever, can only be taken back by changing it everywhere, and spreads to every app that holds it. A token grants a specific permission, expires, can be cancelled on its own, and never exposes the password.
+
+**What is the difference between a scope and a role?**
+A scope says what an app may do on the user's behalf, granted by the user at consent. A role says what the user may do at all, decided by the service. An app can only ever do the overlap of the two.
+
+**Why does the browser bring back a code instead of the token?**
+Because the browser is the less trustworthy channel. The code is short-lived, single-use and, with PKCE, useless to anyone else; the token itself only travels on the direct, server-to-server channel.
+
+**What happens if an access token leaks?**
+Whoever holds it can use it until it expires, which is why access tokens are short-lived and always sent over HTTPS. Refresh tokens can be cancelled at the authorization server, which cuts off new access tokens.
+
+**Why can't a desktop app keep a secret?**
+Because anything shipped inside an app on a user's machine can be extracted by whoever installs it. Such apps are public clients, and PKCE gives them a fresh, one-time secret for each sign-in instead.
+
+**What does PKCE protect against?**
+A stolen authorization code. The app proves, when swapping the code, that it holds the secret verifier whose fingerprint was sent at the start, which an interceptor never saw.
+
+**Why must redirect addresses be registered?**
+So the authorization server only sends codes to addresses that belong to the real app, never to an address an attacker chose.
+
+**What is OAuth 2.1?**
+A consolidation of OAuth 2.0 and the security practices learned since: PKCE for every authorization code flow, no implicit or password flows, and exact matching of redirect addresses.
+
+## Sources
+
+- [RFC 6749: The OAuth 2.0 Authorization Framework](https://datatracker.ietf.org/doc/html/rfc6749): roles, flows, tokens
+- [The OAuth 2.1 Authorization Framework (draft)](https://datatracker.ietf.org/doc/draft-ietf-oauth-v2-1/): the consolidated, safer version
+- [RFC 7636: Proof Key for Code Exchange](https://datatracker.ietf.org/doc/html/rfc7636)
+- [RFC 8414: OAuth 2.0 Authorization Server Metadata](https://datatracker.ietf.org/doc/html/rfc8414)
+- [RFC 7591: OAuth 2.0 Dynamic Client Registration](https://datatracker.ietf.org/doc/html/rfc7591)
+- [OAuth Client ID Metadata Document (draft)](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/)
+- [Microsoft identity platform and the OAuth 2.0 authorization code flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow)
+- [OAuth 2.0 client credentials flow on the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow)
+- [OpenID Connect on the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc)

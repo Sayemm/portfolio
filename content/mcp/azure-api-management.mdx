@@ -1,0 +1,383 @@
+---
+title: "Azure API Management: the gateway in front"
+date: 2026-11-29
+status: written
+minutes: 28
+order: 12
+lead: "An API gateway is a front door that every request passes through, so that security, limits, logging and routing are handled in one place instead of in every service. This part explains Azure API Management from the ground up: its three components, the journey of a request, APIs, operations, backends, products and subscription keys (and why a key is not a user), policies and how they inherit, the tiers and what each can do, networking, and its MCP features: turning a REST API into tools, fronting an existing MCP server, securing both, and passing the caller's identity to the backend safely."
+---
+
+Several earlier parts mentioned a **gateway** in passing: something that can check tokens, limit how often each caller may call, and log every request, before anything reaches the server. Microsoft's gateway product, **Azure API Management** (APIM), also has MCP features of its own. It deserves a part to itself, before the next part puts everything together in Azure.
+
+As always, nothing here assumes prior knowledge.
+
+## Why a gateway exists
+
+Imagine PhotoDrop has grown. It now runs several services: the photo API, a search API, an MCP server, and a billing API. Each of them needs the same things:
+
+- check that the caller is authenticated;
+- stop any one caller from overwhelming it;
+- log every request for troubleshooting and auditing;
+- block known bad addresses;
+- publish documentation for the developers who use it.
+
+Without a gateway, every service implements all of that itself, in slightly different ways, with slightly different bugs. With a gateway, they live in **one place in front of all of them**:
+
+<Diagram title="Without and with a gateway">
+  <DiagramRow>
+    <DiagramNode title="Without" sub="every service repeats the same work" items="photo API: auth + limits + logs, search API: auth + limits + logs, MCP server: auth + limits + logs" />
+    <DiagramArrow label="versus" />
+    <DiagramNode title="With a gateway" sub="one front door" items="gateway: auth + limits + logs, then photo API / search API / MCP server" />
+  </DiagramRow>
+</Diagram>
+
+The work that applies to every request, regardless of what the request is for, is called **cross-cutting concerns**. A gateway's job is to handle cross-cutting concerns once, consistently, so that the services behind it can concentrate on their own job.
+
+Part 6 used the picture of an office building with **one security desk at the entrance** instead of locks on every office door. A gateway is that desk, for a whole campus of buildings.
+
+## What APIM is made of
+
+API Management has three components:
+
+| Component | What it does | Who uses it |
+| --- | --- | --- |
+| **API gateway** | The runtime that every request passes through. It receives the request, applies the rules, forwards it to the backend, and returns the response. Also called the **data plane**. | Callers: apps, scripts, AI hosts |
+| **Management plane** | Where the service is configured: importing APIs, setting rules, managing users and keys, viewing analytics. Also called the **control plane**. | The team running the APIs, through the Azure portal, CLI or code |
+| **Developer portal** | An automatically generated website where developers discover the APIs, read their documentation, and get keys | Developers who want to use the APIs |
+
+The **control plane versus data plane** distinction is the same one from the Azure series: configuring something is a different path from using it.
+
+One more thing is worth knowing early: **APIM does not run anyone's application code.** It is a managed proxy, run by Microsoft. The services behind it (called **backends**) keep running where they always ran, on App Service, Container Apps, Functions or anywhere reachable by HTTP. APIM forwards requests to them.
+
+## The journey of one request
+
+A request to an API behind APIM goes through four stages:
+
+<Diagram title="One request through the gateway">
+  <DiagramRow>
+    <DiagramNode title="1. Inbound" sub="on the way in" items="check token or key, rate limit, rewrite" />
+    <DiagramArrow />
+    <DiagramNode title="2. Backend" sub="just before forwarding" items="choose backend, add backend credentials" />
+    <DiagramArrow />
+    <DiagramNode title="3. Outbound" sub="on the way back" items="remove headers, cache, transform" />
+  </DiagramRow>
+  <DiagramArrow down label="if anything fails" />
+  <DiagramRow>
+    <DiagramNode title="4. On error" sub="instead of the rest" items="shape the error response, log it" />
+  </DiagramRow>
+</Diagram>
+
+1. **Inbound**: rules applied to the request as it arrives. Most security happens here: if the token is invalid, the request stops at the gateway and the backend never sees it.
+2. **Backend**: rules applied just before forwarding, such as choosing which backend to call or attaching the gateway's own credentials.
+3. **Outbound**: rules applied to the response on its way back to the caller.
+4. **On error**: if anything fails, the remaining steps are skipped and these rules shape the error instead.
+
+Those four stages are exactly the four sections of an APIM **policy**, covered below.
+
+## The building blocks
+
+### APIs and operations
+
+An **API** in APIM is a set of **operations**, each mapping to an endpoint on a backend. Importing an API from its **OpenAPI** description creates the operations automatically: `GET /photos`, `GET /photos/{id}`, `POST /photos` and so on. Each API has a URL on the gateway, such as `https://photodrop.azure-api.net/photos`, and APIM maps calls on that URL to the real backend address.
+
+### Backends
+
+A **backend** is a named description of a service APIM forwards to: its address, and optionally how to authenticate to it (a certificate, a managed identity, or a credential kept in a **named value**). Defining backends once lets many APIs share them. Backends can also be grouped into **pools** for load balancing (round-robin, weighted or by priority), and given a **circuit breaker**: if a backend keeps failing, APIM stops sending it traffic for a while and answers with a 503 instead, giving it room to recover.
+
+### Named values
+
+A **named value** is a setting stored in APIM and referenced from rules by name: a backend address, a tenant id, or a secret. Secrets can be held in Key Vault, with the named value only pointing at them, so nothing sensitive is written into the rules themselves.
+
+### Products
+
+A **product** is a package of one or more APIs offered to consumers, such as "PhotoDrop Free" or "PhotoDrop Partner". Products are how APIs are presented in the developer portal, and a product can be **open** (no key needed) or **protected** (a subscription key required). Rules can be attached to a product too, for example a lower rate limit on the free product.
+
+### Subscriptions and keys
+
+A **subscription** (not to be confused with an Azure subscription) is a named pair of **subscription keys**: two long random strings, a primary and a secondary, so that one can be rotated while the other stays in use. A caller sends a key with every request, by default in a header named `Ocp-Apim-Subscription-Key` (or a `subscription-key` query parameter, though headers are safer, as Part 8 explained). Without a valid key, a protected API rejects the call at the gateway.
+
+A subscription can cover one product, one API, or all APIs, and can be assigned to a developer account or created standalone and handed out manually. Keys have no built-in expiry or automatic rotation.
+
+### A subscription key is not a user
+
+This is the most important point in this section. A subscription key says "this request comes from **someone holding this key**": usually an application or an integration partner. It does not say **which person** is using that application, and it proves nothing about them beyond possession of the key.
+
+| | Subscription key | OAuth access token |
+| --- | --- | --- |
+| Identifies | A subscription: usually an app or a partner | A user (and the client app) |
+| Proves | Possession of a long-lived shared string | A signed, short-lived statement from an authorization server |
+| Expires | Not by itself | Yes, within minutes to an hour |
+| Carries claims | No | Yes: `sub`, `aud`, `scope`, and more |
+| Good for | Metering, quotas and identifying calling applications | Knowing who the user is and what they may do |
+
+Keys and tokens are often used **together**: the key identifies and meters the calling application, and the token identifies the user. For anything where data belongs to individual users or organizations, a key alone is not enough, which is exactly the lesson of Parts 6 to 10.
+
+### Workspaces
+
+A **workspace** is a section of one APIM instance that a particular team manages on its own: its own APIs, products and subscriptions, with access controlled through Azure roles. Workspaces let several teams share one instance without stepping on each other. (Some features, including the MCP features below, are not available inside workspaces at the time of writing.)
+
+## Policies: the rules
+
+Everything APIM does to a request is written as a **policy**: an XML document with the four sections from the request journey.
+
+```xml
+<policies>
+    <inbound>
+        <base />
+        <!-- rules applied to the request on the way in -->
+    </inbound>
+    <backend>
+        <base />
+        <!-- rules applied just before forwarding -->
+    </backend>
+    <outbound>
+        <base />
+        <!-- rules applied to the response on the way back -->
+    </outbound>
+    <on-error>
+        <base />
+        <!-- rules applied when something fails -->
+    </on-error>
+</policies>
+```
+
+### Scopes and inheritance
+
+Policies can be attached at several **scopes**, from broadest to narrowest:
+
+| Scope | Applies to |
+| --- | --- |
+| **Global** | Every API in the instance |
+| **Workspace** | Every API in one workspace |
+| **Product** | Every API in one product |
+| **API** | Every operation of one API |
+| **Operation** | One single operation |
+
+A narrower scope decides whether to include the broader scope's rules with the `<base />` element. Where `<base />` appears, the parent's rules run at that point; leaving it out means only the current scope's rules apply. Putting `<base />` first in each section is the usual practice, so that global rules (such as security checks) always run before anything more specific, and a forgotten `<base />` in a narrower scope is a classic way to accidentally skip a global rule.
+
+### Policy expressions
+
+Rules often need values that depend on the request. **Policy expressions** are small pieces of C#, written as `@(...)` for a single expression or `@{ ... }` for a block, with access to a `context` object describing the request, the response, the caller and any variables:
+
+```xml
+<set-header name="X-Request-Time" exists-action="override">
+    <value>@(DateTime.UtcNow.ToString("o"))</value>
+</set-header>
+```
+
+### A tour of common policies
+
+| Policy | What it does | Section |
+| --- | --- | --- |
+| `validate-jwt` | Checks a JWT: signature, issuer, audience, expiry (Part 8's four checks) | inbound |
+| `validate-azure-ad-token` | The same, specialized for Microsoft Entra ID tokens | inbound |
+| `rate-limit` | Limits calls per subscription over a short period | inbound |
+| `rate-limit-by-key` | Limits calls per any key you choose, such as a user or organization id | inbound |
+| `quota` / `quota-by-key` | Longer-term allowances, such as calls per month, per subscription or per key | inbound |
+| `ip-filter` | Allows or denies caller IP addresses or ranges | inbound |
+| `cors` | Lets browser apps on other sites call the API | inbound |
+| `set-header` | Adds, replaces or removes a header | any |
+| `rewrite-uri` | Changes the path before forwarding | inbound |
+| `set-backend-service` | Chooses which backend to call | inbound or backend |
+| `authentication-managed-identity` | Calls the backend with the gateway's own managed identity | inbound |
+| `cache-lookup` / `cache-store` | Serves repeated requests from a cache | inbound / outbound |
+| `retry` | Retries a failing call | backend |
+| `mock-response` / `return-response` | Answers directly from the gateway without calling a backend | any |
+| `llm-token-limit` | Limits language-model tokens per key, for gateways in front of AI models | inbound |
+
+### Putting several together
+
+Here is a realistic inbound policy for a PhotoDrop API: check the token, limit each user to 60 calls a minute, and tell the backend who the user is.
+
+```xml
+<policies>
+    <inbound>
+        <base />
+        <validate-jwt header-name="Authorization" require-scheme="Bearer"
+                      failed-validation-httpcode="401" output-token-variable-name="jwt">
+            <openid-config url="https://login.example.com/.well-known/openid-configuration" />
+            <audiences>
+                <audience>https://api.photodrop.example</audience>
+            </audiences>
+            <issuers>
+                <issuer>https://login.example.com</issuer>
+            </issuers>
+        </validate-jwt>
+        <rate-limit-by-key calls="60" renewal-period="60"
+                           counter-key="@(((Jwt)context.Variables["jwt"]).Subject)" />
+        <set-header name="X-Account-Id" exists-action="override">
+            <value>@(((Jwt)context.Variables["jwt"]).Subject)</value>
+        </set-header>
+    </inbound>
+    <backend>
+        <base />
+    </backend>
+    <outbound>
+        <base />
+    </outbound>
+    <on-error>
+        <base />
+    </on-error>
+</policies>
+```
+
+Reading it from the top:
+
+- `validate-jwt` downloads the authorization server's metadata and keys (the same discovery from Part 7), runs the four checks, and stores the checked token in a variable named `jwt`. A bad token ends the request here with a 401.
+- `rate-limit-by-key` counts calls **per user**, using the token's subject as the counter. A per-subscription limit would let one busy user exhaust the allowance for everyone using the same app.
+- `set-header` passes the checked user id to the backend in `X-Account-Id`. `exists-action="override"` matters a great deal: it **replaces** any `X-Account-Id` the caller tried to send, so nobody can claim to be someone else by adding the header themselves.
+
+## Passing the caller's identity to the backend
+
+That last rule raises a design question every gateway deployment must answer: once the gateway has checked who the caller is, how does the backend find out? Three patterns are common.
+
+| Pattern | How it works | What must be true |
+| --- | --- | --- |
+| **Trusted headers** | The gateway checks the token, then adds headers such as `X-Account-Id` from its claims; the backend reads them | The gateway must overwrite those headers on every request, and the backend must be **unreachable except through the gateway**; otherwise anyone could send the headers directly |
+| **Forward the token** | The gateway checks the token and passes it on; the backend checks it again and reads the claims itself | The token's audience must cover the backend. With MCP servers this edges towards **token passthrough** (Part 9), so it needs care |
+| **The gateway's own identity** | The gateway calls the backend with its own credential (a managed identity, or a token from credential manager), plus the user context in headers | The backend trusts the gateway's identity and enforces per-user or per-organization rules from the context |
+
+The trusted-headers pattern is popular because the backend stays simple. Its safety rests entirely on the backend being locked down so that only the gateway can reach it, which is a networking question.
+
+## Networking: locking the backend behind the gateway
+
+A gateway only protects backends that cannot be reached any other way. If the backend still has a public address that anyone can call, every rule in the gateway can simply be bypassed.
+
+Two layers close that gap:
+
+- **Restrict who can call the backend.** App Service and Container Apps can restrict inbound traffic to specific sources, such as the gateway's address. Combined with the gateway adding credentials of its own (a managed identity, or a secret only it knows), the backend can reject anything that did not come through the gateway.
+- **Keep the traffic private.** Depending on the tier, APIM can reach backends inside a virtual network, and some tiers can sit entirely inside one. Then the backend needs no public address at all.
+
+APIM's tiers differ most in exactly these networking abilities, which is a large part of choosing one.
+
+## Tiers: which APIM
+
+APIM comes in several tiers, grouped into three families.
+
+| Family | Tiers | In short |
+| --- | --- | --- |
+| **Consumption** | Consumption | Serverless: scales automatically and bills per call. Fewer features: no virtual network, no built-in cache, and no per-key rate limits or quotas. |
+| **Classic** | Developer, Basic, Standard, Premium | The original tiers. Developer is for non-production use only and has no SLA. Premium is the most capable, including multiple regions and self-hosted gateways. |
+| **v2** | Basic v2, Standard v2, Premium v2 | The newer generation, described by Microsoft as faster to deploy, configure and scale, with production instances deployable in minutes. New instances only; there is no automatic migration from classic. |
+
+The networking and resilience differences, as documented at the time of writing:
+
+| Capability | Tiers that support it |
+| --- | --- |
+| **Reach backends inside a virtual network** (gateway stays public) | Developer, Standard v2, Premium, Premium v2 |
+| **Deploy the gateway inside a virtual network** (fully private) | Developer, Premium, Premium v2 |
+| **Availability zones** | Premium, Premium v2 |
+| **Multiple regions** | Premium only |
+| **Self-hosted gateway** (run the gateway in your own environment) | Developer (one node) and Premium |
+| **MCP server features** | Developer, Basic, Basic v2, Standard, Standard v2, Premium, Premium v2 (not Consumption) |
+
+Choosing a tier usually comes down to three questions. **Does traffic to the backends need to stay private?** If so, the cheaper tiers without virtual network support are out. **Is this production?** Then not Developer, which has no SLA. **Are there features that only some tiers have** (per-key limits, caching, MCP, self-hosted gateways)? Tier features and prices change over time, so the current documentation and pricing page are the final word.
+
+## Running and evolving APIM
+
+### Observability
+
+APIM integrates with **Application Insights** and **Azure Monitor**: every request can be logged and traced, with built-in analytics for traffic, errors and latency per API, operation, product or subscription. That gives a single place to answer "who called what, when, and did it work?" across every API behind the gateway.
+
+### Changing configuration safely
+
+APIM configuration (APIs, policies, products, backends) is ordinary Azure resource configuration, so it can be described in **Bicep or Terraform** and deployed through a pipeline. Microsoft also documents an approach called **APIOps**: keeping APIM's configuration in source control and promoting it from development to production the same way code is promoted. Treating policies as code matters, because a policy change is a security change.
+
+### Credential manager
+
+When the gateway itself must call a backend that requires OAuth tokens (a SaaS service, for example), **credential manager** handles getting, caching and refreshing those tokens, and policies attach them to outgoing requests with `get-authorization-context`. It needs the instance to have a managed identity.
+
+## APIM and MCP
+
+APIM has two MCP features, plus guidance on securing them.
+
+### Exposing a REST API as an MCP server
+
+APIM can turn operations of an API it already manages into **MCP tools**, with no MCP server code anywhere. In the portal, under the APIs section's MCP servers, "Expose an API as an MCP server" lets you choose an API and the operations to include; each chosen operation becomes a tool. The result is an MCP endpoint on the gateway, of the form:
+
+```
+https://<apim-name>.azure-api.net/<api-name>-mcp/mcp
+```
+
+When an AI host calls a tool, APIM translates the tool call into an ordinary HTTP request to the backend operation, and wraps the backend's response as the tool result. The backend never sees MCP at all; it just receives REST calls.
+
+<Diagram title="A REST API exposed as MCP tools">
+  <DiagramRow>
+    <DiagramNode title="AI host" items="tools/call count_photos" />
+    <DiagramArrow label="MCP" />
+    <DiagramNode title="APIM" sub="speaks MCP" items="checks access, applies policies, translates" />
+    <DiagramArrow label="plain REST" />
+    <DiagramNode title="Existing API" sub="unchanged" items="GET /photos/count for a date range" />
+  </DiagramRow>
+</Diagram>
+
+Things to know about it, at the time of writing:
+
+- **Tools only.** MCP resources and prompts are not supported.
+- **One tool is one operation.** A question that needs several operations has to be assembled by the model, call by call.
+- **The API's documentation is the tools' documentation.** What the model reads when choosing a tool comes from how the API's operations are described, so Part 11's advice on descriptions applies to the API's documentation.
+- **Policies apply to every tool** of that MCP server, after any global policies.
+- **Streaming must not be broken.** Policies on an MCP server should not read the response body, because buffering it breaks streamed responses; payload logging for these responses should be turned off for the same reason.
+- **Not available in workspaces**, and only for HTTP-compatible APIs.
+
+### Fronting an existing MCP server
+
+The second feature puts APIM in front of an MCP server that runs somewhere else, such as the kind built in this topic. "Expose an existing MCP server" takes the server's address and gives it a path on the gateway, and APIM passes MCP traffic through while applying its policies: token checks, rate limits, logging. The server behind keeps its own hand-designed tools, and can also offer resources; prompts are not supported through the gateway at the time of writing. The server must speak a recent MCP version and Streamable HTTP (or the older SSE transport).
+
+### Securing MCP servers in APIM
+
+Microsoft's guidance describes two ways for callers to authenticate to an MCP server in APIM:
+
+| Approach | How | Fits |
+| --- | --- | --- |
+| **Subscription key** | The caller sends `Ocp-Apim-Subscription-Key`; APIM checks it | Machine-to-machine use by known applications |
+| **OAuth token** | The caller sends a Microsoft Entra ID token in `Authorization`; APIM validates it with `validate-azure-ad-token` | Interactive AI hosts acting for a signed-in user |
+
+Three practical points follow from earlier parts:
+
+- **Interactive hosts expect the full OAuth discovery.** Part 9's journey starts with a 401 that points to Protected Resource Metadata. The APIM guidance refers to samples and labs for that part rather than describing it as a built-in switch, so it is worth checking how the chosen design will serve the metadata document and the 401 pointer.
+- **Headers are forwarded to the backend.** By default, request headers travel on to the backend tools (with some exceptions), and the guidance shows how to forward `Authorization` explicitly. Forwarding a user's token to a backend is exactly the token passthrough Part 9 warned about, so it should be a deliberate decision, not a default left in place.
+- **For backend credentials, use the gateway's own.** Credential manager and managed identities let the gateway authenticate to backends as itself, which keeps user tokens where they belong.
+
+## What a gateway does not do
+
+It is easy to expect too much of a gateway, so three limits are worth stating plainly.
+
+- **It does not reduce the work the backend does.** A request the gateway allows through still lands on the backend and its database. Rate limits, quotas, caching and narrow operations reduce how many requests get through and how heavy they are; the gateway itself does not make the backend faster.
+- **It does not issue user tokens.** APIM validates tokens; an authorization server issues them (Part 7).
+- **It does not replace authorization in the backend.** A gateway can check that a token is genuine and limit how often its owner calls. Whether that user may see a particular photo, album or record is still the backend's decision (Part 10), because only the backend knows who owns what.
+
+Caching deserves a warning of its own in this light. A cached response must never be served to a different user or organization than the one it was made for, so cache keys for per-user data must include the user or organization, or such responses must not be cached at all.
+
+## Common questions
+
+**Does APIM run the API behind it?**
+No. APIM is a managed proxy. The API keeps running wherever it runs today; APIM receives requests and forwards them to it.
+
+**What is the difference between a subscription key and an access token?**
+A key identifies whoever holds it, usually an application, and never expires by itself. An access token is a short-lived, signed statement about a user and an app. Keys are good for metering applications; tokens are needed to know who the user is.
+
+**What does `<base />` do?**
+It pulls in the policies from the broader scope above at that point in the section. Leaving it out means only the current scope's policies run, which can silently skip global rules.
+
+**If the gateway checks the token, does the backend still need to?**
+The backend still needs to know who the caller is and decide what they may see. It can rely on trusted headers from the gateway, provided it is reachable only through the gateway, or check the token itself.
+
+**Why does `set-header` use `exists-action="override"`?**
+So that a caller cannot send their own `X-Account-Id` and pretend to be someone else. The gateway's value always replaces whatever arrived.
+
+**Can APIM turn any REST API into MCP tools?**
+Any HTTP-compatible API it manages, operation by operation, as tools only. How useful the tools are depends on how well the operations match the questions users ask, and how well they are described.
+
+**Which tier should be used?**
+It depends on networking (does backend traffic need to stay private?), whether it is production (Developer has no SLA), and which features are needed. The current feature and pricing pages are the final word.
+
+## Sources
+
+- [API Management key concepts](https://learn.microsoft.com/en-us/azure/api-management/api-management-key-concepts)
+- [Feature-based comparison of the API Management tiers](https://learn.microsoft.com/en-us/azure/api-management/api-management-features) and [the v2 tiers](https://learn.microsoft.com/en-us/azure/api-management/v2-service-tiers-overview)
+- [Policies in API Management](https://learn.microsoft.com/en-us/azure/api-management/api-management-howto-policies) and [the policy reference](https://learn.microsoft.com/en-us/azure/api-management/api-management-policies)
+- [Subscriptions in API Management](https://learn.microsoft.com/en-us/azure/api-management/api-management-subscriptions)
+- [Backends in API Management](https://learn.microsoft.com/en-us/azure/api-management/backends)
+- [Credential manager in API Management](https://learn.microsoft.com/en-us/azure/api-management/credentials-overview)
+- [MCP servers in API Management](https://learn.microsoft.com/en-us/azure/api-management/mcp-server-overview), [exposing a REST API as an MCP server](https://learn.microsoft.com/en-us/azure/api-management/export-rest-mcp-server), [exposing an existing MCP server](https://learn.microsoft.com/en-us/azure/api-management/expose-existing-mcp-server) and [securing MCP servers](https://learn.microsoft.com/en-us/azure/api-management/secure-mcp-servers)

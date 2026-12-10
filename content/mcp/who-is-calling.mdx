@@ -1,0 +1,299 @@
+---
+title: "Who is calling? Authentication, authorization, and where the checks belong"
+date: 2026-11-29
+status: written
+minutes: 20
+order: 6
+lead: "A server on a URL will answer anyone who can reach it. This part separates the two questions every request must answer (who are you, and what may you do), separates the system that hands out tokens from the systems that check them, and shows why the checks belong in front of the tools rather than inside them. Then it puts a simple lock on HelloMcpHttp: a token check in middleware, and a tool that learns the caller from the request instead of from its arguments."
+---
+
+Part 5 ended with an open door: anything that can reach the server's URL can call its tools, with no sign-in and no checks. That is fine on a laptop and unacceptable anywhere else.
+
+Securing a server is mostly a matter of vocabulary and placement. Two words that sound alike mean different things, two systems that both "handle tokens" do opposite jobs, and the check that protects everything has one correct place to live. This part pins all three down, then builds a deliberately simple version so the shape is visible before real sign-in arrives in the next part.
+
+## Two questions: who are you, and what may you do?
+
+Every request to a protected server must answer two separate questions:
+
+| | Question | Example |
+| --- | --- | --- |
+| **Authentication** | **Who are you?** | Proving identity, with a password at sign-in or with a valid, unexpired token on each request |
+| **Authorization** | **What are you allowed to do?** | "This caller is the owner of account 42, so they may read account 42's photos, and nothing else" |
+
+An airport makes the difference concrete. The **passport check** confirms that you are who you claim to be: that is authentication. The **boarding pass** says which flight and which seat you may take: that is authorization. Passing the first says nothing about the second; a genuine passport does not get you onto someone else's flight.
+
+Web frameworks keep the two apart for the same reason. A typical API has one piece that works out who the caller is from their token, and a separate check on each endpoint that decides whether that caller's role may use it. Same request, two checks, two questions.
+
+<NoteToSelf>The naming does not help. OAuth, the standard covered in the next part, is officially an **authorization** framework, and the system that issues its tokens is called an **authorization server**, even though users also authenticate there by signing in. Read the names as labels, not definitions; the common questions at the end explain where this one comes from.</NoteToSelf>
+
+## A token is a badge
+
+Part 2 noted that "token" means two unrelated things around MCP. The one that matters here is the **access token**: a piece of data a caller receives after proving who they are, which it then presents on every request instead of a password.
+
+An office badge is a good picture. You prove who you are once, at reception, and receive a badge. From then on, you show the badge at the door; nobody asks for your passport again. Badges also expire, which is why "the token expired" is such a common error: the caller has to get a fresh one.
+
+On the wire, a token travels in an HTTP header:
+
+```http
+POST /mcp HTTP/1.1
+Authorization: Bearer eyJhbGciOiJSUzI1NiIs...
+Content-Type: application/json
+```
+
+`Bearer` means "whoever bears (holds) this token is the one it was issued to", which is exactly why tokens must be kept secret.
+
+## Two moments: getting the badge, and showing it
+
+A very common mistake is to imagine one system that both hands out tokens and checks them. In practice, there are **two separate moments**, handled by **different systems**.
+
+**Moment 1: getting the badge, once.** The user signs in at an **authorization server**: a dedicated system whose job is to verify identity and issue tokens. Microsoft Entra ID is one; there are many others, and an organization can run its own. The token comes from there.
+
+**Moment 2: showing the badge, on every request.** The client attaches the token to each request, and the systems in front of the tools check it: is it genuine, unexpired and meant for this server (authentication)? Whose is it, and may they do this (authorization)?
+
+| System | Issues tokens (moment 1) | Checks tokens (moment 2) |
+| --- | --- | --- |
+| **Authorization server** | Yes, and only this one | No |
+| **API gateway** (if there is one) | No | Yes: rejects bad tokens early, applies rate limits |
+| **The server's own middleware** | No | Yes: works out the caller, rejects with 401 |
+| **The MCP SDK** | No | No: it only routes a request to the right tool, after the checks have passed |
+
+In badge terms: **reception prints the badge, the security desk checks it at the door, and the lift just takes you to the right floor.** Nobody at the security desk can print a badge, and the lift checks nothing.
+
+A sign-in you may already have seen works exactly like this. When an AI host connects to a remote MCP server that needs authorization, it opens a browser window, you sign in on the provider's own sign-in page, and the host receives a token. The MCP server did not issue that token; the provider's authorization server did. The MCP server only checks it on every request afterwards.
+
+## Where the checks belong: in front of the tools
+
+"The check happens outside the tool" means the check runs **before the tool method is ever called**, in the layers a request passes through on its way in:
+
+<Diagram title="Every request passes the checks first">
+  <DiagramRow>
+    <DiagramNode title="1. Gateway" sub="optional" items="token valid?, under the rate limit?" />
+    <DiagramArrow label="passes" />
+    <DiagramNode title="2. Middleware" sub="in the server" items="whose token?, may they do this?" />
+    <DiagramArrow label="passes" />
+    <DiagramNode title="3. MCP SDK" sub="routing only" items="which tool?" />
+    <DiagramArrow label="calls" />
+    <DiagramNode title="4. The tool" sub="your method" items="just does the work" />
+  </DiagramRow>
+</Diagram>
+
+An office building is the picture again: **one security desk at the entrance**, rather than every office door checking badges on its own. If each office had to run its own check, sooner or later someone would open a new office and forget the lock.
+
+Putting the check inside each tool goes wrong in three ways:
+
+| If the check lived in each tool... | The problem |
+| --- | --- |
+| The caller's identity as a **tool parameter** | The model fills in every parameter, so it could pass anyone's identity |
+| The **token** as a tool parameter | The model would see the token, and every tool must remember to check it |
+| Each tool **checks on its own** | One day, tool number ten forgets, and that is a data leak |
+
+So the rule is: **the checks are written once, in front of every tool, and the model never sees them.** Adding a tool then means writing only the tool; it is protected automatically.
+
+### The account comes from the token, never from an argument
+
+This deserves its own rule because it is the most tempting mistake. Imagine a PhotoDrop tool written like this:
+
+```csharp
+// Wrong: the model chooses accountId, so it can choose anyone's
+public int CountPhotos(int accountId, DateOnly from, DateOnly to) { ... }
+```
+
+Every parameter of a tool is filled in by the **model**, and a model can be wrong, confused, or deliberately steered by text it has read (an attack called **prompt injection**, covered in a later part). The account must come from somewhere the model cannot touch: the token, which the middleware has already checked.
+
+```csharp
+// Right: the account comes from the checked request; the model cannot change it
+public int CountPhotos(DateOnly from, DateOnly to) { ... }
+```
+
+Notice also where the token travels: in the HTTP header, attached by the host. It is never part of the tool arguments, so **the model never sees it at all.**
+
+## Building it: a lock on HelloMcpHttp
+
+Real tokens, real sign-in and real token validation are the next part's job. This part builds the **shape** with a deliberately simple stand-in: a hard-coded list of demo tokens, each belonging to an account. Everything around it, the middleware in front, the 401, the tool reading the account from the request, stays the same when real tokens replace the list.
+
+### The security desk
+
+`Program.cs` in HelloMcpHttp becomes:
+
+```csharp
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddHttpContextAccessor();   // lets a tool read the current request
+
+builder.Services
+    .AddMcpServer()
+    .WithHttpTransport()
+    .WithToolsFromAssembly();
+
+var app = builder.Build();
+
+// Demo only: a hard-coded list of tokens and the account each one belongs to.
+var demoTokens = new Dictionary<string, string>
+{
+    ["token-alice"] = "alice",
+    ["token-bob"] = "bob",
+};
+
+// The "security desk": runs before every request reaches the MCP endpoint.
+app.Use(async (context, next) =>
+{
+    var header = context.Request.Headers.Authorization.ToString();
+    var token = header.StartsWith("Bearer ") ? header["Bearer ".Length..] : null;
+
+    if (token is null || !demoTokens.TryGetValue(token, out var account))
+    {
+        context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+        context.Response.Headers.WWWAuthenticate = "Bearer";
+        return; // stop here: no tool ever runs
+    }
+
+    context.Items["account"] = account; // hand the checked account to the rest of the pipeline
+    await next();
+});
+
+app.MapMcp("/mcp");
+
+app.Run("http://localhost:3001");
+```
+
+What each new piece does:
+
+- **`app.Use(async (context, next) => ...)`** adds **middleware**: a function every request passes through on its way in. Calling `next()` lets the request continue towards the MCP endpoint. **Returning without calling it stops the request right there**, which is how a bad request is turned away before any tool runs.
+- **The order matters.** ASP.NET Core runs middleware in the order it is added, so `app.Use(...)` must come **before** `app.MapMcp(...)`: the desk stands in front of the door, not behind it.
+- **`header["Bearer ".Length..]`** is a C# *range*: everything after the first seven characters, which cuts `Bearer ` off the front.
+- **401 with `WWW-Authenticate: Bearer`** is the standard HTTP way of saying "you are not authenticated, and this server expects a bearer token". The next part shows why this header matters so much to MCP hosts.
+- **`context.Items`** is a small dictionary that lives for exactly **one request**. The desk puts the checked account in; anything later in that same request can take it out. The next request starts with an empty one.
+
+### A tool that learns who is calling
+
+A new file, `AccountTools.cs`:
+
+```csharp
+using System.ComponentModel;
+using ModelContextProtocol.Server;
+
+namespace HelloMcp;
+
+[McpServerToolType]
+public sealed class AccountTools
+{
+    private readonly IHttpContextAccessor _httpContextAccessor;
+
+    public AccountTools(IHttpContextAccessor httpContextAccessor)
+    {
+        _httpContextAccessor = httpContextAccessor;
+    }
+
+    [McpServerTool(Name = "who_am_i", ReadOnly = true)]
+    [Description("Returns the account name the caller is signed in as on the HelloMcp demo server. Use this when the user asks who they are signed in as on HelloMcp.")]
+    public string WhoAmI()
+    {
+        var account = _httpContextAccessor.HttpContext?.Items["account"] as string;
+        return $"You are signed in as '{account}'.";
+    }
+}
+```
+
+This is the first **instance** tool in the project. Instead of being `static`, it receives `IHttpContextAccessor` through its constructor, by ordinary dependency injection, and uses it to reach the current request. That works here because a stateless HTTP server runs each tool call inside the HTTP request that carried it.
+
+Look at what `WhoAmI` does **not** have: parameters. The model has nothing to fill in, so it has no way to claim to be someone else. And look at what it does not contain: any mention of tokens, headers or 401s. The tool simply reads the account it was handed.
+
+## Testing it by hand
+
+With the server restarted, the same `tools/call` request for `who_am_i` can be sent with different headers from PowerShell:
+
+```powershell
+$body = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"who_am_i","arguments":{}}}'
+$headers = @{ Accept = "application/json, text/event-stream"; Authorization = "Bearer token-alice" }
+(Invoke-WebRequest -Uri http://localhost:3001/mcp -Method Post -ContentType "application/json" -Headers $headers -Body $body -UseBasicParsing).Content
+```
+
+| Authorization header | Result | What it proves |
+| --- | --- | --- |
+| none | **401 Unauthorized** | The desk turned it away; the tool never ran |
+| `Bearer token-alice` | "You are signed in as 'alice'." | The account came from the token |
+| `Bearer token-bob` | "You are signed in as 'bob'." | Same request, same tool, different caller, different answer |
+| `Bearer token-bo` (a typo) | **401 Unauthorized** | Only tokens the server recognizes get in |
+
+The tool's code never changed between those four calls. Only the header did.
+
+## Connecting VS Code with a token
+
+An HTTP server entry in VS Code's `mcp.json` can carry headers, which VS Code adds to every request it sends:
+
+```json
+{
+  "servers": {
+    "hello-mcp-http": {
+      "type": "http",
+      "url": "http://localhost:3001/mcp",
+      "headers": {
+        "Authorization": "Bearer token-alice"
+      }
+    }
+  }
+}
+```
+
+With that in place, asking in a new agent-mode chat "Using the hello-mcp-http server, who am I signed in as?" makes the model call `who_am_i`, and the answer is alice.
+
+Three things are worth knowing from trying this:
+
+- **Without the header, the host tries to sign in.** A modern MCP host that receives a 401 with `WWW-Authenticate: Bearer` treats it as "this server wants me to sign the user in" and starts an OAuth sign-in. This demo server has no sign-in system, so that attempt cannot complete. It is a preview of the next part: a properly built server answers that 401 by telling the host **where** to sign in.
+- **Secret prompts may not reach every chat.** `mcp.json` supports `inputs` that prompt for a value (with `"password": true`) and placeholders such as `"Bearer ${input:demo-token}"`, which keep secrets out of the file. In one VS Code version used here, the server connected fine with such a placeholder, but chat sessions silently left it out; a literal value worked. If a configured server is running but missing from chat, a placeholder in its configuration is the first thing to check. A literal value is acceptable only for a fake demo token like this one, never for a real secret.
+- **The model picks the tool, so be specific.** Asked just "Who am I signed in as?", the model decided the user meant their source-control account and ran a terminal command to check that instead. Nothing was wrong with the server: the question was ambiguous, and the model chose the tool that matched it best. Being specific in the question helps, and being specific in the tool's **description** helps more, which is why the description above names the server it belongs to.
+
+## What the demo is missing
+
+This lock has the right shape but would be useless in production:
+
+- **Anyone who knows the string `token-alice` is alice**, forever. Real tokens are signed by the authorization server, so they cannot be forged, and they expire, so a leaked token stops working.
+- **The server itself decides which tokens exist.** In reality, tokens are issued elsewhere, by the authorization server, and the server only verifies them.
+- **Nobody signed in.** Someone typed a token into a file. In reality the host runs a sign-in in the browser and receives the token itself, so no human ever handles it.
+
+All three are what OAuth provides, and the next part replaces the demo list with it. The middleware's place, the 401, and the tool reading the account from the request all stay exactly as they are.
+
+## Common questions
+
+**What is the difference between authentication and authorization?**
+Authentication answers "who are you?"; authorization answers "what are you allowed to do?". Both happen on every request: first the token is confirmed genuine and its owner identified, then that owner's access is limited.
+
+**Signing in proves who someone is, which is authentication. So why is the server that handles it called an *authorization* server?**
+Because it is named after what it hands out, not after the first thing it does. OAuth was designed to let one app use a person's data on their behalf without ever learning their password: "let this photo-printing app read my photos, but not delete them". The authorization server does that in three steps. It checks who the user is (they sign in: authentication), asks what they allow (the consent screen), and issues an access token that says, in effect, "this app may read this user's photos, until three o'clock" (authorization). Signing in is only the means; granting a permission is the purpose and the output, and the name follows the output. A car's valet key works the same way: getting one requires proving you own the car, but the key exists to say what the valet may do, drive but not open the boot.
+
+The pure "who is this?" answer comes from a standard layered on top of OAuth, **OpenID Connect**, which adds an **ID token** that simply describes the signed-in user. That is why the same system often carries two names:
+
+| Protocol | The server is called | It issues | Which answers |
+| --- | --- | --- | --- |
+| OAuth 2.0 | Authorization server | An **access token** | What may this app do? |
+| OpenID Connect | Identity provider (or OpenID provider) | An **ID token** | Who is this user? |
+
+Microsoft Entra ID plays both roles: one system, two names, depending on which protocol is being discussed. For MCP, the AI host receives an **access token**: permission for that host to call that MCP server on the user's behalf, which is why the MCP specification says "authorization server". In practice the access token also carries who the user is, as claims such as a user id, so one token serves both checks, and that is a large part of why the two words blur together.
+
+**Does signing in happen before a user can type a prompt?**
+Signing in happens once, when the host first connects to the server. The user can chat as usual meanwhile; the server's tools simply are not available until the host holds a valid token. After that, the token is checked on every request.
+
+**Who gives out the token: the gateway, the middleware or the MCP SDK?**
+None of them. A separate authorization server issues tokens when the user signs in. The gateway and the middleware only check them, and the MCP SDK does no security at all.
+
+**Why not check the token inside each tool?**
+Because the check would have to be repeated in every tool, the token would become visible to the model, and the first tool that forgets the check leaks data. One check in front of all tools is written once and cannot be forgotten.
+
+**Why can't a tool take the account as a parameter?**
+Because the model fills in every parameter, and it can be wrong or be manipulated into passing someone else's account. The account must come from the checked token.
+
+**Where does the token travel, and does the model see it?**
+In the HTTP `Authorization` header, attached by the host to each request. It is never a tool argument, so the model never sees it.
+
+**Why did VS Code try to sign in when the server returned 401?**
+Because a 401 with `WWW-Authenticate: Bearer` tells a client that the server expects a bearer token, and MCP hosts respond by starting an OAuth sign-in. A complete server also tells the host where to sign in; the next part adds that.
+
+## Sources
+
+- [MCP specification: Authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization): the MCP server as a resource server, 401 responses, and why tokens must not be passed on
+- [Overview of ASP.NET Core authentication](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/) and [introduction to authorization in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authorization/introduction)
+- [OAuth 2.0 and OpenID Connect protocols on the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols) and [OpenID Connect (OIDC) on the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc)
+- [ASP.NET Core middleware](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/middleware/): the pipeline, `app.Use`, and why order matters
+- [Access HttpContext in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/http-context)
+- [401 Unauthorized](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/401) and [the WWW-Authenticate header](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/WWW-Authenticate) on MDN
+- [Add and use MCP servers in VS Code](https://code.visualstudio.com/docs/copilot/customization/mcp-servers)

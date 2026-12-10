@@ -1,0 +1,497 @@
+---
+title: "OAuth for MCP servers: building it end to end"
+date: 2026-11-29
+status: written
+minutes: 30
+order: 9
+lead: "Parts 7 and 8 explained OAuth and tokens in general. This part applies them to MCP: the few rules the MCP specification adds, the seven-step journey an AI host takes to connect to a protected server, and a full local build: a test authorization server, HelloMcpHttp protected with real signed tokens, a script that performs every step by hand, and the lessons from connecting a real host. It ends with what changes between this playground and a production server."
+---
+
+Part 6 put a demo lock on HelloMcpHttp: a hard-coded list of tokens, checked in middleware. Its last section listed what was missing: anyone who knew `token-alice` was alice forever, the server itself decided which tokens existed, and nobody actually signed in. Part 7 explained OAuth, the standard that fixes all three, and Part 8 showed what a real token contains and how it is checked.
+
+This part puts the pieces together. It first lists what MCP adds on top of OAuth, then follows an AI host through the whole journey, and then builds it, step by step, on a laptop.
+
+## What MCP adds to OAuth
+
+MCP does not invent a new security system; it uses OAuth 2.1 and adds a handful of rules so that any host can connect to any server without prior arrangement.
+
+| MCP rule | What it means | Why |
+| --- | --- | --- |
+| **The MCP server is a resource server** | It checks tokens; it never issues them | Separation of jobs (Part 6): issuing tokens belongs to an authorization server |
+| **Publish Protected Resource Metadata** | The server serves a small JSON document saying which authorization servers issue tokens for it | So a host that knows only the server's address can find where to sign in |
+| **Point to it on every 401** | A 401 response includes `WWW-Authenticate: Bearer resource_metadata="..."` | So the very first failed request tells the host where to look |
+| **Tokens are bound to one server** | The host asks for a token for this specific server (a **resource indicator**), which becomes the token's `aud`; the server rejects any other audience | Stops tokens for one server being replayed against another (Part 8) |
+| **PKCE is required** | Hosts must use it, with `S256` | Hosts are public clients (Part 7) |
+| **Hosts identify themselves without manual setup** | Preferably with a client ID metadata document; dynamic registration as a fallback, now deprecated in the newest revision | So a server's authorization server can accept hosts it has never met |
+| **No token passthrough** | A server must not forward the token it received to any other API | That token's audience is the MCP server, not anything else |
+| **Tokens only in the header** | Never in a URL | URLs leak into logs |
+
+### Protected Resource Metadata
+
+The new piece is the **Protected Resource Metadata** document, defined in its own standard and served at a well-known address next to the server:
+
+```json
+{
+  "resource": "http://localhost:5000/mcp",
+  "authorization_servers": ["https://localhost:7029"],
+  "bearer_methods_supported": ["header"],
+  "scopes_supported": ["mcp:tools"]
+}
+```
+
+It answers the question Part 7 left open: starting from nothing but an MCP server's address, how does a host find the authorization server? The resource server announces it: "I am this resource; tokens for me come from that authorization server; send them in the header; this scope is what I understand".
+
+## The journey: seven steps from an address to a tool call
+
+Put the MCP rules together with OAuth's authorization code flow, and connecting a host to a protected server looks like this:
+
+<Diagram title="Connecting to a protected MCP server">
+  <DiagramRow>
+    <DiagramNode title="1. Try" sub="host to MCP server" items="no token: 401 with resource_metadata" />
+    <DiagramArrow />
+    <DiagramNode title="2. Find the issuer" sub="host to MCP server" items="Protected Resource Metadata" />
+    <DiagramArrow />
+    <DiagramNode title="3. Read its address book" sub="host to auth server" items="authorization server metadata" />
+  </DiagramRow>
+  <DiagramArrow down label="then OAuth itself" />
+  <DiagramRow>
+    <DiagramNode title="4. Introduce itself" sub="host to auth server" items="client ID metadata document or registration" />
+    <DiagramArrow />
+    <DiagramNode title="5. Sign in" sub="browser" items="user signs in and consents: a code comes back" />
+    <DiagramArrow />
+    <DiagramNode title="6. Code for token" sub="host to auth server" items="with the PKCE verifier and the resource" />
+  </DiagramRow>
+  <DiagramArrow down label="finally" />
+  <DiagramRow>
+    <DiagramNode title="7. Call with the token" sub="host to MCP server" items="Authorization: Bearer ...: four checks pass and the tool runs" />
+  </DiagramRow>
+</Diagram>
+
+| Step | Who talks to whom | What is exchanged | Standard |
+| --- | --- | --- | --- |
+| 1 | Host to MCP server | A request with no token; a 401 pointing at the resource metadata | MCP authorization |
+| 2 | Host to MCP server | The Protected Resource Metadata: which authorization server to use | RFC 9728 |
+| 3 | Host to authorization server | The authorization server's metadata: where to sign in, swap codes, register | RFC 8414 |
+| 4 | Host to authorization server | How the host identifies itself | Client ID metadata document, or RFC 7591 |
+| 5 | Browser | Sign-in and consent; a code comes back, bound to a PKCE challenge and to the resource | OAuth 2.1, RFC 7636, RFC 8707 |
+| 6 | Host to authorization server | Code plus verifier plus resource, for an access token whose `aud` is the MCP server | OAuth 2.1, RFC 7636, RFC 8707 |
+| 7 | Host to MCP server | Every request, with `Authorization: Bearer ...`; the server runs the four checks | OAuth 2.1, RFC 6750 |
+
+The division of work from Part 6 is visible in that table. **The authorization server issues** (steps 3 to 6). **The MCP server only checks** (step 7). The MCP server's one extra job is **pointing the way** (steps 1 and 2).
+
+## A local authorization server
+
+Building this needs an authorization server. A production system would use a real identity provider, but for learning, everything can run on one laptop. The official MCP C# SDK repository contains a small **test authorization server** that its developers use to test the SDK's OAuth support, alongside a sample protected server. It is exactly the right tool here, with three honest limits:
+
+- **There is no real sign-in page.** At step 5 it signs the user in automatically, and the user is named after the client, something like `user-dyn-4fde...`.
+- **It only issues tokens for a few fixed addresses.** `http://localhost:5000/mcp` is one of them, which is why HelloMcpHttp moves to port 5000 below.
+- **It is test code.** It keeps everything in memory and cuts corners a real server must not. It is a learning tool, never something to deploy.
+
+### Trusting the local certificate
+
+The test server runs over **HTTPS**, using ASP.NET Core's local development certificate. Clients refuse to talk to an HTTPS server whose certificate they do not trust, so the certificate must be trusted once per machine:
+
+```powershell
+dotnet dev-certs https --trust
+```
+
+On Windows this shows a security prompt to confirm. (Keep this step in mind; it returns in the lessons at the end.)
+
+### Running it
+
+```powershell
+git clone --depth 1 https://github.com/modelcontextprotocol/csharp-sdk.git
+cd csharp-sdk\tests\ModelContextProtocol.TestOAuthServer
+dotnet run -f net10.0
+```
+
+The project builds for several .NET versions, so `-f net10.0` picks one. Once it is listening on `https://localhost:7029`, its address book from Part 7 is at `https://localhost:7029/.well-known/oauth-authorization-server`, and its public keys from Part 8 are at `https://localhost:7029/.well-known/jwks.json`. Both are worth opening in a browser: every field discussed in the last two parts is there.
+
+## Protecting HelloMcpHttp with real tokens
+
+### What replaces what
+
+| Part 6 demo | Real version |
+| --- | --- |
+| A hand-written `app.Use(...)` middleware | ASP.NET Core's built-in `UseAuthentication()` and `UseAuthorization()` |
+| A dictionary of known strings | The four checks on a signed token, with keys downloaded from the authorization server |
+| A 401 saying only `Bearer` | A 401 with `resource_metadata`, plus the metadata document it points to |
+| `context.Items["account"]` | `HttpContext.User`: the token's claims, unpacked by the framework |
+
+### A package, and a compatibility lesson
+
+Checking JWTs needs one more package:
+
+```powershell
+dotnet add package Microsoft.AspNetCore.Authentication.JwtBearer --version 10.0.11
+```
+
+The version matters. Without it, NuGet picks the newest release, which at the time of writing was 11.0.0, and the restore fails with "not compatible with net10.0... supports: net11.0". ASP.NET Core packages are versioned with .NET itself, and version 11 ships only a .NET 11 build. It is the compatibility rule from Part 3 in action: a project targeting .NET 10 needs a 10.x release of this package.
+
+### Program.cs
+
+```csharp
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Tokens;
+using ModelContextProtocol.AspNetCore.Authentication;
+
+var builder = WebApplication.CreateBuilder(args);
+
+var serverUrl = "http://localhost:5000/mcp";          // this MCP server (the "resource")
+var authServerUrl = "https://localhost:7029";         // the sign-in server that issues tokens
+
+builder.Services.AddAuthentication(options =>
+{
+    options.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme; // how to CHECK a token
+    options.DefaultChallengeScheme = McpAuthenticationDefaults.AuthenticationScheme; // how to say "go sign in"
+})
+.AddJwtBearer(options =>
+{
+    options.Authority = authServerUrl;                 // where to download the signing keys from
+    options.TokenValidationParameters = new TokenValidationParameters
+    {
+        ValidIssuer = authServerUrl,                   // issued by our sign-in server?
+        ValidAudience = serverUrl,                     // issued FOR this server?
+        ValidateLifetime = true,                       // not expired?
+        ValidateIssuerSigningKey = true,               // signature genuine?
+        NameClaimType = "name",
+    };
+})
+.AddMcp(options =>
+{
+    options.ResourceMetadata = new()
+    {
+        Resource = serverUrl,
+        AuthorizationServers = { authServerUrl },
+        ScopesSupported = ["mcp:tools"],
+    };
+});
+
+builder.Services.AddAuthorization();
+builder.Services.AddHttpContextAccessor();
+
+builder.Services
+    .AddMcpServer()
+    .WithHttpTransport()
+    .WithToolsFromAssembly();
+
+var app = builder.Build();
+
+app.UseAuthentication();   // read and check the token on every request
+app.UseAuthorization();    // enforce RequireAuthorization below
+
+app.MapMcp("/mcp").RequireAuthorization();   // no valid token: 401, and no tool runs
+
+app.Run("http://localhost:5000");
+```
+
+Section by section:
+
+**Two schemes, two jobs.** ASP.NET Core authentication is organized into **schemes**, each a named way of doing something. Two are configured here:
+
+- the **authenticate** scheme, JWT bearer, reads the `Authorization` header and checks the token;
+- the **challenge** scheme, from the MCP SDK, decides what to send back when there is no valid token: a 401 with the `resource_metadata` pointer.
+
+**`AddJwtBearer`** runs the four checks from Part 8. `Authority` tells it where the authorization server is; from there it reads the metadata, finds the `jwks_uri`, and downloads and caches the public keys. `TokenValidationParameters` lists what to check: `ValidIssuer` for `iss`, `ValidAudience` for `aud`, `ValidateLifetime` for `exp`, `ValidateIssuerSigningKey` for the signature. `NameClaimType` says which claim to treat as the user's name.
+
+**`AddMcp`** is the SDK's piece. Its `ResourceMetadata` is exactly the Protected Resource Metadata document shown earlier; the SDK serves it at the well-known address and writes the 401 that points to it.
+
+**The pipeline.** `UseAuthentication()` and `UseAuthorization()` are the framework's own security desk, replacing Part 6's hand-written middleware, and as before they come before the endpoint. `RequireAuthorization()` on `MapMcp` marks the MCP endpoint as requiring an authenticated user: without one, the request is challenged, and no tool runs.
+
+### A tool that reads the token's claims
+
+```csharp
+using System.ComponentModel;
+using System.Security.Claims;
+using ModelContextProtocol.Server;
+
+namespace HelloMcp;
+
+[McpServerToolType]
+public sealed class AccountTools
+{
+    private readonly IHttpContextAccessor _httpContextAccessor;
+
+    public AccountTools(IHttpContextAccessor httpContextAccessor)
+    {
+        _httpContextAccessor = httpContextAccessor;
+    }
+
+    [McpServerTool(Name = "who_am_i", ReadOnly = true)]
+    [Description("Returns who the caller is signed in as on the HelloMcp demo server, read from their access token. Use this when the user asks who they are signed in as on HelloMcp.")]
+    public string WhoAmI()
+    {
+        var user = _httpContextAccessor.HttpContext?.User;
+        var name = user?.Identity?.Name;
+        var subject = user?.FindFirstValue("sub") ?? user?.FindFirstValue(ClaimTypes.NameIdentifier);
+        return $"You are signed in as '{name}' (subject '{subject}').";
+    }
+}
+```
+
+After the token passes its checks, the framework turns its claims into `HttpContext.User`. `Identity.Name` comes from the `name` claim; `sub` is the user's permanent id. (The fallback to `ClaimTypes.NameIdentifier` is there because ASP.NET Core can rename some standard claims to longer .NET names.) As in Part 6, the tool has no parameters: the identity comes from the checked token, never from the model.
+
+## Checking it by hand
+
+With both servers running, the first two steps of the journey can be seen directly.
+
+**Step 1: a request with no token.**
+
+```powershell
+try {
+    Invoke-WebRequest -Uri http://localhost:5000/mcp -Method Post -ContentType 'application/json' -Body '{}' -UseBasicParsing
+} catch { $_.Exception.Response.Headers['WWW-Authenticate'] }
+```
+
+The result is the pointer:
+
+```
+Bearer resource_metadata="http://localhost:5000/.well-known/oauth-protected-resource/mcp"
+```
+
+**Step 2: the metadata.** Opening that address in a browser shows the Protected Resource Metadata document from earlier, served by the SDK from the `AddMcp` settings.
+
+## The whole sign-in, one step at a time
+
+The remaining steps are what a host does automatically. Doing them by hand once makes every piece concrete. The script below performs all seven steps and prints what happens at each. Saved as `get-token.ps1` and run in Windows PowerShell with `. .\get-token.ps1` (the leading dot keeps its variables and functions in the session afterwards; running local scripts may first need `Set-ExecutionPolicy -Scope Process Bypass` in that window):
+
+```powershell
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$authServer  = 'https://localhost:7029'          # issues tokens
+$mcpServer   = 'http://localhost:5000/mcp'       # checks tokens (the "resource")
+$redirectUri = 'http://localhost:1179/callback'  # where the sign-in server sends the code
+
+function ConvertTo-Base64Url([byte[]] $bytes) {
+    [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+function ConvertFrom-Base64Url([string] $text) {
+    $text = $text.Replace('-', '+').Replace('_', '/')
+    switch ($text.Length % 4) { 2 { $text += '==' } 3 { $text += '=' } }
+    [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($text))
+}
+
+# Step 1: call the MCP server without a token
+try {
+    Invoke-WebRequest -Uri $mcpServer -Method Post -ContentType 'application/json' -Body '{}' -UseBasicParsing | Out-Null
+} catch {
+    "[1] $([int]$_.Exception.Response.StatusCode)  $($_.Exception.Response.Headers['WWW-Authenticate'])"
+}
+
+# Step 2: read the Protected Resource Metadata
+$resourceMetadata = Invoke-RestMethod -Uri 'http://localhost:5000/.well-known/oauth-protected-resource/mcp'
+"[2] tokens come from: $($resourceMetadata.authorization_servers -join ', ')"
+
+# Step 3: read the authorization server's metadata
+$authMetadata = Invoke-RestMethod -Uri "$authServer/.well-known/oauth-authorization-server"
+"[3] authorize at $($authMetadata.authorization_endpoint), token at $($authMetadata.token_endpoint)"
+
+# Step 4: register as a client
+$registration = Invoke-RestMethod -Method Post -Uri $authMetadata.registration_endpoint -ContentType 'application/json' -Body (@{
+    client_name      = 'get-token.ps1'
+    redirect_uris    = @($redirectUri)
+    grant_types      = @('authorization_code')
+    response_types   = @('code')
+    application_type = 'native'
+} | ConvertTo-Json)
+"[4] client_id: $($registration.client_id)"
+
+# PKCE: a one-time verifier and its fingerprint, the challenge
+$verifierBytes = New-Object byte[] 32
+[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($verifierBytes)
+$codeVerifier  = ConvertTo-Base64Url $verifierBytes
+$codeChallenge = ConvertTo-Base64Url ([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::ASCII.GetBytes($codeVerifier)))
+
+# Step 5: sign in (this test server signs in automatically) and catch the redirect carrying the code
+$authorizeUrl = $authMetadata.authorization_endpoint +
+    '?response_type=code' +
+    '&client_id=' + [uri]::EscapeDataString($registration.client_id) +
+    '&redirect_uri=' + [uri]::EscapeDataString($redirectUri) +
+    '&code_challenge=' + $codeChallenge +
+    '&code_challenge_method=S256' +
+    '&scope=' + [uri]::EscapeDataString('mcp:tools') +
+    '&resource=' + [uri]::EscapeDataString($mcpServer) +
+    '&state=xyz'
+$request = [Net.HttpWebRequest]::Create($authorizeUrl)
+$request.AllowAutoRedirect = $false
+$response = $request.GetResponse()
+$code = [regex]::Match($response.Headers['Location'], 'code=([^&]+)').Groups[1].Value
+$response.Close()
+"[5] code: $code"
+
+# Step 6: swap the code (plus the PKCE verifier) for an access token
+$tokenResponse = Invoke-RestMethod -Method Post -Uri $authMetadata.token_endpoint -Body @{
+    grant_type    = 'authorization_code'
+    code          = $code
+    redirect_uri  = $redirectUri
+    client_id     = $registration.client_id
+    client_secret = $registration.client_secret   # this test server gives registered clients a secret
+    code_verifier = $codeVerifier
+    resource      = $mcpServer
+}
+$accessToken = $tokenResponse.access_token
+"[6] token expires in $($tokenResponse.expires_in) seconds"
+"    payload: $(ConvertFrom-Base64Url $accessToken.Split('.')[1])"
+
+# Step 7: call the tool with the token
+$body = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"who_am_i","arguments":{}}}'
+$headers = @{ Accept = 'application/json, text/event-stream'; Authorization = "Bearer $accessToken" }
+"[7] $((Invoke-WebRequest -Uri $mcpServer -Method Post -ContentType 'application/json' -Headers $headers -Body $body -UseBasicParsing).Content.Trim())"
+
+$global:McpAccessToken = $accessToken
+```
+
+A few details worth noticing in the script:
+
+- **Step 5** turns off automatic redirects, because the code arrives as part of the redirect address; there is no real app listening at the redirect address, so the script reads the code from the redirect instead of following it.
+- **The `resource` parameter** in steps 5 and 6 is the resource indicator: it asks for a token for this specific MCP server, which is why the token's `aud` is `http://localhost:5000/mcp`.
+- **`client_secret`** in step 6 is a quirk of this test server, which gives self-registered clients a secret. A public client such as a desktop host would have none, and would rely on PKCE alone.
+
+The output, from one run:
+
+```
+[1] 401  Bearer resource_metadata="http://localhost:5000/.well-known/oauth-protected-resource/mcp"
+[2] tokens come from: https://localhost:7029
+[3] authorize at https://localhost:7029/authorize, token at https://localhost:7029/token
+[4] client_id: dyn-4fde9a43eb804d7b91958bb695411e70
+[5] code: yItEBh8i7tySNllwcIlc5h7cEpJ00u_B1fnUBikZmcU
+[6] token expires in 3600 seconds
+    payload: {"iss":"https://localhost:7029","sub":"user-dyn-4fde...","aud":"http://localhost:5000/mcp", ... ,"scope":"mcp:tools"}
+[7] event: message
+    data: {"result":{"content":[{"type":"text","text":"You are signed in as 'user-dyn-4fde...' (subject 'user-dyn-4fde...')."}]},"id":1,"jsonrpc":"2.0"}
+```
+
+Every line corresponds to one step of the journey: the 401 and its pointer, the issuer, the address book, the client id, the code, the token (whose payload carries the expected issuer, audience and scope), and finally the tool answering with the identity from the token.
+
+### Proving the checks work
+
+With the token in hand, three more experiments are worth running, and each fails exactly as it should:
+
+| Experiment | Result | Which check said no |
+| --- | --- | --- |
+| Swap the code with a **wrong** PKCE verifier | "Code verifier does not match the challenge" | PKCE, at the authorization server |
+| Change a claim in the payload, keep the signature (Part 8) | 401 | Signature |
+| Use a genuine token issued for **another** resource address | 401 | Audience |
+
+## Connecting a real host: two lessons
+
+Connecting VS Code to the protected server, with nothing in its configuration except the address, should run all seven steps automatically. In practice it taught two lessons worth knowing.
+
+```json
+{
+  "servers": {
+    "hello-mcp-http": {
+      "type": "http",
+      "url": "http://localhost:5000/mcp"
+    }
+  }
+}
+```
+
+### Lesson one: hosts prefer client ID metadata documents
+
+VS Code got through steps 1 to 3, showed that the server needed authentication, and opened a browser, which showed an error from the test server: "invalid_client: Client not found". The address in the browser explained why:
+
+```
+https://localhost:7029/authorize?client_id=https://vscode.dev/oauth/client-metadata.json&...
+```
+
+VS Code had not registered itself (step 4) at all. Because the authorization server's metadata advertised `client_id_metadata_document_supported`, VS Code used its **client ID metadata document**: its client ID is the address of a public JSON file describing it, including its allowed redirect addresses. A real authorization server would download that file. The test server only pretends to support the feature: it knows a single pre-registered test client and does not fetch anything, so VS Code's address was unknown to it.
+
+For the playground, the fix is to add VS Code to the test server's in-memory client list, with the details from its public metadata document (no client secret, since it is a public client, and its two redirect addresses). That simulates what a real server does after fetching the document, and the sign-in then completed step 5 correctly. The wider point: **an authorization server for MCP must support the way hosts actually identify themselves**, and today that increasingly means client ID metadata documents.
+
+### Lesson two: every client must trust the certificate
+
+Even then, the host never received its token. Its own log recorded the failure at step 6:
+
+```
+Failed to exchange authorization code for token: TypeError: fetch failed
+```
+
+The browser had trusted the authorization server's certificate, because it was added to the Windows certificate store earlier. But the host makes the step 6 request from its own runtime, which does not use the Windows store by default, and so rejected the self-signed development certificate (the underlying error, reproduced outside the host, was `DEPTH_ZERO_SELF_SIGNED_CERT`). Pointing that runtime at the certificate with the `NODE_EXTRA_CA_CERTS` environment variable is the usual remedy, but it did not reach the component performing the exchange in that host version.
+
+The lesson is general: **trusting a certificate in one place does not make every client trust it.** Browsers, command-line tools and application runtimes can each keep their own list of trusted authorities. Production servers avoid the problem entirely with certificates from a public certificate authority, which every client already trusts; development and test environments benefit from the same, or from a deliberate, documented plan for local certificates.
+
+None of this changed the server: every step it is responsible for was proven by hand above.
+
+## From the playground to production
+
+The playground has the right shape. A production deployment changes the pieces around it.
+
+### What the authorization server must support
+
+Whatever system issues tokens for a public MCP server, it needs to support:
+
+| Capability | Why |
+| --- | --- |
+| Authorization code flow with PKCE (`S256`) | How interactive hosts get tokens |
+| Resource indicators, setting `aud` to the MCP server | Required by MCP; enables the audience check |
+| Metadata discovery (RFC 8414 or OpenID Connect) | Step 3 |
+| A way to accept hosts it has never seen: client ID metadata documents, or dynamic registration | Step 4; pre-registering every possible host is impractical |
+| Refresh tokens | So users are not asked to sign in every hour |
+| Custom claims, if identity data should travel in the token | See the next section |
+| Proper key management and rotation | The private key is the root of all trust |
+
+This checklist is a good way to compare any candidate authorization server.
+
+### Mapping the token to your own users
+
+A token's `sub` identifies a user in the **authorization server's** world. A service usually has its own world: user records, accounts, organizations, roles. Connecting the two is a design decision with two common patterns:
+
+| Pattern | How it works | Trade-offs |
+| --- | --- | --- |
+| **Claims in the token** | The authorization server adds custom claims, such as an account id and roles | No lookup per request, but the claims are only as fresh as the token: a role removed now still appears until the token expires |
+| **Look up by `sub`** | The token carries only the user id; the server looks up the account and roles in its own database | Always current, works with any authorization server, at the cost of a lookup per request (easily cached for a short time) |
+
+Either way, the rule from Part 6 holds: **the account comes from the token, or from a lookup keyed by the token's subject, never from a tool argument.** That is what keeps each account's data apart, which the next part builds.
+
+### Checking tokens at a gateway
+
+If an API gateway sits in front of the server, it can run the same four checks, rejecting bad tokens before they reach the server at all. Many teams check at both layers (at the gateway for early rejection, rate limiting and logging, in the server for its own authorization decisions), which is called **defense in depth**. Whichever layer answers unauthenticated requests must still send the 401 with `resource_metadata`, and the Protected Resource Metadata document must still be reachable, or hosts cannot find the authorization server.
+
+### Calling other APIs: no token passthrough
+
+An MCP server often fetches its data from another API behind it. It must **not** forward the user's token to that API. That token's audience is the MCP server; accepting it elsewhere would mean the downstream API skipping its own audience check, exactly the replay Part 8 warned about. Passing tokens along also breaks auditing, because the downstream API can no longer tell which service is calling it.
+
+Instead, the MCP server calls downstream APIs with **its own** credentials (for example a managed identity, or a token from the client credentials flow), and passes along the user and account context it has already established, or uses a standardized **token exchange** to obtain a new token meant for the downstream API. The MCP specification's security guidance names token passthrough explicitly as something servers must avoid.
+
+### Machine clients
+
+Not every caller is an interactive host. An organization's own automated agent, running unattended, has no user to sign in. For those, the **client credentials** flow from Part 7 fits: the agent authenticates as itself, receives a token for itself, and the server decides what that client may do. The same audience and signature checks apply.
+
+## Common questions
+
+**What does an MCP server have to implement to support OAuth?**
+Checking tokens (signature, issuer, audience, lifetime), publishing Protected Resource Metadata, and answering unauthenticated requests with a 401 that points to it. Issuing tokens is the authorization server's job.
+
+**How does a host find the authorization server, knowing only the MCP server's address?**
+The first request fails with a 401 whose `WWW-Authenticate` header points to the server's Protected Resource Metadata, which lists the authorization servers.
+
+**What is the `resource` parameter for?**
+It names the MCP server the token is for. The authorization server puts it in the token's `aud`, and the MCP server rejects tokens whose audience is anything else.
+
+**Why did VS Code get "Client not found"?**
+It identified itself with a client ID metadata document, a URL, which a real authorization server downloads. The test server does not, so it did not recognize the client.
+
+**Why did the sign-in fail after the browser step?**
+The host's own runtime did not trust the self-signed development certificate of the authorization server, so its request to swap the code for a token failed. Trust in one client, such as a browser, does not carry over to others.
+
+**Can the MCP server pass the user's token to the API behind it?**
+No. The token was issued for the MCP server. The server uses its own credentials for downstream calls, or a token exchange, and passes the user's context along explicitly.
+
+**Should identity details travel in the token or be looked up?**
+Either works. Claims in the token avoid a lookup but can be stale until the token expires; a lookup by `sub` is always current. In both cases the account must come from the token, never from a tool argument.
+
+## Sources
+
+- [MCP specification: Authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization): the rules MCP adds to OAuth
+- [MCP security best practices](https://modelcontextprotocol.io/docs/2025-11-25/tutorials/security/security_best_practices): including token passthrough
+- [RFC 9728: OAuth 2.0 Protected Resource Metadata](https://datatracker.ietf.org/doc/html/rfc9728)
+- [RFC 8707: Resource Indicators for OAuth 2.0](https://datatracker.ietf.org/doc/html/rfc8707)
+- [RFC 8414: OAuth 2.0 Authorization Server Metadata](https://datatracker.ietf.org/doc/html/rfc8414)
+- [OAuth Client ID Metadata Document (draft)](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/)
+- [The protected server sample in the MCP C# SDK](https://github.com/modelcontextprotocol/csharp-sdk/tree/main/samples/ProtectedMcpServer)
+- [Configure JWT bearer authentication in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/configure-jwt-bearer-authentication)
+- [Enforce HTTPS in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/enforcing-ssl): the development certificate

@@ -1,0 +1,387 @@
+---
+title: "Hosting an MCP server in Azure"
+date: 2026-11-29
+status: written
+minutes: 26
+order: 13
+lead: "Moving an MCP server from a laptop to the cloud is mostly about what surrounds it: a public HTTPS address, configuration that changes per environment, an identity of its own, a gateway, private networking, monitoring and repeatable deployments. This part lists what a host must provide, compares where an MCP server can run in Azure and the common shapes a hosted server takes, prepares the code (configuration out of the code, then a container), learns two lessons locally, and walks through a full deployment to Azure Container Apps step by step."
+---
+
+Everything so far has run on one laptop, and Part 12 described the gateway that often sits in front of a server. A server that other people's AI assistants can use needs a home in the cloud. This part is about that home: what it must provide, which Azure services can provide it, how the code must change to live there, and what a real deployment looks like from the first command to the last.
+
+The hands-on parts run locally. The deployment at the end is a full walkthrough, but it creates billable resources, so it is written to be read first and run only deliberately, in a subscription of one's own.
+
+## What a host must provide
+
+| Need | Why it matters for an MCP server |
+| --- | --- |
+| **A public HTTPS address** | AI hosts must reach it, sometimes from the AI provider's own cloud, and tokens must only travel over HTTPS |
+| **A publicly trusted certificate** | Part 9's lesson: clients reject self-signed certificates |
+| **Scaling out** | More users need more copies; because the server is stateless (Part 5), any copy can answer any request |
+| **Configuration outside the code** | The same build must run in development, testing and production with different addresses and settings |
+| **An identity of its own** | No token passthrough (Part 9): calls to the API or database behind it use the server's own identity |
+| **Secrets kept somewhere safe** | Connection strings and keys belong in a secret store, never in code or images |
+| **Private paths to its data** | The data behind the server should not be reachable from the internet at all |
+| **Logs and monitoring** | Who called which tool, whether it failed, and how long it took |
+| **Room for streamed responses** | Streamable HTTP can send results as a stream, so connections must not be cut too early |
+
+## Where it can run
+
+Azure offers several places to run a web application. For an MCP server, the realistic candidates are:
+
+| Service | What it is | Fit for an MCP server |
+| --- | --- | --- |
+| **App Service** | A managed home for web apps and APIs: hand over the app, Azure runs it | Strong. Simple, familiar to ASP.NET Core teams, always on, easy custom domains and certificates. Runs code or containers. |
+| **Container Apps** | A managed home for containers, with automatic scaling, including scaling to zero when idle | Strong, especially for a small separate service. Scaling to zero saves money but adds a **cold start**: the first call after a quiet period waits while a copy starts. |
+| **Azure Functions** | Small functions triggered by events, billed per execution | Possible; Microsoft offers MCP support for Functions. Execution limits and cold starts need checking against the workload. |
+| **Kubernetes (AKS)** | A full container orchestration platform | Usually too much for one small service |
+
+Two questions decide most cases. **Is there already a platform the team runs well?** An organization with web APIs on App Service can add one more app there with almost no new learning. **Does the service sit idle for long periods?** Then scale-to-zero on Container Apps is attractive, provided the cold start on the first call is acceptable for an assistant waiting on a reply.
+
+## The shapes of a hosted MCP server
+
+Where the code runs is only half the picture. The other half is how the pieces fit together. Three shapes are common.
+
+### Shape 1: a standalone MCP server
+
+The server built in this topic, deployed on its own. It checks tokens, publishes its Protected Resource Metadata, runs hand-designed tools, and fetches data from an API or database behind it with its own identity.
+
+<Diagram title="A standalone MCP server">
+  <DiagramRow>
+    <DiagramNode title="AI host" sub="the client" />
+    <DiagramArrow label="HTTPS + token" />
+    <DiagramNode title="MCP server" sub="App Service or Container Apps" items="checks tokens, runs tools" />
+    <DiagramArrow label="own identity" />
+    <DiagramNode title="Data" sub="API or database" items="private network only" />
+  </DiagramRow>
+</Diagram>
+
+Simple, and the tools can be shaped exactly as Part 11 described. Every cross-cutting concern (rate limits, request logging, IP rules) lives in the server's own code.
+
+### Shape 2: a gateway in front of the MCP server
+
+An **API gateway**, such as **Azure API Management** (Part 12), sits in front and passes MCP traffic through to the server behind it. The gateway can validate tokens, apply rate limits per caller, log every request and give many backends one public address; the server behind it still owns the tools.
+
+<Diagram title="A gateway in front">
+  <DiagramRow>
+    <DiagramNode title="AI host" sub="the client" />
+    <DiagramArrow label="HTTPS + token" />
+    <DiagramNode title="Gateway" sub="e.g. API Management" items="validate token, rate limit, log" />
+    <DiagramArrow label="private" />
+    <DiagramNode title="MCP server" items="runs tools" />
+    <DiagramArrow />
+    <DiagramNode title="Data" />
+  </DiagramRow>
+</Diagram>
+
+This adds a component to run and pay for, in exchange for one place to apply policies across many services. The two layers can both check tokens (defense in depth), and the server can be reachable **only** through the gateway.
+
+### Shape 3: a gateway that turns an existing API into tools
+
+API Management can also expose operations of an existing REST API **as MCP tools**, generating them from the API's OpenAPI description, with no MCP server code at all. An operation's summary and parameter descriptions in that document are, word for word, what the model reads when choosing a tool (Part 11). At the time of writing this supports tools only (no resources or prompts), and each tool is exactly one REST call, so a question that needs several calls has to be stitched together by the model.
+
+It is the quickest way to give an agent access to an API that already exists and is well documented. When answers need summarizing, combining or trimming in ways the API does not do, a hand-written server (shapes 1 and 2) is the better fit.
+
+### Adding MCP to an existing app
+
+A fourth option is to add an MCP endpoint to a web application that already exists, rather than deploying anything new. It is the fastest to build, and it shares that application's code and data access directly. The trade-off is that the MCP endpoint then shares the application's deployments, scaling and outages, and rules meant only for agents have nowhere separate to live. For anything beyond an experiment, a separate service usually ages better.
+
+## The pieces around the server
+
+Whichever shape is chosen, a production deployment gathers the same supporting pieces.
+
+| Piece | Purpose | Azure examples |
+| --- | --- | --- |
+| **Custom domain and certificate** | A stable public address such as `mcp.example.com`, with a trusted certificate | Managed certificates on App Service, Container Apps or Front Door |
+| **Gateway** (optional) | Token validation, rate limits, logging, one front door | API Management |
+| **Authorization server** | Issues the tokens the server checks (Parts 7 to 9) | A hosted identity service or a self-run one |
+| **Managed identity** | An identity for the server itself, managed by Azure, with no secret to store or rotate | System-assigned or user-assigned managed identities |
+| **Secret store** | Any remaining secrets, referenced rather than copied | Key Vault, with Key Vault references from app settings |
+| **Private networking** | Data and backends reachable only from inside, never from the internet | Virtual networks, private endpoints, access restrictions |
+| **Monitoring** | Logs, request traces, failures, alerts; an audit trail of tool calls | Application Insights and Log Analytics |
+| **Image registry** | Where container images are stored for deployment | Azure Container Registry |
+| **Infrastructure as Code** | Every resource described in files, so environments are repeatable | Bicep or Terraform |
+
+A **managed identity** deserves a word, because it solves the "no token passthrough" rule neatly. Azure gives the server an identity of its own and handles its credentials behind the scenes; the server asks Azure for a token when it needs to call another Azure resource, and no secret ever appears in configuration. Combined with private networking, the data behind an MCP server can be reachable only from that server, only with that identity.
+
+## Preparing the code: configuration out of the code
+
+On a laptop, the server could hard-code `http://localhost:5000/mcp` and `https://localhost:7029`. In the cloud, those become a public address and a real authorization server, and they differ again between environments. The rule is **one build, many environments**: the same compiled application goes everywhere, and only configuration changes.
+
+ASP.NET Core reads configuration in layers, and later layers win:
+
+```
+appsettings.json  ->  appsettings.{Environment}.json  ->  environment variables  ->  command line
+```
+
+So `appsettings.json` holds local defaults, and the hosting platform overrides them with environment variables. A nested setting such as `McpHost:ResourceUrl` is written as an environment variable named `McpHost__ResourceUrl`, with a double underscore in place of the colon.
+
+The environment-specific values go into one small settings class:
+
+```csharp
+public sealed class McpHostSettings
+{
+    public const string SectionName = "McpHost";
+
+    /// <summary>The PUBLIC address of the MCP endpoint, exactly as clients call it. Becomes the token audience.</summary>
+    public string ResourceUrl { get; set; } = "";
+
+    /// <summary>The path the MCP endpoint is mapped at, e.g. "/mcp".</summary>
+    public string Path { get; set; } = "/mcp";
+
+    /// <summary>The authorization server that issues tokens for this server.</summary>
+    public string Authority { get; set; } = "";
+
+    public string[] Scopes { get; set; } = [];
+
+    /// <summary>Stops the app at startup if a required setting is missing, instead of failing later on a real request.</summary>
+    public void Validate()
+    {
+        if (!Uri.TryCreate(ResourceUrl, UriKind.Absolute, out _))
+        {
+            throw new InvalidOperationException($"{SectionName}:ResourceUrl must be an absolute URL, e.g. https://mcp.example.com/mcp.");
+        }
+        if (!Uri.TryCreate(Authority, UriKind.Absolute, out _))
+        {
+            throw new InvalidOperationException($"{SectionName}:Authority must be an absolute URL, e.g. https://login.example.com.");
+        }
+    }
+}
+```
+
+with local defaults in `appsettings.json`:
+
+```json
+{
+  "McpHost": {
+    "ResourceUrl": "http://localhost:5000/mcp",
+    "Path": "/mcp",
+    "Authority": "https://localhost:7029",
+    "Scopes": [ "mcp:tools" ]
+  }
+}
+```
+
+`Program.cs` reads the section once and uses it everywhere the addresses used to be hard-coded:
+
+```csharp
+var settings = builder.Configuration.GetSection(McpHostSettings.SectionName).Get<McpHostSettings>()
+    ?? throw new InvalidOperationException($"The '{McpHostSettings.SectionName}' configuration section is missing.");
+settings.Validate();
+
+// ...then settings.Authority for AddJwtBearer's Authority and ValidIssuer,
+// settings.ResourceUrl for ValidAudience and the Protected Resource Metadata,
+// settings.Path for MapMcp, and app.Run() with no address at all.
+```
+
+Four details are worth knowing.
+
+**Fail fast.** `Validate()` stops the application at startup if a setting is missing or malformed: "McpHost:Authority must be an absolute URL, e.g. https://login.example.com." A misconfigured deployment then fails immediately and visibly, instead of starting normally and failing on the first real user's request.
+
+**The resource URL is the public address.** It becomes the token audience and the `resource` in the Protected Resource Metadata. It must be exactly the address clients use, such as `https://mcp.example.com/mcp`, which is generally not the address the application sees from inside its host.
+
+**The listening address leaves the code too.** `app.Run()` takes no address; locally, `Properties/launchSettings.json` sets one for `dotnet run`, and in the cloud the platform sets it with environment variables such as `ASPNETCORE_URLS` or `ASPNETCORE_HTTP_PORTS`. The launch settings file is a development convenience only; it is never deployed.
+
+**A binding gotcha with arrays.** A first version of the settings class gave `Scopes` a default of `["mcp:tools"]`, and the published metadata then showed the scope twice. When the configuration binder fills an array that already contains items, it adds to them rather than replacing them. Defaults for collections are therefore best left empty, with the values supplied by configuration.
+
+With this in place, the same build ran with nothing changed but environment variables: a different port, and a different audience, accepted by a real token issued for the new address.
+
+## Preparing the code: a container
+
+Container platforms run **images**: packaged bundles holding the application together with everything it needs, such as the .NET runtime and a small Linux system. A running copy of an image is a **container**, and images are stored and shared through a **registry**.
+
+The .NET SDK can build an image directly, with no Dockerfile:
+
+```powershell
+dotnet publish -t:PublishContainer
+```
+
+It publishes the application, picks a base image that matches the target framework (here the ASP.NET Core runtime image for .NET 10), adds the application on top, and stores the result in the local Docker engine under the project's name in lower case.
+
+Running it, configured only through environment variables, is exactly what a hosting platform does:
+
+```powershell
+docker run -d --name hello-mcp -p 7071:8080 `
+    -e McpHost__ResourceUrl=http://localhost:7071 `
+    -e McpHost__Authority=https://localhost:7029 `
+    hellomcphttp
+```
+
+`-p 7071:8080` maps a port on the machine to the port inside the container, where .NET listens by default (8080). The launch settings file plays no part here: inside a container, environment variables are the only configuration that changes between runs.
+
+From outside, the container behaves like the server on the laptop: an unauthenticated call returns a 401 pointing to the Protected Resource Metadata, and the metadata shows the resource address taken from the environment variable.
+
+## Two lessons learned locally
+
+### "localhost" means the container
+
+A genuine token sent to the containerized server was refused with a 401. Raising the log level (another environment variable, `Logging__LogLevel__Microsoft.AspNetCore=Information`) showed why:
+
+```
+IDX10500: Signature validation failed. No security keys were provided to validate the signature.
+```
+
+To check a signature, the server downloads the authorization server's public keys from its configured authority, `https://localhost:7029`. But inside a container, **`localhost` is the container itself**, and no authorization server runs in there. With no keys, the server correctly refused every token: it failed closed. In a real deployment the authorization server has a public address, reachable from anywhere with a trusted certificate, and the problem does not exist. Locally, reaching a service on the host machine from a container needs the host's address instead (Docker Desktop provides `host.docker.internal`), and then runs into certificate names and trust, which is why this playground stops here.
+
+### Behind a proxy, the server sees a different address
+
+In the cloud, a server rarely receives traffic directly. A proxy in front (the platform's ingress, or a gateway) handles HTTPS and forwards plain HTTP to the application. The application then sees `http://` and an internal address, while clients used `https://` and a public name. Anything the server builds from "the address of this request" comes out wrong: in an MCP server, notably the `resource_metadata` pointer in the 401.
+
+Proxies tell the application the original details through **forwarded headers** such as `X-Forwarded-Proto` and `X-Forwarded-Host`, and ASP.NET Core's forwarded headers middleware applies them. Setting the environment variable `ASPNETCORE_FORWARDEDHEADERS_ENABLED=true` turns it on for the protocol and the client address. Simulating a proxy locally, the pointer corrected itself from `http` to `https`, but the host part did not change, because the host header is not trusted by default; trusting it needs explicit configuration, limited to known proxies. The practical rule: after deploying, check the 401 pointer and the metadata **from outside**, through the public address, and confirm both name the public URL.
+
+## A real deployment, step by step
+
+This section walks through deploying the containerized server to **Azure Container Apps**, using the Azure CLI. It was not run as part of this topic, so treat it as a guided reading of what a deployment involves, and check each command against the current CLI documentation before running it. It creates resources that can cost money; the last step deletes them all.
+
+The walkthrough assumes the Azure CLI is installed and that a real authorization server exists with a public address (the local test server cannot be deployed: it is test code). Here it is `https://login.example.com`.
+
+### 1. Sign in and create a resource group
+
+```powershell
+az login
+az group create --name rg-photodrop-mcp-dev --location westeurope
+```
+
+A **resource group** holds everything for this deployment, so it can be managed and deleted as one unit.
+
+### 2. Create a registry and push the image
+
+```powershell
+az acr create --resource-group rg-photodrop-mcp-dev --name acrphotodropdev --sku Basic
+az acr login --name acrphotodropdev
+
+dotnet publish -t:PublishContainer `
+    -p ContainerRegistry=acrphotodropdev.azurecr.io `
+    -p ContainerRepository=photodrop-mcp `
+    -p ContainerImageTag=1.0.0
+```
+
+The same `PublishContainer` target from earlier now pushes the image to the registry instead of the local Docker engine. Registry names must be globally unique, and an explicit version tag such as `1.0.0` makes every deployment traceable to one build.
+
+### 3. Create a Container Apps environment
+
+```powershell
+az containerapp env create --name cae-photodrop-dev --resource-group rg-photodrop-mcp-dev --location westeurope
+```
+
+An **environment** is the shared boundary that container apps run in: their network and their logging (a Log Analytics workspace is created for it if none is given). The CLI may offer to install the Container Apps extension the first time.
+
+### 4. Create the container app
+
+```powershell
+az containerapp create `
+    --name ca-photodrop-mcp `
+    --resource-group rg-photodrop-mcp-dev `
+    --environment cae-photodrop-dev `
+    --image acrphotodropdev.azurecr.io/photodrop-mcp:1.0.0 `
+    --registry-server acrphotodropdev.azurecr.io `
+    --registry-identity system `
+    --target-port 8080 `
+    --ingress external `
+    --min-replicas 1 `
+    --max-replicas 3
+```
+
+| Option | What it does |
+| --- | --- |
+| `--registry-identity system` | Gives the app a **system-assigned managed identity** and uses it to pull the image: no registry password stored anywhere |
+| `--target-port 8080` | The port the application listens on inside the container |
+| `--ingress external` | Gives the app a public HTTPS address, with a certificate managed by Azure |
+| `--min-replicas 1` | Keeps one copy always running, so the first call is never a cold start (0 would allow scaling to zero, saving money when idle) |
+| `--max-replicas 3` | Allows up to three copies under load, which works because the server is stateless |
+
+### 5. Point the configuration at the public address
+
+The public address is known only once the app exists:
+
+```powershell
+$fqdn = az containerapp show --name ca-photodrop-mcp --resource-group rg-photodrop-mcp-dev `
+    --query properties.configuration.ingress.fqdn --output tsv
+
+az containerapp update --name ca-photodrop-mcp --resource-group rg-photodrop-mcp-dev --set-env-vars `
+    "McpHost__ResourceUrl=https://$fqdn/mcp" `
+    "McpHost__Authority=https://login.example.com" `
+    "ASPNETCORE_FORWARDEDHEADERS_ENABLED=true"
+```
+
+These are the same three settings from the local runs, now pointing at the real world: the public resource address (the token audience), the real authorization server, and forwarded headers so that the server knows it is being reached over HTTPS. Each update creates a new **revision** of the app, so a bad configuration can be rolled back.
+
+### 6. Check it from outside
+
+```powershell
+try { Invoke-WebRequest -Uri "https://$fqdn/mcp" -Method Post -ContentType 'application/json' -Body '{}' -UseBasicParsing }
+catch { $_.Exception.Response.Headers['WWW-Authenticate'] }
+
+Invoke-RestMethod -Uri "https://$fqdn/.well-known/oauth-protected-resource/mcp"
+```
+
+The 401's pointer and the metadata's `resource` must both show the public `https://` address. If either shows `http://` or an internal name, the forwarded headers are not being applied. This is the single most useful check after any deployment of an MCP server.
+
+### 7. Watch it
+
+```powershell
+az containerapp logs show --name ca-photodrop-mcp --resource-group rg-photodrop-mcp-dev --follow
+```
+
+The same log lines seen locally now stream from the cloud, and the environment's Log Analytics workspace keeps them for querying.
+
+### 8. What a production version adds
+
+The walkthrough gives a working, public, token-protected server. A production deployment would add:
+
+- **a custom domain**, such as `mcp.example.com`, with a managed certificate, so the public address (and therefore the token audience) never changes;
+- **secrets as references**, from Key Vault, rather than values in environment variables;
+- **a managed identity for data access**, granted only what the server needs, with the data reachable only over private networking;
+- **a gateway in front**, if rate limits, central logging or several backends call for one;
+- **Application Insights** for request traces and alerts, and an audit log of every tool call;
+- **Infrastructure as Code**: every command above captured in a Bicep or Terraform file, so development, testing and production are created identically and reviewed like code;
+- **a pipeline** that builds the image once and deploys the same image to each environment in turn.
+
+### 9. Clean up
+
+```powershell
+az group delete --name rg-photodrop-mcp-dev --yes --no-wait
+```
+
+Deleting the resource group deletes everything created in it, which is why everything went into one group.
+
+### The same on App Service
+
+App Service can run the same image (creating a Linux web app from a container image in the registry) or run the published application directly, without a container. The settings become **application settings**, which App Service presents to the application as environment variables, so `McpHost__ResourceUrl` and its neighbours work unchanged. The concepts transfer one for one: a public HTTPS address, configuration from outside, a managed identity, forwarded headers from its front end, and the same check from outside.
+
+## Common questions
+
+**App Service or Container Apps?**
+Both run an ASP.NET Core MCP server well. App Service suits teams already running web apps there and services that should always be on; Container Apps suits containerized services that benefit from scaling, including to zero, where a cold start on the first call is acceptable.
+
+**Why does the resource URL have to be the public address?**
+Because it is the token audience and the `resource` in the Protected Resource Metadata. Clients ask for tokens for the address they call; if the server expects a different address, every token fails the audience check.
+
+**Why did a valid token fail inside the container?**
+The server downloads the authorization server's keys from its configured address, and `localhost` inside a container is the container itself. With no keys, it refuses every token. A public authorization server address removes the problem.
+
+**What are forwarded headers for?**
+A proxy in front of the server handles HTTPS and forwards plain HTTP. Forwarded headers tell the application the original protocol and host, so addresses it builds, like the 401's metadata pointer, point at the public URL.
+
+**Does a gateway replace the token checks in the server?**
+It can perform the same checks earlier, along with rate limits and logging. Many deployments check in both places. Whichever layer answers unauthenticated requests must still return the 401 with the metadata pointer.
+
+**What is a managed identity?**
+An identity Azure gives to a resource and manages itself. The server uses it to call other Azure resources without any stored secret, which is how it follows the no-passthrough rule safely.
+
+**Why Infrastructure as Code?**
+So every environment is created from the same reviewed files rather than from memory or portal clicks, and differences between environments are deliberate and visible.
+
+## Sources
+
+- [Choose an Azure compute service](https://learn.microsoft.com/en-us/azure/architecture/guide/technology-choices/compute-decision-tree)
+- [Azure Container Apps overview](https://learn.microsoft.com/en-us/azure/container-apps/overview), [ingress](https://learn.microsoft.com/en-us/azure/container-apps/ingress-overview), [scaling](https://learn.microsoft.com/en-us/azure/container-apps/scale-app), [secrets](https://learn.microsoft.com/en-us/azure/container-apps/manage-secrets) and [pulling images with a managed identity](https://learn.microsoft.com/en-us/azure/container-apps/managed-identity-image-pull)
+- [az containerapp command reference](https://learn.microsoft.com/en-us/cli/azure/containerapp)
+- [App Service overview](https://learn.microsoft.com/en-us/azure/app-service/overview)
+- [MCP bindings for Azure Functions](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-mcp)
+- [MCP servers in API Management](https://learn.microsoft.com/en-us/azure/api-management/mcp-server-overview): [exposing a REST API as MCP](https://learn.microsoft.com/en-us/azure/api-management/export-rest-mcp-server), [exposing an existing MCP server](https://learn.microsoft.com/en-us/azure/api-management/expose-existing-mcp-server) and [securing MCP servers](https://learn.microsoft.com/en-us/azure/api-management/secure-mcp-servers)
+- [Managed identities for Azure resources](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/overview)
+- [Azure Container Registry](https://learn.microsoft.com/en-us/azure/container-registry/container-registry-intro)
+- [Containerize a .NET app with dotnet publish](https://learn.microsoft.com/en-us/dotnet/core/containers/sdk-publish)
+- [Configure ASP.NET Core to work with proxy servers and load balancers](https://learn.microsoft.com/en-us/aspnet/core/host-and-deploy/proxy-load-balancer)
+- [What is Bicep?](https://learn.microsoft.com/en-us/azure/azure-resource-manager/bicep/overview)

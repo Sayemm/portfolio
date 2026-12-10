@@ -1,0 +1,273 @@
+---
+title: "What MCP is, and why it exists"
+date: 2026-11-28
+status: written
+minutes: 18
+order: 1
+lead: "A language model knows a great deal, but nothing about your data, nothing that happened after its training, and it cannot do anything by itself. The Model Context Protocol is the standard plug that lets an AI application reach the outside world. This part names the three roles involved, shows how tools, resources and prompts work together (and where agent skills fit), separates an agent from an MCP server, and shows when a model reaches for a tool and when it just answers."
+---
+
+Before any code, this part builds the vocabulary. Most early confusion with MCP is not about code at all; it is about **who does what**. Which part is "the AI"? Which part is "the agent"? Which part is the thing actually being built? Once those are pinned down, everything later is easier.
+
+## What a model can and cannot do
+
+A **large language model** (the "AI" in Claude, GPT and the rest) is a program that reads text and writes text. Before it is released, it is trained on an enormous amount of text: books, websites, documentation, code. From that it learns a remarkable amount, which is why you can ask it "what is the capital of France?" and get "Paris" with no help at all.
+
+But training stops at a date, and it only ever saw what was in the training data. That leaves three things a model fundamentally cannot do on its own:
+
+| It cannot... | Example | Why |
+| --- | --- | --- |
+| Know **private** data | "How many photos did I upload this month?" | Your account was never in its training data |
+| Know **fresh** data | "What is the weather right now?" | Training stopped at a cutoff date |
+| **Do** anything | "Create a ticket for this bug" | A model only produces text; it has no hands |
+
+There is a fourth, subtler problem. When a model does not know something, it may still produce a confident-sounding answer. This is called **hallucinating**. Giving the model a way to look up real data is the most reliable cure: it answers from facts instead of guessing.
+
+So an AI assistant needs a way to reach the outside world: to look things up and to take actions. That way is **tools**.
+
+## The problem MCP solves
+
+Tools are not new. For years, each AI application had its own plugin system. If you wanted your service to work with three different assistants, you built three different plugins, each to a different specification, and maintained all three.
+
+The **Model Context Protocol** (MCP) replaces that with one open standard. You build an **MCP server** once, and any AI application that speaks MCP can use it: VS Code with GitHub Copilot, Claude, Cursor, or an agent someone writes themselves. It is often described as "USB-C for AI": one shape of plug, many devices.
+
+## The three roles: host, client, server
+
+The MCP architecture has three participants:
+
+- **Host**: the AI application a person is using, such as VS Code or Claude Desktop. It runs the conversation.
+- **Client**: a component inside the host that holds the connection to one MCP server. The host creates one client per server. You never write this part; the host has it built in.
+- **Server**: a program that offers capabilities to the host. **This is the part you build.**
+
+And one more participant that the architecture diagrams take for granted: the **model** itself, which usually runs in the cloud, on the AI provider's servers, not on your machine.
+
+<Diagram title="Who is who">
+  <DiagramRow>
+    <DiagramNode title="Model" sub="in the cloud" items="reads the conversation, decides what to do" />
+    <DiagramArrow label="talks only to" />
+    <DiagramNode title="Host" sub="e.g. VS Code" items="runs the chat, holds one client per server" />
+    <DiagramArrow label="MCP" />
+    <DiagramNode title="MCP server" sub="your code" items="offers tools, runs them when asked" />
+  </DiagramRow>
+</Diagram>
+
+The most surprising detail: **the model never talks to the MCP server.** It only ever talks to the host. When it wants a tool, it asks the host, and the host makes the call. The next part follows that exchange message by message.
+
+A restaurant is a good picture of it:
+
+- the **model** is a customer reading a menu and ordering;
+- the **host** is the waiter, carrying orders to the kitchen and plates back;
+- the **MCP server** is the kitchen: it cooks what is ordered and never chooses the dish;
+- the **list of tools** is the menu.
+
+## What a server can offer: tools, resources, prompts
+
+An MCP server can offer three kinds of capability, which the specification calls **primitives**:
+
+| Primitive | What it is | Who usually picks it |
+| --- | --- | --- |
+| **Tools** | Functions that can be called: run a query, call an API, write a file | The **model**, on its own judgement |
+| **Resources** | Read-only data the application can attach to the conversation, like a file's contents | The application or the user |
+| **Prompts** | Reusable, ready-written instructions, often shown as a slash command | The user |
+
+The specification describes tools as **model-controlled**: the model discovers them and decides when to call them. That makes tools by far the most important primitive, and the rest of this topic is mostly about them. Some platforms, in fact, support only tools.
+
+The last column is the key to the whole table. The three primitives differ less in **what** they contain than in **who decides to use them**: the model picks tools, the application (or the user, through it) picks resources, and the user picks prompts.
+
+### The word "prompt" means two things
+
+Everyday AI talk uses "prompt" for **whatever you type into the chat**. An MCP **prompt** is something narrower: a message (or several) that a **server** has written in advance, with blanks for a few arguments, which the user can choose from a menu. Picking it is like pasting in a well-written request instead of typing your own.
+
+So an MCP prompt is not "the prompt-based way of using a server", as opposed to the tool-based way. It is a shortcut for the user, and what it usually does is get the model to **use the tools well**.
+
+### They are additive, not alternatives
+
+A server does not choose one primitive. It can offer any mix, and they work best together. Here is a PhotoDrop server offering all three:
+
+<Diagram title="One PhotoDrop server, three primitives">
+  <DiagramRow>
+    <DiagramNode title="Tools" sub="the model calls them" items="count_my_photos, list_my_photos" />
+    <DiagramNode title="Resource" sub="the app attaches it" items="photodrop://help/upload-rules" />
+    <DiagramNode title="Prompt" sub="the user picks it" items="/tidy_album, argument: album" />
+  </DiagramRow>
+</Diagram>
+
+When the user picks `/tidy_album` and types "Summer 2026", the host asks the server for that prompt with that argument. The server sends back ready-made messages, which the host drops into the conversation as if the user had typed them:
+
+```json
+{
+  "description": "Suggest which photos to remove from an album",
+  "messages": [
+    {
+      "role": "user",
+      "content": {
+        "type": "text",
+        "text": "Tidy up my album 'Summer 2026'. First call list_my_photos for that album. Look for near-duplicates (same minute, similar names) and blurry shots (very small files). Suggest which to remove, as a table with a reason for each. Do not delete anything."
+      }
+    },
+    {
+      "role": "user",
+      "content": {
+        "type": "resource",
+        "resource": {
+          "uri": "photodrop://help/upload-rules",
+          "mimeType": "text/plain",
+          "text": "Albums hold up to 500 photos. Originals are kept for 30 days after removal..."
+        }
+      }
+    }
+  ]
+}
+```
+
+Everything after that is the ordinary agent loop from the next part. The model reads the instructions, calls `list_my_photos` because the prompt told it to, and answers. Three things to notice:
+
+- **A prompt can tell the model which tools to call, and in what order.** It is a recipe written by the people who know the tools best: the server's authors.
+- **A prompt can carry resources with it** (an **embedded resource**), so the model gets the right background without the user hunting for it.
+- **The prompt does nothing by itself.** It only places text in the conversation. The model still decides, and the tools still do the work. Without tools, a prompt can only ask the model to answer from what it already knows.
+
+### Where skills fit
+
+There is a fourth idea that looks very similar: an **agent skill**. A skill is a folder of instructions, written as a `SKILL.md` file (with optional scripts and reference files), that teaches an agent how to do one kind of job. Claude, Claude Code and VS Code all support them, through an open format.
+
+Skills and MCP prompts both hold "how to do this job" instructions, and both can say "call these tools, in this order". The differences are where they live and who loads them:
+
+| | MCP prompt | Agent skill |
+| --- | --- | --- |
+| **Lives** | on the **server**, next to the tools it uses | on the **client side**: in the project, the user's folder, or the AI app |
+| **Picked by** | the **user**, from a menu or slash command | usually the **model**, when the skill's description matches the task (many hosts also let the user call one by name) |
+| **Loaded** | in full, at the moment it is picked | in stages: only the name and description at first, the full instructions when needed |
+| **Can contain** | messages, with arguments and embedded resources | instructions, scripts, templates and reference files |
+| **Written by** | the server's authors, for **every** user of that server | whoever owns the agent setup, for **their** way of working |
+
+They combine naturally. A team can keep a skill in its repository that says "for photo clean-up questions, use the PhotoDrop server's `list_my_photos`, never its delete tool, and present results as a table". The skill supplies the know-how, the MCP server supplies the tools, and the model connects them.
+
+### Which one to reach for
+
+| You want to... | Use |
+| --- | --- |
+| let the model fetch or change data, mid-task, whenever it decides it needs to | a **tool** |
+| give the conversation a document or reference data the user or app chooses up front | a **resource** |
+| package a workflow that **every** user of your server can start in one step | a **prompt** |
+| teach **your** agent how you want a kind of task done, across any servers | a **skill** |
+
+One caution before building anything but tools: **hosts support these unevenly.** Every MCP host supports tools; support for resources and prompts varies from host to host, and some gateways that turn existing APIs into MCP servers produce tools only. Check the hosts your users actually run before investing in the other two. That is why this topic stays with tools, and why a server's tools must make sense **on their own**: a prompt or a skill can improve how tools are used, but cannot rescue tools the model does not understand.
+
+## Each tool has a name and a description
+
+A tool, as the model sees it, is three things:
+
+1. a **name**, such as `get_photo_count`;
+2. a **description** in plain language: what the tool does and when to use it;
+3. an **input schema**: which arguments it takes, of what type, and which are required.
+
+The model cannot see your code. It decides whether to call a tool, and with which arguments, **only from the name and the description**. A vague description ("gets photos") leads to wrong calls; a precise one ("Counts the signed-in user's photos uploaded between two dates. Returns a single number.") leads to right ones.
+
+Who writes that description? **You do**, the developer, as part of the server's code. The model only reads it. Part 3 shows exactly where it goes.
+
+## An agent is not an MCP server
+
+This is the most common confusion of all, so it gets its own section.
+
+An **agent** is a model working in a loop with tools: it reads the request, decides on a step, calls a tool, reads the result, decides the next step, and repeats until the job is done. A useful formula:
+
+> **Agent = model + instructions + tools + the loop.**
+> **MCP server = tools only.**
+
+The MCP server is a **toolbox**. The agent is a **worker** who picks tools out of whichever toolboxes it is allowed to use.
+
+<Diagram title="One agent, several toolboxes">
+  <DiagramNode title="Agent" sub="the worker" items="a model, instructions, a list of allowed tools, the loop" />
+  <DiagramArrow down label="calls tools from" />
+  <DiagramRow>
+    <DiagramNode title="MCP server A" sub="e.g. a ticketing system's" items="get_ticket, search_tickets" />
+    <DiagramNode title="MCP server B" sub="e.g. one you wrote" items="say_hello, roll_dice" />
+    <DiagramNode title="Built-in tools" sub="part of the host" items="read a file, run a command" />
+  </DiagramRow>
+</Diagram>
+
+Two consequences follow:
+
+- **One toolbox, many agents.** The server you build can be used by Copilot, by Claude, or by an agent a customer writes themselves. You never need to know which.
+- **One agent, many toolboxes.** A single agent can combine tools from several servers in one task, for example reading a ticket from one system and calling an API on another.
+
+### Ready-made agents and custom agents
+
+GitHub Copilot in **Agent** mode, Claude Code and similar products are **ready-made agents**: their makers wrote the instructions, and they use whichever tools are available.
+
+In VS Code you can also write a **custom agent**: a Markdown file, by convention `something.agent.md` in a `.github/agents/` folder, holding a job description and a list of allowed tools. For example, a code-review agent might look like this:
+
+```yaml
+---
+name: "Reviewer"
+description: "Reviews a pull request for bugs and style problems."
+tools:
+  - github/*          # every tool from an MCP server named "github"
+  - read              # a built-in tool for reading files
+---
+You are a careful code reviewer. Only comment on real problems...
+```
+
+There is no code in that file. Choosing **Reviewer** in the chat's agent picker does not start a second agent: it is the same agent loop, wearing a different job description and allowed a narrower set of tools.
+
+<NoteToSelf>The MCP specification uses the word **host** for the AI application, because it describes the protocol. In everyday talk, people call the whole thing (application, model, instructions and loop together) **the agent**. Both are right; they look at the same thing from different sides.</NoteToSelf>
+
+## When does a model call a tool?
+
+Not always. In a mode where tools are available, the model asks itself, in effect, "can I answer this from what I know, or do I need to look something up?"
+
+| Question | Tool? | Why |
+| --- | --- | --- |
+| "What is the capital of France?" | No | Learned in training |
+| "Explain what OAuth is" | No | Learned in training |
+| "How many photos did I upload this month?" | Yes | Private data |
+| "What is the weather now?" | Yes | Fresh data |
+| "Create a ticket for this bug" | Yes | An action in another system |
+
+Chat applications often have several **modes**. In a plain chat or "ask" mode the host offers no tools at all, so the model can only answer from what it knows. In an **agent** mode the host offers the tools, and the model still decides, question by question, whether it needs one.
+
+So a model is best thought of as a **knowledgeable generalist who has never seen your database**. Tools are how it looks things up.
+
+## Common questions
+
+**Is an agent the same thing as an MCP server?**
+No. The agent is the worker: model, instructions, the loop. The MCP server is a toolbox the agent can use. A project can contain both (an agent file and a server), which is exactly what makes the two easy to mix up.
+
+**Who decides to call a tool: the host, the model, or the server?**
+The model. The host only carries the request, and the server only runs what it is asked to run. The server never chooses anything.
+
+**Who writes the tool descriptions?**
+You do, in the server's code. The model reads them. They are the only way you can tell the model what a tool is for, which makes writing them part of the engineering, not an afterthought.
+
+**Is Copilot or Claude needed to use an MCP server?**
+Yes. An MCP server has no intelligence of its own; it is a kitchen with no customers until a host with a model connects to it. Any MCP-capable host works.
+
+**If a server is running, will the chat always use it?**
+It *may*. The host makes the server's tools available, but the model decides each time whether one fits. If the description is vague, or another tool sounds more suitable, it may not call yours.
+
+**When a custom agent is picked, is one agent calling another?**
+No; it is the same agent with different instructions and tools. A real "agent hands work to another agent" pattern does exist, called **subagents**, where one agent delegates a whole task to another that works on its own and reports back. Choosing a custom agent from a list is not that.
+
+**Is an MCP prompt just "the prompt-based way" of using a server, instead of tools?**
+No. The three primitives are additive. A prompt is a ready-written request the user can pick, and its usual job is to tell the model which tools to call and how. The tools still do the work.
+
+**Can a prompt make the model call a tool?**
+It can ask, in plain words, and the model will usually follow, because the instructions are now part of the conversation. The model still makes the final decision, as with any request.
+
+**Is a skill the same as an MCP prompt?**
+They overlap, since both hold instructions for a job, but they live in different places. A prompt comes from the server and the user picks it. A skill lives on the client side, and the model usually loads it when its description matches the task. A skill can point the model at any server's tools.
+
+**Can the model answer general questions without any tool?**
+Yes, from its training. Tools are only needed for what it cannot know (private or fresh data) and for what it cannot do (actions).
+
+## Sources
+
+- [What is the Model Context Protocol (MCP)?](https://modelcontextprotocol.io/docs/getting-started/intro)
+- [MCP architecture overview](https://modelcontextprotocol.io/docs/learn/architecture): hosts, clients, servers and the three primitives
+- [MCP specification: Tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools): tools as model-controlled, and the human in the loop
+- [Custom agents in VS Code](https://code.visualstudio.com/docs/copilot/customization/custom-agents)
+- [MCP specification: Prompts](https://modelcontextprotocol.io/specification/2025-11-25/server/prompts): prompts as user-controlled, arguments, and embedded resources
+- [MCP specification: Resources](https://modelcontextprotocol.io/specification/2025-11-25/server/resources): URIs, reading resources, and resource templates
+- [Agent Skills](https://agentskills.io/): the open format for skills
+- [Agent Skills overview (Claude)](https://docs.claude.com/en/docs/agents-and-tools/agent-skills/overview): how skills are loaded in stages
+- [Use agent skills in VS Code](https://code.visualstudio.com/docs/copilot/customization/agent-skills)

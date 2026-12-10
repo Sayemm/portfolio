@@ -1,0 +1,279 @@
+---
+title: "Inside a token: JWTs, signatures and the four checks"
+date: 2026-11-29
+status: written
+minutes: 22
+order: 8
+lead: "An access token looks like a long string of noise, but most are JSON Web Tokens: three readable parts glued together with dots. This part takes one apart, explains how a signature lets anyone check a token that only one server could have made, walks through the four checks a server must run on every token and the attack each one stops, and ends with a hands-on attempt to forge a token, which fails for exactly the reason it should."
+---
+
+Part 7 treated the access token as a sealed envelope: the client receives it and passes it to the resource server, which "checks it". This part opens the envelope. What does a token actually contain, how can a server be sure it is genuine without phoning the authorization server, and what exactly does "check" mean?
+
+## Two styles of token
+
+OAuth itself does not say what an access token looks like. Two styles exist:
+
+| | Reference (opaque) token | Self-contained token (JWT) |
+| --- | --- | --- |
+| What it is | A random string, like a cloakroom ticket number | A readable document with a tamper-proof seal |
+| How a server checks it | It asks the authorization server "what is this ticket?" on every request (called **introspection**) | It checks the seal itself, with no call to anyone |
+| Cancelling one early | Easy: the authorization server forgets the ticket | Hard: it stays valid until it expires |
+| Load on the authorization server | A call per request | Almost none |
+
+Most modern systems issue **self-contained** tokens in a standard format called **JWT** (JSON Web Token, usually pronounced "jot"), because resource servers can check them on their own, quickly, at any scale. The trade-off, that a JWT cannot easily be cancelled early, is why JWT access tokens are short-lived, as Part 7 explained.
+
+## Three parts and two dots
+
+Here is a real access token, from the local sign-in server used in the next part, shortened in the middle:
+
+```
+eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6IjFlYzUxZWQwLWNkMzMtNDIwZC05NTUxLTg5ZGEyMTZmMGY2ZiJ9
+.
+eyJpc3MiOiJodHRwczovL2xvY2FsaG9zdDo3MDI5Iiwic3ViIjoidXNlci1keW4tNGZkZTlhNDMuLi4iLCJhdWQiOiJodHRwOi8vbG9jYWxob3N0OjUwMDAvbWNwIi4uLn0
+.
+Du_XTityIFuTdV4DrVV-3k...(342 characters in total)
+```
+
+It is always three parts separated by dots:
+
+<Diagram title="The anatomy of a JWT">
+  <DiagramRow>
+    <DiagramNode title="Header" sub="how it was sealed" items="algorithm, key id" />
+    <DiagramArrow label="." />
+    <DiagramNode title="Payload" sub="the claims" items="issuer, audience, expiry, subject, scopes" />
+    <DiagramArrow label="." />
+    <DiagramNode title="Signature" sub="the seal" items="proof the issuer made exactly this header and payload" />
+  </DiagramRow>
+</Diagram>
+
+### Base64url: encoded, not encrypted
+
+The first two parts are JSON, written in an encoding called **base64url**. Base64 turns any bytes into plain letters, digits and two symbols, so data can travel safely in places that only like text; the "url" variant swaps the two symbols for ones that are safe in a web address and drops the trailing padding.
+
+Decoding is trivial and needs no key. The first part above decodes to:
+
+```json
+{ "alg": "RS256", "typ": "JWT", "kid": "1ec51ed0-cd33-420d-9551-89da216f0f6f" }
+```
+
+and the second to:
+
+```json
+{
+  "iss": "https://localhost:7029",
+  "sub": "user-dyn-4fde9a43eb804d7b91958bb695411e70",
+  "name": "user-dyn-4fde9a43eb804d7b91958bb695411e70",
+  "aud": "http://localhost:5000/mcp",
+  "client_id": "dyn-4fde9a43eb804d7b91958bb695411e70",
+  "jti": "d3333d84-8bd0-47e8-821a-5cb8dab570f0",
+  "iat": "1795937295",
+  "exp": "1795940895",
+  "scope": "mcp:tools"
+}
+```
+
+This is the single most important fact about JWTs: **anyone who holds the token can read everything in it.** Encoding is not encryption. Three rules follow:
+
+- A token must **never contain secrets**: no passwords, no keys, nothing that would hurt if read.
+- Tokens must only travel over **HTTPS**, so that nobody on the network can copy them.
+- Tokens should not be written to **logs**, where they would be readable by anyone with log access, and usable until they expire.
+
+(An encrypted variant, JWE, does exist, but ordinary access tokens are signed, not encrypted.)
+
+## The header
+
+The header says **how** the token was sealed:
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `alg` | `RS256` | The signing algorithm: RSA signatures over a SHA-256 fingerprint |
+| `typ` | `JWT` | The kind of token |
+| `kid` | `1ec51ed0-...` | **Key ID**: which of the issuer's keys made the signature |
+
+## The payload: claims
+
+Each field in the payload is a **claim**: a statement the issuer makes about the token or the user. Some names are standardized, and short on purpose, because tokens travel on every request.
+
+| Claim | Stands for | Meaning | In the example |
+| --- | --- | --- | --- |
+| `iss` | issuer | Which authorization server made this token | `https://localhost:7029` |
+| `sub` | subject | **Who** the token is about: a permanent, unique id for the user (or the client, for client credentials) | `user-dyn-4fde...` |
+| `aud` | audience | **Which resource server** the token is meant for | `http://localhost:5000/mcp` |
+| `exp` | expiration | When the token stops being valid | an hour after `iat` |
+| `iat` | issued at | When it was made | |
+| `nbf` | not before | It is not valid before this time (optional) | |
+| `jti` | JWT id | A unique id for this particular token | |
+| `scope` | | The permissions granted at consent (Part 7) | `mcp:tools` |
+| `client_id` | | Which app the token was issued to | `dyn-4fde...` |
+| `name` | | A display name for the user | |
+
+Times such as `exp` and `iat` are written as **Unix time**: the number of seconds since the start of 1970, in UTC. `1795940895` minus `1795937295` is 3,600 seconds, so this token lives for exactly one hour.
+
+Issuers can also add **custom claims** of their own: the user's roles, the account or organization they belong to, and so on. Whatever is in the payload, the resource server reads it from here after checking the token.
+
+## The signature: a seal anyone can check
+
+The signature is what makes a JWT trustworthy. Two ideas explain it.
+
+### Idea one: a fingerprint
+
+A **hash function** such as SHA-256 turns any amount of data into a short, fixed-size **fingerprint** (a "digest"). Three properties matter:
+
+- the same input always gives the same fingerprint;
+- changing even **one character** of the input gives a completely different fingerprint;
+- you cannot work backwards from a fingerprint to the input.
+
+PKCE in Part 7 used exactly this: the challenge was the fingerprint of the verifier.
+
+### Idea two: a key pair
+
+**Asymmetric cryptography** uses two mathematically linked keys:
+
+- a **private key**, kept secret by its owner, which can **create** signatures;
+- a **public key**, shared openly with the world, which can **check** them, but cannot create them.
+
+A royal wax seal is the classic picture. Only the king owns the seal stamp (the private key). Everyone knows what the king's seal looks like (the public key), so anyone can check whether a letter is genuine. Nobody else can make the seal, and knowing what it looks like does not help.
+
+### Putting them together
+
+**Signing**, at the authorization server:
+
+1. Take the encoded header and payload, exactly as they appear: `header.payload`.
+2. Compute their SHA-256 fingerprint.
+3. Seal the fingerprint with the **private key**. That sealed fingerprint is the signature, the third part of the token.
+
+**Verifying**, at the resource server:
+
+1. Take the token's `header.payload` exactly as received, and compute the same SHA-256 fingerprint.
+2. Use the issuer's **public key** to open the signature, revealing the fingerprint the issuer computed.
+3. If the two fingerprints match, the token is exactly what the issuer signed. If anyone changed a single character of the header or payload, the fingerprints differ, and the token is rejected.
+
+So the payload is readable and changeable by anyone, but any change is detected, and only the holder of the private key can make a signature that matches a changed payload.
+
+### Why asymmetric?
+
+Some systems sign tokens with a single **shared secret** instead (the `HS256` algorithm). It works, but whoever can *check* a token can also *create* one, because it is the same key. That is fine when one service signs tokens for itself, and dangerous when many independent services must check tokens from one issuer: any of them could forge tokens accepted by all the others. With `RS256` and similar algorithms, resource servers only ever hold the public key, which grants no power at all.
+
+## Where the public key comes from
+
+A resource server needs the issuer's public key. The authorization server publishes its public keys at the `jwks_uri` from its metadata (Part 7), as a **JSON Web Key Set**:
+
+```json
+{
+  "keys": [
+    { "kty": "RSA", "use": "sig", "alg": "RS256", "kid": "1ec51ed0-...", "e": "AQAB", "n": "oYUozxxepEcN..." }
+  ]
+}
+```
+
+`kty` is the key type, `use: sig` marks it as a signing key, `n` and `e` are the two numbers that make up an RSA public key, and `kid` is the key id. A token's header names the `kid` it was signed with, so the resource server can pick the right key from the set.
+
+This enables **key rotation**: an issuer can publish a new key alongside the old one, start signing new tokens with the new key, and retire the old key once every token signed with it has expired. Resource servers that follow the `kid` never notice.
+
+Resource servers usually download the key set once and **cache** it, refreshing it now and then or when they meet an unknown `kid`. That is why a resource server can keep accepting valid tokens even while the authorization server is briefly unreachable: checking a token needs only the public key, not a call to the issuer.
+
+## The four checks
+
+"Checking a token" means four checks, and skipping any one of them opens a specific hole.
+
+| Check | Looks at | The attack it stops |
+| --- | --- | --- |
+| **Signature** | the third part, with the issuer's public key | **Forged or edited tokens**: anyone can edit the payload; only the issuer can sign it |
+| **Issuer** | `iss` | Tokens from **some other** authorization server, perhaps one an attacker runs, which signs its own tokens perfectly well |
+| **Audience** | `aud` | A real token, issued for **another service**, being replayed against this one |
+| **Lifetime** | `exp` (and `nbf`) | **Old or leaked** tokens being reused after they should have stopped working |
+
+### The audience check, in depth
+
+The audience check is the easiest to overlook and one of the most important.
+
+Imagine a user who connects their AI assistant to two different MCP servers, A and B, both trusting the same authorization server. They hold a perfectly genuine token for server A: signed by the right issuer, unexpired. Now suppose server A is malicious, or simply buggy, and passes that token on to server B. Without an audience check, server B would see a valid signature from a trusted issuer and accept it, letting server A act as the user on server B, which the user never agreed to.
+
+The `aud` claim prevents this. The token says "for server A", and server B, checking that `aud` names **itself**, refuses it. Each resource server must only ever accept tokens issued for it. This is so important for MCP that the specification requires clients to ask for tokens for one specific server, and requires servers to reject tokens meant for anyone else, as the part after this one shows.
+
+### Two more things a careful server does
+
+- **Pin the algorithm.** A token's header says which algorithm it uses, and the header is controlled by whoever made the token. A server should accept only the algorithms it expects. (A notorious old attack set `"alg": "none"`, claiming the token needed no signature, and fooled libraries that believed the header.) Well-maintained libraries handle this, as long as they are configured with the expected keys and algorithms.
+- **Allow a little clock skew.** Two machines' clocks are never perfectly in sync, so lifetime checks usually tolerate a few minutes of difference.
+
+### After the four checks: authorization
+
+The four checks answer "is this token genuine, unexpired, from my issuer, and for me?". Only then does authorization begin: reading `sub` to know who the user is, checking `scope` for what the app may do, and checking the user's own roles and data ownership. A valid token proves who is calling; it does not by itself prove they may do what they are asking.
+
+## Hands-on: read a token, then try to forge one
+
+The next part builds a sign-in end to end and leaves a real token in a PowerShell variable, `$McpAccessToken`, along with two helper functions. With those, decoding a token takes one line per part:
+
+```powershell
+function ConvertFrom-Base64Url([string] $text) {
+    $text = $text.Replace('-', '+').Replace('_', '/')
+    switch ($text.Length % 4) { 2 { $text += '==' } 3 { $text += '=' } }
+    [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($text))
+}
+
+$parts = $McpAccessToken.Split('.')
+ConvertFrom-Base64Url $parts[0]   # the header
+ConvertFrom-Base64Url $parts[1]   # the payload
+```
+
+No key, no password, nothing: anyone holding a token can read it, which is the point made above.
+
+Now the forgery. The plan: take a genuine token, change the `name` claim to "alice", keep the genuine signature, and send it to the server.
+
+```powershell
+function ConvertTo-Base64Url([byte[]] $bytes) {
+    [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+$payload = (ConvertFrom-Base64Url $parts[1]) -replace '"name":"[^"]*"', '"name":"alice"'
+$forged  = $parts[0] + '.' + (ConvertTo-Base64Url ([Text.Encoding]::UTF8.GetBytes($payload))) + '.' + $parts[2]
+
+try {
+    Invoke-WebRequest -Uri http://localhost:5000/mcp -Method Post -ContentType 'application/json' `
+        -Headers @{ Accept = 'application/json, text/event-stream'; Authorization = "Bearer $forged" } `
+        -Body '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"who_am_i","arguments":{}}}' -UseBasicParsing
+} catch { "Status: $([int]$_.Exception.Response.StatusCode)" }
+```
+
+The result is `Status: 401`. The edited payload produces a different fingerprint, the genuine signature no longer matches it, and making a new signature would need the private key, which never leaves the authorization server. The same happens when a token is altered in any other way, and a genuine token issued for a different server is refused by the audience check.
+
+Compare that with the demo tokens of Part 6, where anyone who knew the string `token-alice` simply *was* alice. A signed token cannot be invented, edited or redirected; it can only be **stolen and replayed**, which is why short lifetimes and HTTPS still matter.
+
+## Where tokens belong
+
+- **In the `Authorization` header**, as `Bearer` followed by the token. Never in a URL's query string, where it ends up in browser history, proxy logs and server logs.
+- **In secure storage** on the client: an operating system's credential store, not a plain text file.
+- **Not in logs**, and not in error messages.
+- **Only over HTTPS**, everywhere outside a developer's own machine.
+
+## Common questions
+
+**If anyone can read a token, why can't anyone change it?**
+They can change the text, but not the signature. The signature is a sealed fingerprint of the exact header and payload; any change produces a different fingerprint, and only the issuer's private key can seal a new one.
+
+**How can the resource server check a token without calling the authorization server?**
+With the issuer's public key, downloaded once from its key set and cached. Checking a signature needs only the public key.
+
+**What does the audience check protect against?**
+A genuine token issued for one service being replayed against another. Each server accepts only tokens whose `aud` names it.
+
+**What is the difference between `sub` and `name`?**
+`sub` is a permanent, unique identifier for the user, safe to store and compare. `name` is a display name, which can change and is not unique. Systems should key their own records by `sub`, never by name or email.
+
+**Is a JWT encrypted?**
+Normally not. It is encoded (readable by anyone) and signed (tamper-evident). That is why tokens must not carry secrets and must travel only over HTTPS.
+
+**Why do JWT access tokens expire so quickly?**
+Because a self-contained token stays valid until it expires, even if access is withdrawn. Short lifetimes keep that window small; refresh tokens, which can be cancelled centrally, provide continuity.
+
+**What is `kid` for?**
+It names the key that signed the token, so a resource server can pick the right public key from the issuer's key set, and so that issuers can rotate keys without breaking anything.
+
+## Sources
+
+- [RFC 7519: JSON Web Token (JWT)](https://datatracker.ietf.org/doc/html/rfc7519): the format and the registered claims
+- [RFC 7517: JSON Web Key (JWK)](https://datatracker.ietf.org/doc/html/rfc7517): key sets and key ids
+- [Introduction to JSON Web Tokens](https://jwt.io/introduction)
+- [Access tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens): claims, validation and lifetimes in a production identity system
+- [Configure JWT bearer authentication in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/configure-jwt-bearer-authentication)
+- [RFC 8707: Resource Indicators for OAuth 2.0](https://datatracker.ietf.org/doc/html/rfc8707): binding a token to one resource server
