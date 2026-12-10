@@ -15,7 +15,7 @@ import {
   topicsBandNote,
 } from "@/content/profile";
 import {
-  sortedTopics,
+  groupedTopics,
   topicCounts,
   notesForTopic,
   recentNotes,
@@ -177,7 +177,8 @@ function Bullets({ items }: { items: string[] }) {
 }
 
 export default function Home() {
-  const topics = sortedTopics();
+  const groups = groupedTopics();
+  const topics = groups.flatMap((group) => group.topics);
   const recent = recentNotes(RECENT_LIMIT);
   const total = noteCount();
   return (
@@ -289,27 +290,40 @@ export default function Home() {
               <div className="mb-1.5 font-mono text-[10px] tracking-[0.1em] uppercase text-neutral-600">
                 Writing about
               </div>
-              <div className="flex flex-wrap gap-1.5">
-                {topics.map((topic) => {
-                  const first = notesForTopic(topic.id)[0];
-                  return (
-                    <Link
-                      key={topic.id}
-                      href={`/notes/${topic.id}/${first.slug}`}
-                      style={
-                        {
-                          "--chip-bg": topic.chip.bg,
-                          color: topic.chip.fg,
-                          borderRadius: "999px",
-                          padding: "4px 11px",
-                        } as React.CSSProperties
-                      }
-                      className="bg-[var(--chip-bg)] font-mono text-[11px] font-semibold transition-colors hover:bg-transparent"
-                    >
-                      {topic.name}
-                    </Link>
-                  );
-                })}
+              <div className="flex flex-col">
+                {groups.map((group) => (
+                  <div
+                    key={group.id}
+                    className="grid grid-cols-[78px_1fr] items-start gap-2 border-t border-rule-soft py-1.5 first:border-t-0"
+                  >
+                    <div className="pt-[3px] font-mono text-[9.5px] leading-[1.25] font-semibold tracking-[0.04em] text-neutral-700 uppercase">
+                      {group.name}
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {group.topics.map((topic) => {
+                        const first = notesForTopic(topic.id)[0];
+                        return (
+                          <Link
+                            key={topic.id}
+                            href={`/notes/${topic.id}/${first.slug}`}
+                            style={
+                              {
+                                "--chip-bg": topic.chip.bg,
+                                color: topic.chip.fg,
+                                borderRadius: "999px",
+                                padding: "2px 8px",
+                                fontSize: "10.5px",
+                              } as React.CSSProperties
+                            }
+                            className="bg-[var(--chip-bg)] font-mono font-semibold transition-colors hover:bg-transparent"
+                          >
+                            {topic.name}
+                          </Link>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
           </div>
@@ -450,36 +464,49 @@ export default function Home() {
               Pick a topic, read left to right
             </span>
           </div>
-          <div className="grid grid-cols-1 border-t-2 border-r border-t-rule-invert border-r-rule-invert-soft mid:grid-cols-2 rail:grid-cols-3">
-            {topics.map((topic) => {
-              const counts = topicCounts(topic.id);
-              const first = notesForTopic(topic.id)[0];
-              return (
-                <Link
-                  key={topic.id}
-                  href={`/notes/${topic.id}/${first.slug}`}
-                  className="block border-b border-l border-rule-invert-soft px-6 pt-[26px] pb-[30px] text-ground hover:bg-accent-wash hover:text-ground"
-                >
-                  <div className="flex justify-start">
-                    <span className="font-mono text-[11px] text-ground-60">
-                      {counts.written} / {counts.total} written
-                    </span>
-                  </div>
-                  <div className="mt-3.5 mb-2 text-[28px] font-extrabold tracking-[-0.02em]">
-                    {topic.name}
-                  </div>
-                  <div className="max-w-[30ch] text-[14px] leading-[1.5] text-ground-70 text-pretty">
-                    {topic.blurb}
-                  </div>
-                  <div className="mt-[18px] font-mono text-[11px] text-accent-500">
-                    Open →
-                  </div>
-                </Link>
-              );
-            })}
-            <GridFillers count={topics.length} />
-          </div>
-          <div className="pt-10 pb-14 text-[15px] text-ground-70">
+          {groups.map((group) => (
+            <div key={group.id} className="pb-10">
+              <div className="flex items-baseline gap-4 pb-3">
+                <h3 className="m-0 text-[20px] font-extrabold tracking-[-0.01em] text-ground">
+                  {group.name}
+                </h3>
+                <span className="font-mono text-[11px] text-ground-60">
+                  {group.topics.length}{" "}
+                  {group.topics.length === 1 ? "topic" : "topics"}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 border-t-2 border-r border-t-rule-invert border-r-rule-invert-soft mid:grid-cols-2 rail:grid-cols-3">
+                {group.topics.map((topic) => {
+                  const counts = topicCounts(topic.id);
+                  const first = notesForTopic(topic.id)[0];
+                  return (
+                    <Link
+                      key={topic.id}
+                      href={`/notes/${topic.id}/${first.slug}`}
+                      className="block border-b border-l border-rule-invert-soft px-6 pt-[26px] pb-[30px] text-ground hover:bg-accent-wash hover:text-ground"
+                    >
+                      <div className="flex justify-start">
+                        <span className="font-mono text-[11px] text-ground-60">
+                          {counts.written} / {counts.total} written
+                        </span>
+                      </div>
+                      <div className="mt-3.5 mb-2 text-[28px] font-extrabold tracking-[-0.02em]">
+                        {topic.name}
+                      </div>
+                      <div className="max-w-[30ch] text-[14px] leading-[1.5] text-ground-70 text-pretty">
+                        {topic.blurb}
+                      </div>
+                      <div className="mt-[18px] font-mono text-[11px] text-accent-500">
+                        Open →
+                      </div>
+                    </Link>
+                  );
+                })}
+                <GridFillers count={group.topics.length} />
+              </div>
+            </div>
+          ))}
+          <div className="pb-14 text-[15px] text-ground-70">
             {topicsBandNote}
           </div>
         </div>
