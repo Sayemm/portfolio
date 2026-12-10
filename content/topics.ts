@@ -1,5 +1,23 @@
+/** Topic groups, in the order they show on the site. A topic joins one with
+ *  its `group` field; inside a group, topics run by `order`. */
+export const topicGroups = [
+  { id: "csharp", name: "C# Language" },
+  { id: "dotnet", name: ".NET Platform" },
+  { id: "web", name: "How the Web Works" },
+  { id: "sign-in", name: "Sign-in Protocols" },
+  { id: "identity", name: "Identity Platforms" },
+  { id: "azure", name: "Azure" },
+  { id: "ai", name: "AI and MCP" },
+  { id: "design", name: "Software Design" },
+  { id: "infra", name: "Infrastructure" },
+  { id: "misc", name: "Misc" },
+] as const;
+
+export type TopicGroupId = (typeof topicGroups)[number]["id"];
+
 export type Topic = {
   id: string;
+  group: TopicGroupId;
   name: string;
   blurb: string;
   order: number;
@@ -15,6 +33,7 @@ export type Topic = {
 export const topics: Topic[] = [
   {
     id: "csharp",
+    group: "csharp",
     name: "C#",
     blurb: "Language semantics — memory, async, immutability.",
     order: 1,
@@ -22,6 +41,7 @@ export const topics: Topic[] = [
   },
   {
     id: "csharp-14",
+    group: "csharp",
     name: "C# 14",
     blurb: "What the newest language version actually changes.",
     order: 1.2,
@@ -35,6 +55,7 @@ export const topics: Topic[] = [
   },
   {
     id: "dotnet",
+    group: "dotnet",
     name: ".NET",
     blurb: "ASP.NET, EF Core and the Azure pieces around them.",
     order: 2,
@@ -42,6 +63,7 @@ export const topics: Topic[] = [
   },
   {
     id: "docker",
+    group: "infra",
     name: "Docker",
     blurb: "Images, layers, Compose and the .NET build story.",
     order: 3,
@@ -49,6 +71,7 @@ export const topics: Topic[] = [
   },
   {
     id: "database",
+    group: "infra",
     name: "Database",
     blurb: "Database in depth with Entity Framework Core and SQL Server.",
     order: 4,
@@ -56,9 +79,10 @@ export const topics: Topic[] = [
   },
   {
     id: "networking",
+    group: "web",
     name: "Networking",
     blurb: "What happens between a request and a response.",
-    order: 5,
+    order: 2.74,
     chip: { bg: "#e0efeb", fg: "#0b5a4e" },
     links: [
       {
@@ -83,6 +107,7 @@ export const topics: Topic[] = [
   },
   {
     id: "system-design",
+    group: "design",
     name: "System design",
     blurb: "Boundaries, messaging and failure modes.",
     order: 6,
@@ -90,6 +115,7 @@ export const topics: Topic[] = [
   },
   {
     id: "dotnet-web-api",
+    group: "dotnet",
     name: ".NET Web API",
     blurb: "Building HTTP APIs — routing, binding, middleware, auth.",
     order: 2.5,
@@ -97,6 +123,7 @@ export const topics: Topic[] = [
   },
   {
     id: "dotnet-inside",
+    group: "dotnet",
     name: ".NET Inside",
     blurb: "The runtime underneath — CLR, GC, assemblies, hosting.",
     order: .5,
@@ -104,6 +131,7 @@ export const topics: Topic[] = [
   },
   {
     id: "csharp-collections",
+    group: "csharp",
     name: "C# Collections",
     blurb: "Iteration from first principles — foreach, yield, LINQ, laziness.",
     order: 1.6,
@@ -111,6 +139,7 @@ export const topics: Topic[] = [
   },
   {
     id: "csharp-concurrency",
+    group: "csharp",
     name: "Concurrency in C#",
     blurb: "Threads, tasks, async and locks — and what actually runs at the same time.",
     order: 1.3,
@@ -118,6 +147,7 @@ export const topics: Topic[] = [
   },
   {
     id: "design-patterns",
+    group: "design",
     name: "Design Patterns",
     blurb: "The classic patterns, in C# — and when not to reach for them.",
     order: 1.4,
@@ -125,6 +155,7 @@ export const topics: Topic[] = [
   },
   {
     id: "dotnet-io",
+    group: "dotnet",
     name: ".NET I/O",
     blurb: "Files, streams, and everything that crosses a process boundary.",
     order: 2.6,
@@ -132,6 +163,7 @@ export const topics: Topic[] = [
   },
   {
     id: "jwt",
+    group: "sign-in",
     name: "JWT",
     blurb: "What is actually in a token, how a server must check it, the classic attacks, and issuing and checking tokens in ASP.NET Core.",
     order: 2.78,
@@ -154,6 +186,7 @@ export const topics: Topic[] = [
   },
   {
     id: "oauth",
+    group: "sign-in",
     name: "OAuth 2.0 and OpenID Connect",
     blurb: "How an app gets permission without a password: every flow traced request by request, PKCE, OpenID Connect, a toy authorization server, then Microsoft Entra.",
     order: 2.785,
@@ -191,6 +224,7 @@ export const topics: Topic[] = [
   },
   {
     id: "mcp-oauth",
+    group: "sign-in",
     name: "OAuth for MCP Servers",
     blurb: "Protected resource metadata, client registration with DCR and CIMD, PKCE, resource indicators, token exchange and on-behalf-of, and why tokens are never passed through.",
     order: 2.79,
@@ -217,6 +251,7 @@ export const topics: Topic[] = [
   },
   {
     id: "passwords-mfa-passkeys",
+    group: "sign-in",
     name: "Passwords, MFA and Passkeys",
     blurb: "How a person proves who they are: storing and checking passwords, TOTP built by hand, phishing resistance, passkeys in ASP.NET Core, and recovery.",
     order: 2.795,
@@ -250,6 +285,7 @@ export const topics: Topic[] = [
   },
   {
     id: "http",
+    group: "web",
     name: "HTTP and the Web",
     blurb: "Requests, responses, status codes, cookies, CORS and HTTPS: the language every API speaks.",
     order: 2.75,
@@ -273,6 +309,7 @@ export const topics: Topic[] = [
   },
   {
     id: "cryptography",
+    group: "web",
     name: "Cryptography for Developers",
     blurb: "Encoding, hashing, HMAC, encryption, signatures, certificates and TLS, up to building a JWT by hand.",
     order: 2.77,
@@ -298,6 +335,7 @@ export const topics: Topic[] = [
   },
   {
     id: "azure-identity",
+    group: "identity",
     name: "Azure Identity",
     blurb: "Who is calling, and how the token proving it gets there.",
     order: 2.8,
@@ -305,6 +343,7 @@ export const topics: Topic[] = [
   },
   {
     id: "customer-identity",
+    group: "identity",
     name: "Customer Identity",
     blurb: "People signing in to an API you build: Entra External ID, your own scopes and roles, and your data in the token.",
     order: 2.85,
@@ -522,6 +561,7 @@ export const topics: Topic[] = [
   },
   {
     id: "azure-queue-storage",
+    group: "azure",
     name: "Azure Queue Storage",
     blurb: "Messages, visibility timeouts and at-least-once delivery.",
     order: 2.7,
@@ -529,6 +569,7 @@ export const topics: Topic[] = [
   },
   {
     id: "azure-fundamentals",
+    group: "azure",
     name: "Azure Fundamentals",
     blurb: "What a cloud is, how Azure is organized, how it bills you (and how to pay less), and the map of its services.",
     order: 2.65,
@@ -802,6 +843,7 @@ export const topics: Topic[] = [
   },
   {
     id: "mcp",
+    group: "ai",
     name: "MCP Servers",
     blurb: "How AI agents use tools, and how to build, host and secure an MCP server in .NET.",
     order: 2.95,
@@ -1159,6 +1201,7 @@ export const topics: Topic[] = [
   },
   {
     id: "misc",
+    group: "misc",
     name: "Miscellaneous",
     blurb: "Everything else worth writing down — tools, shell, odds and ends.",
     // Deliberately last: it is the catch-all, so it should sink on a tie.
