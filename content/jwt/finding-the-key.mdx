@@ -1,0 +1,425 @@
+---
+title: "Finding the key: discovery documents, JWKS and rotation"
+date: 2026-12-10
+status: written
+minutes: 15
+order: 5
+lead: "An API that accepts RS256 tokens needs the issuer's public key, needs to trust that it really is the issuer's, and needs to keep up when the key changes. This part follows the chain from one configured issuer URL to a discovery document, a JSON Web Key Set and the right key for each token's kid. It exports a .NET key as a JWK by hand, rotates keys without downtime, and builds a key cache that refreshes on an unknown kid, then compares it with Microsoft's ConfigurationManager."
+---
+
+[Part 4](/notes/jwt/signing-algorithms) showed why issuers sign with a private key: anyone can verify with the public key, and nobody who only holds the public key can forge a token. That leaves a practical question. How does PhotoDrop's API get the public key of `https://login.photodrop.example`, how does it know the key is genuine, and what happens when the issuer replaces it?
+
+[Cryptography Part 11](/notes/cryptography/keys-in-real-life) introduced the pieces: key ids, JSON Web Key Sets, the overlap trick for rotation, and Entra's published keys. This part puts them together into the exact chain a verifier follows, and builds each link in JwtLab.
+
+## The chain from one URL to one key
+
+A well-configured API is given exactly **one** piece of trust information: the issuer's URL. Everything else is derived from it, over HTTPS:
+
+<Diagram title="From a configured issuer to the key that verifies a token">
+  <DiagramRow>
+    <DiagramNode title="Configuration" sub="set by you" items="issuer: login.photodrop.example" />
+    <DiagramArrow label="well-known URL" />
+    <DiagramNode title="Discovery document" sub="JSON over HTTPS" items="issuer, jwks_uri, algorithms" />
+    <DiagramArrow label="jwks_uri" />
+    <DiagramNode title="Key set (JWKS)" sub="JSON over HTTPS" items="one entry per public key, each with a kid" />
+  </DiagramRow>
+  <DiagramRow>
+    <DiagramNode title="Incoming token" sub="untrusted until verified" items="header kid: photodrop-2026-12" />
+    <DiagramArrow label="look up kid in the cached set" />
+    <DiagramNode title="Public key" sub="from the trusted set" items="verifies the signature" />
+  </DiagramRow>
+</Diagram>
+
+Two things anchor the trust:
+
+1. **Your configuration**, which names the issuer.
+2. **HTTPS**, whose certificate check ([Cryptography Part 12](/notes/cryptography/certificates-and-chain-of-trust)) proves the discovery document and key set really came from that issuer's server.
+
+Notice what is **not** in the chain: the token. The token's `kid` only selects among keys that were already trusted. A token that carries its own key (`jwk`) or points to one (`jku`, `x5u`), as described in [Part 2](/notes/jwt/anatomy-of-a-token), is ignored on that point, because otherwise anyone could sign a token with their own key and tell the API where to find it.
+
+## Discovery documents
+
+A **discovery document** (also called a metadata document) is a JSON file the issuer publishes at a well-known address, listing its endpoints and capabilities. There are two standard flavours, and they look almost identical:
+
+| Standard | Path appended to the issuer | Used by |
+| --- | --- | --- |
+| OpenID Connect Discovery 1.0 | `/.well-known/openid-configuration` | OpenID Connect providers, including Microsoft Entra |
+| RFC 8414, OAuth 2.0 Authorization Server Metadata | `/.well-known/oauth-authorization-server` | OAuth authorization servers in general |
+
+For PhotoDrop, the issuer `https://login.photodrop.example` publishes `https://login.photodrop.example/.well-known/openid-configuration`. A minimal version:
+
+```json
+{
+  "issuer": "https://login.photodrop.example",
+  "jwks_uri": "https://login.photodrop.example/.well-known/jwks.json",
+  "token_endpoint": "https://login.photodrop.example/token",
+  "id_token_signing_alg_values_supported": ["RS256"]
+}
+```
+
+For validating tokens, two fields matter:
+
+- **`issuer`** must be **exactly** the issuer URL you configured. Both standards require the client to check this, and it is what links the document to the `iss` claim of every token. A document claiming a different issuer is rejected.
+- **`jwks_uri`** is the address of the key set. It is not always under `/.well-known`, and you should never guess it; read it from the document.
+
+The other fields (authorization and token endpoints, supported scopes and grant types) are for clients obtaining tokens, which the OAuth topic covers. RFC 8414 also has a rule for issuers that live on a path rather than at the root of a host, which the OAuth for MCP Servers topic examines.
+
+### Hands-on: read Entra's discovery document
+
+```powershell
+$config = Invoke-RestMethod https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration
+$config | Select-Object issuer, jwks_uri, authorization_endpoint, token_endpoint | Format-List
+"id_token_signing_alg_values_supported: " + ($config.id_token_signing_alg_values_supported -join ', ')
+$jwks = Invoke-RestMethod $config.jwks_uri
+"keys: " + $jwks.keys.Count
+$jwks.keys | Select-Object -First 3 kid, kty, use, alg, issuer | Format-Table -AutoSize
+```
+
+```text
+issuer                 : https://login.microsoftonline.com/{tenantid}/v2.0
+jwks_uri               : https://login.microsoftonline.com/common/discovery/v2.0/keys
+authorization_endpoint : https://login.microsoftonline.com/common/oauth2/v2.0/authorize
+token_endpoint         : https://login.microsoftonline.com/common/oauth2/v2.0/token
+
+id_token_signing_alg_values_supported: RS256
+keys: 8
+
+kid                         kty use alg issuer
+---                         --- --- --- ------
+Xqtg30yHerhLh5UO88-4NMblzWA RSA sig     https://login.microsoftonline.com/{tenantid}/v2.0
+xH9DJH3N086Ags8JL6IQzeQh1p8 RSA sig     https://login.microsoftonline.com/{tenantid}/v2.0
+i65MunI1gao7pz6iN-vOMXkb6HM RSA sig     https://login.microsoftonline.com/{tenantid}/v2.0
+```
+
+The number of keys and their ids change over time. Three things stand out:
+
+- **The issuer is a template.** This is the `common` endpoint, shared by every tenant, so its `issuer` contains the literal text `{tenantid}`. Microsoft's documentation explains that a validator using it must treat `{tenantid}` as a placeholder for the tenant in each token, rather than comparing the text literally. Single-tenant APIs avoid the complication by using their tenant-specific document, `https://login.microsoftonline.com/<tenant-id>/v2.0/.well-known/openid-configuration`, whose `issuer` is a plain URL.
+- **No `alg` on the keys.** JWK's `alg` field is optional, and Entra leaves it out; the discovery document says RS256.
+- **An `issuer` on each key.** This is an Entra addition, not part of the JWK standard, saying which issuers may use the key.
+
+Microsoft also recommends discovering and caching keys **per tenant**, using the tenant-specific endpoint, even for applications that serve many tenants, because a key shared across tenants today may not be shared tomorrow.
+
+## JSON Web Keys, field by field
+
+A **JSON Web Key** (JWK, RFC 7517) is a key written as a JSON object; a **JWK Set** is an object with a `keys` array. Cryptography Part 11 explained the RSA fields of Entra's keys. Here is the full set you will meet:
+
+| Field | Meaning | Notes |
+| --- | --- | --- |
+| `kty` | Key type: `RSA`, `EC`, `OKP` (Ed25519) or `oct` (a symmetric secret) | The only required field |
+| `kid` | Key id, matched against the token header's `kid` | Free-form string, chosen by the issuer |
+| `use` | Intended use: `sig` (signatures) or `enc` (encryption) | A verifier should only use `sig` keys for signatures |
+| `key_ops` | A finer-grained list: `sign`, `verify`, `encrypt`, ... | An alternative to `use`; rarely seen in key sets |
+| `alg` | The one algorithm this key is for, such as `RS256` | Optional, but it is how a key set records "one algorithm per key" |
+| `n`, `e` | RSA modulus and public exponent, in Base64URL | Public |
+| `crv`, `x`, `y` | EC curve name (`P-256`) and point coordinates | Public |
+| `x5c` | X.509 certificate chain, standard Base64 (not Base64URL) | Optional; Entra includes it |
+| `x5t`, `x5t#S256` | SHA-1 or SHA-256 thumbprint of that certificate | Optional |
+| `d`, `p`, `q`, `dp`, `dq`, `qi` | RSA **private** key parameters | Must **never** appear in a published key set |
+| `d` (EC), `k` (oct) | EC private key; the symmetric secret itself | Must **never** appear in a published key set |
+
+<Callout label="Watch out">A JWK can hold a private key as easily as a public one; it is the same format with more fields. The most damaging key-set mistake is publishing a JWK that includes `d`: anyone who fetches the set can then sign tokens. When you generate a key set, export only public parameters, and check the output for `d` before publishing.</Callout>
+
+## Hands-on: export a .NET key as a JWK
+
+JwtLab already has an RSA key pair, saved by `LabKeys` in Part 4 under the id `photodrop-2026-12`. Turning its public half into a JWK takes three steps: read the public parameters, Base64URL-encode the two numbers, and wrap them in JSON.
+
+### Jwk.cs
+
+```csharp
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+// Public RSA keys as JSON Web Keys (RFC 7517), by hand.
+public static class Jwk
+{
+    public static JsonObject FromRsa(RSA rsa, string kid)
+    {
+        RSAParameters p = rsa.ExportParameters(includePrivateParameters: false);
+        return new JsonObject
+        {
+            ["kty"] = "RSA",
+            ["use"] = "sig",
+            ["alg"] = "RS256",
+            ["kid"] = kid,
+            ["n"] = Base64Url.Encode(p.Modulus!),
+            ["e"] = Base64Url.Encode(p.Exponent!),
+        };
+    }
+
+    public static RSA ToRsa(JsonNode jwk)
+    {
+        if ((string?)jwk["kty"] != "RSA") throw new NotSupportedException("Only RSA keys here.");
+        return RSA.Create(new RSAParameters
+        {
+            Modulus = Base64Url.Decode((string)jwk["n"]!),
+            Exponent = Base64Url.Decode((string)jwk["e"]!),
+        });
+    }
+
+    // RFC 7638: SHA-256 over the required members only, in alphabetical order, no whitespace.
+    public static string Thumbprint(JsonNode jwk)
+    {
+        string canonical = $$"""{"e":"{{jwk["e"]}}","kty":"RSA","n":"{{jwk["n"]}}"}""";
+        return Base64Url.Encode(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
+    }
+}
+```
+
+`ExportParameters(includePrivateParameters: false)` is the safety catch: it returns only the modulus and exponent, so the private fields cannot leak into the JWK by accident.
+
+### Key ids from thumbprints
+
+A `kid` can be any string. PhotoDrop uses readable dated names, but a popular alternative is the **JWK thumbprint** (RFC 7638): a SHA-256 hash of the key's required fields, written in a fixed canonical form (members in alphabetical order, no whitespace). It has two nice properties: it is derived from the key itself, so it cannot accidentally point at the wrong key, and anyone holding the public key can recompute it. `Jwk.Thumbprint` computes it by hand.
+
+### Use the library too
+
+Microsoft's token libraries do the same conversion. Add the package that also handles discovery documents (it brings `Microsoft.IdentityModel.Tokens` with it):
+
+```powershell
+dotnet add package Microsoft.IdentityModel.Protocols.OpenIdConnect --version 8.25.0
+```
+
+The restore may print warning `NU1903` for `Microsoft.Bcl.Cryptography` 10.0.2. That is NuGet's audit reporting a known vulnerability (advisory GHSA-jhxf-6qff-p2jg, December 2026) in a **transitive** package, one the project gets through `Microsoft.IdentityModel.Tokens` rather than referencing itself. The fix is in version 10.0.16; referencing it directly overrides the transitive version, and the second command confirms nothing vulnerable is left:
+
+```powershell
+dotnet add package Microsoft.Bcl.Cryptography --version 10.0.16
+dotnet list package --vulnerable --include-transitive
+```
+
+`JsonWebKeyConverter.ConvertFromRSASecurityKey` turns an `RsaSecurityKey` into a `JsonWebKey` object, and `JsonWebKey.ComputeJwkThumbprint` computes the RFC 7638 thumbprint. The demo compares both against the hand-written versions.
+
+## Rotation without downtime
+
+[Cryptography Part 11](/notes/cryptography/keys-in-real-life) described the overlap trick in general. With JWKS and caching verifiers, its timing becomes precise. Say PhotoDrop rotates from `photodrop-2026-12` to `photodrop-2027-03`; access tokens live 15 minutes; verifiers refresh their cached key set at least every 12 hours.
+
+| Step | When | Key set contains | Signing with |
+| --- | --- | --- | --- |
+| 1. Normal operation | Until 1 March | `photodrop-2026-12` | `photodrop-2026-12` |
+| 2. Publish the next key | 1 March, 09:00 | both | still `photodrop-2026-12` |
+| 3. Wait | At least one full verifier cache lifetime: 12 hours here, a day or more to be safe | both | still `photodrop-2026-12` |
+| 4. Switch signing | 2 March, 09:00 | both | `photodrop-2027-03` |
+| 5. Wait again | Longest token lifetime plus clock skew: 15 + 5 minutes | both | `photodrop-2027-03` |
+| 6. Retire the old key | Any time after that; a day later is comfortable | `photodrop-2027-03` | `photodrop-2027-03` |
+
+Why each wait matters:
+
+- **Step 3 protects new tokens.** If the issuer switched immediately after publishing, a verifier that had refreshed its cache just before the publication would meet tokens signed with a `kid` it has never seen. The refresh-on-unknown-kid rule below softens this, but the clean solution is to publish first and wait.
+- **Step 5 protects old tokens.** Tokens signed with the old key just before the switch are still valid for up to 15 minutes. Removing the old key earlier would reject them.
+
+**Emergency rotation**, after a key leak, deliberately breaks these rules: the leaked key is removed at once, and tokens signed with it fail on their next check. Users are signed out, which is the right price for stopping forgeries.
+
+## Caching, and refreshing on an unknown kid
+
+Fetching the key set on every request would make the issuer a bottleneck and a single point of failure, so verifiers cache it. A good cache follows three rules, which Microsoft's signing key rollover guidance spells out for anyone not using its libraries:
+
+1. **Refresh periodically**, so that removed keys disappear and new ones appear.
+2. **Refresh when a token arrives with an unknown `kid`**, because the issuer may have just started using a newly published key.
+3. **Rate-limit that refresh**, because anyone can send a token with a made-up `kid`. Without a limit, an attacker could make the API fetch the key set on every request, slowing the API and hammering the issuer.
+
+### KeyCache, in Jwk.cs
+
+Add this class to the same file:
+
+```csharp
+// Caches a JWKS, refreshing when it is old or when an unknown kid arrives (rate limited).
+public sealed class KeyCache(Func<Task<string>> fetchJwks, Func<DateTimeOffset> now)
+{
+    public static readonly TimeSpan MaxAge = TimeSpan.FromHours(12);
+    public static readonly TimeSpan MinRefreshGap = TimeSpan.FromMinutes(5);
+
+    Dictionary<string, JsonNode> _keys = [];
+    DateTimeOffset _fetchedAt = DateTimeOffset.MinValue;
+    public int Fetches { get; private set; }
+
+    public async Task<JsonNode?> FindAsync(string kid)
+    {
+        if (now() - _fetchedAt > MaxAge) await RefreshAsync();
+        if (_keys.TryGetValue(kid, out JsonNode? key)) return key;
+
+        if (now() - _fetchedAt >= MinRefreshGap)   // unknown kid: maybe a new key was published
+        {
+            await RefreshAsync();
+            _keys.TryGetValue(kid, out key);
+        }
+        return key;
+    }
+
+    async Task RefreshAsync()
+    {
+        JsonNode jwks = JsonNode.Parse(await fetchJwks())!;
+        _keys = jwks["keys"]!.AsArray().ToDictionary(k => (string)k!["kid"]!, k => k!);
+        _fetchedAt = now();
+        Fetches++;
+    }
+}
+```
+
+The fetch and the clock are passed in as functions. In a real API, `fetchJwks` would call `HttpClient.GetStringAsync(jwksUri)` and `now` would be `() => DateTimeOffset.UtcNow`; in the demo, both are simulated so that hours of rotation run in a moment. The 12-hour maximum age and 5-minute minimum gap match the defaults of Microsoft's library, shown below. A production cache would also lock around the refresh so that a burst of requests triggers only one fetch, and keep the last good key set if a fetch fails.
+
+### JwkDemo.cs
+
+```csharp
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.IdentityModel.Protocols;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
+using Microsoft.IdentityModel.Tokens;
+
+public static class JwkDemo
+{
+    public static async Task RunAsync()
+    {
+        RSA current = LabKeys.Rsa("photodrop-2026-12");
+        RSA next = LabKeys.Rsa("photodrop-2027-03");
+
+        // 1. Export the public key as a JWK, by hand.
+        JsonObject jwk = Jwk.FromRsa(current, "photodrop-2026-12");
+        Console.WriteLine(jwk.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        Console.WriteLine($"n is {Base64Url.Decode((string)jwk["n"]!).Length} bytes; RFC 7638 thumbprint: {Jwk.Thumbprint(jwk)}");
+
+        // 2. The same with Microsoft.IdentityModel.Tokens.
+        var securityKey = new RsaSecurityKey(current.ExportParameters(false)) { KeyId = "photodrop-2026-12" };
+        JsonWebKey libraryJwk = JsonWebKeyConverter.ConvertFromRSASecurityKey(securityKey);
+        Console.WriteLine($"Library: kty={libraryJwk.Kty} kid={libraryJwk.Kid} same n: {libraryJwk.N == (string)jwk["n"]!} same e: {libraryJwk.E == (string)jwk["e"]!}");
+        Console.WriteLine($"Library thumbprint: {Base64Url.Encode(libraryJwk.ComputeJwkThumbprint())}");
+
+        // 3. A token signed with the private key verifies with a key rebuilt from the JWK.
+        var rs256 = new RsaAlgorithm("RS256", current);
+        string token = Jwt.Create("""{"alg":"RS256","typ":"JWT","kid":"photodrop-2026-12"}""",
+                                  """{"sub":"user-1042"}""", rs256.Sign);
+        JwtParts parts = Jwt.Split(token);
+        using RSA fromJwk = Jwk.ToRsa(jwk);
+        Console.WriteLine($"Verifies with the key rebuilt from the JWK: {new RsaAlgorithm("RS256", fromJwk).Verify(parts.SigningInput, parts.Signature)}");
+
+        // 4. Rotation and caching, with a simulated clock and a simulated issuer.
+        var clock = new DateTimeOffset(2026, 12, 10, 8, 0, 0, TimeSpan.Zero);
+        var published = new List<JsonObject> { Jwk.FromRsa(current, "photodrop-2026-12") };
+        var cache = new KeyCache(
+            () => Task.FromResult(new JsonObject { ["keys"] = new JsonArray(published.Select(k => (JsonNode)k.DeepClone()).ToArray()) }.ToJsonString()),
+            () => clock);
+
+        async Task Check(string label, string kid) =>
+            Console.WriteLine($"{clock:HH:mm} {label,-44} kid={kid,-18} found={await cache.FindAsync(kid) is not null,-5} fetches={cache.Fetches}");
+
+        await Check("first token", "photodrop-2026-12");
+        clock = clock.AddMinutes(1);
+        await Check("same key again (from cache)", "photodrop-2026-12");
+
+        published.Add(Jwk.FromRsa(next, "photodrop-2027-03"));      // issuer publishes the next key
+        clock = clock.AddMinutes(1);
+        await Check("next key used too early", "photodrop-2027-03");
+        clock = clock.AddMinutes(1);
+        await Check("junk kid, 1 minute later", "attacker-made-up");
+        clock = clock.AddMinutes(5);
+        await Check("next key, after the refresh gap", "photodrop-2027-03");
+
+        // 5. The library's version of the same idea.
+        Console.WriteLine($"ConfigurationManager defaults: automatic refresh {ConfigurationManager<OpenIdConnectConfiguration>.DefaultAutomaticRefreshInterval}, minimum refresh {ConfigurationManager<OpenIdConnectConfiguration>.DefaultRefreshInterval}");
+
+        var manager = new ConfigurationManager<OpenIdConnectConfiguration>(
+            "https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration",
+            new OpenIdConnectConfigurationRetriever());
+        OpenIdConnectConfiguration config = await manager.GetConfigurationAsync(CancellationToken.None);
+        Console.WriteLine($"Entra: issuer={config.Issuer}");
+        Console.WriteLine($"       jwks_uri={config.JwksUri}");
+        Console.WriteLine($"       JWKS entries={config.JsonWebKeySet.Keys.Count}, signing key objects={config.SigningKeys.Count}, first kid={config.SigningKeys.First().KeyId}");
+    }
+}
+```
+
+The demo is asynchronous, so its line in `Program.cs` uses `await` (top-level statements allow it):
+
+```csharp
+    case "jwk": await JwkDemo.RunAsync(); break;  // Part 5
+```
+
+```powershell
+dotnet run -- jwk
+```
+
+```text
+{
+  "kty": "RSA",
+  "use": "sig",
+  "alg": "RS256",
+  "kid": "photodrop-2026-12",
+  "n": "siCROKnMiYnO0J2FImDovR_Y_t1aNVpDJQiDGc7U6_ljoEE_6FJtvUi4FNMzOVDx4m1QGoFtLq2FoPUZz-D7uLOFFi90mHsl1YxfISuyH6uE7eyBUQcv4WvXChaWQt_RzRDf1dl2aQWI8QiRJrF_reFgubYw0g8HF8UxJcDo-Vv5MZY8CYMSpaEeXEdBrYi1IEkMxH8QhTlzwyb7h3mDQzLBygtqIpQeSGCB-T5k2QxE0JlVYxn7xF24nrH2fY-y737MJwfvyvYGMBVuTTyhIMyk-t2dti03YahaW8bLjrvvsVLAI2wSQ4zcix0jUo-GmxtbvlLyK-t2q6bO7e12EQ",
+  "e": "AQAB"
+}
+n is 256 bytes; RFC 7638 thumbprint: 1-HUH2ggOMLEImpS6KGNIqntEGWkckyDwQL-nPLqfco
+Library: kty=RSA kid=photodrop-2026-12 same n: True same e: True
+Library thumbprint: 1-HUH2ggOMLEImpS6KGNIqntEGWkckyDwQL-nPLqfco
+Verifies with the key rebuilt from the JWK: True
+08:00 first token                                  kid=photodrop-2026-12  found=True  fetches=1
+08:01 same key again (from cache)                  kid=photodrop-2026-12  found=True  fetches=1
+08:02 next key used too early                      kid=photodrop-2027-03  found=False fetches=1
+08:03 junk kid, 1 minute later                     kid=attacker-made-up   found=False fetches=1
+08:08 next key, after the refresh gap              kid=photodrop-2027-03  found=True  fetches=2
+ConfigurationManager defaults: automatic refresh 12:00:00, minimum refresh 00:05:00
+Entra: issuer=https://login.microsoftonline.com/{tenantid}/v2.0
+       jwks_uri=https://login.microsoftonline.com/common/discovery/v2.0/keys
+       JWKS entries=8, signing key objects=16, first kid=Xqtg30yHerhLh5UO88-4NMblzWA
+```
+
+Your key, and therefore `n` and the thumbprint, will differ. Reading the output:
+
+- **The JWK.** `n` decodes to 256 bytes: a 2048-bit modulus. `e` is `AQAB`, the number 65537. No private fields appear.
+- **Hand-written and library agree.** Same `n`, same `e`, same RFC 7638 thumbprint. Nothing magic happens inside the library.
+- **The round trip works.** A token signed with the private key verifies with an `RSA` object rebuilt from nothing but the JWK, which is precisely what an API does with a downloaded key set.
+- **08:00 and 08:01.** One fetch serves every later token with a known `kid`.
+- **08:02, the next key used too early.** The issuer published `photodrop-2027-03` and immediately signed with it. The cache had fetched only two minutes earlier, so the rate limit stops a refresh and the token is rejected. This is step 3 of the rotation table, broken on purpose.
+- **08:03, junk kid.** A token with a made-up `kid` causes **no** fetch. Without the gap, every junk token would cost a round trip to the issuer.
+- **08:08.** Five minutes after the last fetch, an unknown `kid` is allowed to trigger a refresh; the new key is found.
+- **The library's defaults.** Microsoft's `ConfigurationManager` refreshes automatically every 12 hours and, on demand, no more often than every 5 minutes: the same design as `KeyCache`.
+- **Entra's key set.** Eight JWKs became sixteen key objects, because the library builds one key from `n` and `e` and another from the certificate in `x5c` for each entry. Counts change as Entra rotates.
+
+## Opening the black box: what ConfigurationManager does
+
+[Cryptography Part 15](/notes/cryptography/the-jwt-flow-and-its-limits) showed ASP.NET Core's JWT bearer handler with just an `Authority` setting, and said it "downloads the issuer's discovery document, finds the `jwks_uri`, caches the public keys, and selects one by `kid`". That sentence is now fully opened up:
+
+| What the handler does | Where it was built here |
+| --- | --- |
+| Appends `/.well-known/openid-configuration` to the authority | Discovery documents, above |
+| Downloads the document and the key set at its `jwks_uri` | `ConfigurationManager` with `OpenIdConnectConfigurationRetriever` |
+| Turns each JWK into a key object | `Jwk.ToRsa`, and the library's `JsonWebKey` |
+| Caches them, refreshes every 12 hours, and at most every 5 minutes on an unknown `kid` | `KeyCache` |
+| Picks the key by the token's `kid` | `KeyCache.FindAsync` |
+| Uses the document's `issuer` as the expected `iss` | Part 6 checks it |
+
+Part 6 plugs these keys into validation, and Part 11 uses `AddJwtBearer` with an `Authority` against PhotoDrop's own issuer.
+
+## Common questions
+
+**Why not just copy the public key into the API's configuration?**
+It works until the issuer rotates, and then every token fails until someone notices and redeploys. Microsoft's guidance is blunt that applications supporting only a single, manually updated signing key are less secure and less reliable. Fetching the key set by URL makes rotation invisible.
+
+**Is it safe that the key set is public?**
+Yes. It contains only public keys, which can verify but not sign. What matters is fetching it from the right issuer over HTTPS, and never from an address a token supplies.
+
+**Can a verifier just try every key in the set instead of matching `kid`?**
+Libraries often do this as a fallback when a token has no `kid`, or no matching one. It is safe as long as every key tried is a trusted key, but it is slower, and matching `kid` keeps behaviour predictable. Part 6 shows .NET's library doing exactly this, and the setting that turns it off.
+
+**How often should keys be rotated?**
+Regularly enough that rotation is routine and tested, commonly every few months, and immediately after any suspected leak. Rotation frequency matters less than the procedure working without downtime, which the publish, wait, switch, wait, retire sequence guarantees.
+
+**What happens if the issuer's key set is unreachable?**
+A good cache keeps using the last key set it fetched successfully, so existing keys keep working. Only tokens signed with a brand-new key fail until the issuer is reachable again. That is one of the quiet strengths of self-contained tokens.
+
+**Why does Entra's key set have keys without `alg`?**
+Because `alg` is optional in JWK. Entra states its algorithm in the discovery document instead (`RS256`). A verifier should still fix its allowed algorithms in its own configuration, never derive them from a key or a token.
+
+**Should the `kid` be a thumbprint or a name?**
+Either works; the verifier treats it as an opaque string. Thumbprints are derived from the key and cannot be mistyped; dated names such as `photodrop-2026-12` are easier to read in logs and rotation runbooks.
+
+## Further reading
+
+- [OpenID Connect Discovery 1.0](https://openid.net/specs/openid-connect-discovery-1_0.html)
+- [RFC 8414: OAuth 2.0 Authorization Server Metadata](https://datatracker.ietf.org/doc/html/rfc8414)
+- [RFC 7517: JSON Web Key (JWK)](https://datatracker.ietf.org/doc/html/rfc7517), and [RFC 7518 section 6](https://datatracker.ietf.org/doc/html/rfc7518) for the RSA and EC key parameters
+- [RFC 7638: JSON Web Key (JWK) Thumbprint](https://datatracker.ietf.org/doc/html/rfc7638)
+- [Signing key rollover in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/signing-key-rollover) (Microsoft Learn), including the caching algorithm
+- [OpenID Connect on the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc) (Microsoft Learn), the discovery document
+- [ConfigurationManager class](https://learn.microsoft.com/en-us/dotnet/api/microsoft.identitymodel.protocols.configurationmanager-1) and [JsonWebKeyConverter class](https://learn.microsoft.com/en-us/dotnet/api/microsoft.identitymodel.tokens.jsonwebkeyconverter) (Microsoft Learn)

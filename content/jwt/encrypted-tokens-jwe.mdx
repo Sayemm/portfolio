@@ -1,0 +1,345 @@
+---
+title: "Encrypted tokens: JWE"
+date: 2026-12-10
+status: written
+minutes: 18
+order: 10
+lead: "Every token so far could be read by anyone holding it. JSON Web Encryption (JWE) changes that: a five-part format that hides the claims from everyone except the intended recipient. This part explains when that is worth the cost and why it usually is not, takes the five parts apart, builds a signed-then-encrypted token by hand in JwtLab with RSA-OAEP and AES-256-GCM, and then lets JsonWebTokenHandler do the same, including two behaviours of the library that surprise people."
+---
+
+Part 2 drew the JOSE family map and placed JWE next to JWS: one signs, the other encrypts. Every part since has been about JWS, the signed kind, and has repeated the same warning, first made in [Cryptography Part 14](/notes/cryptography/a-jwt-built-from-these-pieces): a signed token is **readable by anyone who holds it**. The signature protects against change, not against reading.
+
+Usually that is fine, because the rule is simply to keep secrets out of tokens. Sometimes it is not, and then the answer is **JSON Web Encryption (JWE)**, RFC 7516. This part explains what it is, builds one by hand, and then uses the library. It also spends time on when **not** to use it, because that is the more common answer.
+
+## When encryption is worth it
+
+Encryption protects the claims from everyone who handles the token but is not its final recipient. Think about who that is for an access token:
+
+| Who sees the token | Protected by HTTPS? | Protected by JWE? |
+| --- | --- | --- |
+| Someone on the network between client and API | Yes | Yes |
+| The client app (browser, mobile app) | No | Yes |
+| Anything the client stores it in, logs it to, or pastes it into | No | Yes |
+| Proxies and gateways that terminate TLS | No | Yes |
+| The API that receives it | No | No, it decrypts |
+
+So JWE earns its place when the **client or an intermediary** must not be able to read the claims. Realistic cases:
+
+- An identity provider puts personal data in a token that passes through a client, and regulation or policy says the client must not see it.
+- A token travels through several systems you do not control (partners, gateways, message queues) before reaching the one service meant to read it.
+- An **ID token**, which carries claims about the person and is read by the client, is encrypted for a client that asked for it. OpenID Connect allows that; the OAuth topic covers ID tokens.
+
+And the reasons it is usually skipped:
+
+- **HTTPS already protects the network path**, which is where most people imagine the risk.
+- **Putting less in the token is cheaper.** If a claim is too sensitive for the client to see, the usual fix is to leave it out and let the API look it up by `sub`.
+- **The client should treat access tokens as opaque anyway.** Microsoft's guidance for Entra says exactly this: clients must not depend on reading access tokens.
+- **Costs.** Tokens get bigger, every request pays for a decryption, the API needs its own private key and its own rotation, and debugging gets harder: jwt.ms and every log line show noise instead of claims.
+
+<NoteToSelf>"Our tokens contain user data, so we should encrypt them" sounds responsible but often solves the wrong problem. If the data should not be in the client's hands, the first question is why it is in the token at all. JWE is for when it genuinely has to travel and still stay hidden.</NoteToSelf>
+
+## The five parts
+
+A JWS in compact form has three parts. A JWE has five, separated by four dots:
+
+```text
+BASE64URL(protected header) . BASE64URL(encrypted key) . BASE64URL(initialization vector) . BASE64URL(ciphertext) . BASE64URL(authentication tag)
+```
+
+| # | Part | What it is | In the lab below |
+| --- | --- | --- | --- |
+| 1 | Protected header | JSON naming the algorithms and key; readable, but authenticated | 74 bytes |
+| 2 | Encrypted key | A fresh random content key, encrypted for the recipient | 256 bytes (one RSA-2048 block) |
+| 3 | Initialization vector | A fresh random value the cipher needs (Cryptography Part 8) | 12 bytes |
+| 4 | Ciphertext | The encrypted claims, or an encrypted signed token | 698 bytes |
+| 5 | Authentication tag | Proof that parts 1 and 4 were not changed | 16 bytes |
+
+The header stays readable on purpose: the recipient needs to know which key and algorithms to use before it can decrypt anything. Everything secret is in part 4.
+
+## Two algorithms, not one
+
+A JWS header names one algorithm. A JWE header names two, because encryption happens in two layers, the **hybrid** pattern from Cryptography Parts 8 and 9:
+
+- **`enc`**, the **content encryption** algorithm, encrypts the actual payload with a symmetric key called the **content encryption key (CEK)**. Symmetric encryption is fast and handles any size.
+- **`alg`**, the **key management** algorithm, decides how the recipient gets the CEK. Usually the CEK is fresh and random for every token, and `alg` says how it was encrypted for the recipient.
+
+The common values, from RFC 7518:
+
+| Header | Value | Meaning |
+| --- | --- | --- |
+| `alg` | `RSA-OAEP`, `RSA-OAEP-256` | CEK encrypted with the recipient's RSA public key (OAEP padding with SHA-1 or SHA-256) |
+| `alg` | `A256KW` | CEK wrapped with a shared AES key |
+| `alg` | `ECDH-ES`, `ECDH-ES+A256KW` | CEK derived from an elliptic-curve key agreement with the recipient's public key |
+| `alg` | `dir` | No encrypted key at all: a shared symmetric key **is** the CEK, and part 2 is empty |
+| `enc` | `A128GCM`, `A256GCM` | AES-GCM with a 128- or 256-bit key (Cryptography Part 8) |
+| `enc` | `A128CBC-HS256`, `A256CBC-HS512` | AES-CBC for secrecy plus HMAC-SHA2 for integrity, combined into one authenticated algorithm |
+
+Both `enc` families are **authenticated encryption**: decryption fails loudly if anything was changed. RFC 7518 also defines `RSA1_5`, an older RSA padding; RFC 8725 says to avoid it, because it has a long history of padding-oracle attacks.
+
+One detail ties the parts together: the **Base64URL-encoded protected header is fed into the cipher as additional authenticated data (AAD)**. It is not encrypted, but it is covered by the tag. Change one character of the header, for example to swap `A256GCM` for something weaker, and decryption fails.
+
+## Nested tokens: sign, then encrypt
+
+Encryption alone answers "who can read this?". It does not answer "who wrote this?": with `RSA-OAEP`, **anyone** can encrypt for the API, because the API's encryption key is public. So a JWE access token on its own proves nothing about the issuer.
+
+The standard answer is a **nested JWT**: first sign the claims as a normal JWS (Part 4), then encrypt that whole signed token as the JWE's plaintext. The JWE header says so with `"cty": "JWT"` ("the content is itself a JWT"), as RFC 7519 section 5.2 describes. RFC 7519 section 11.2 explains the order: signing first means the signature covers the actual claims and stays verifiable after decryption, and an attacker cannot strip the signature without breaking the encryption.
+
+Four keys are now involved, two per party:
+
+<Diagram title="Who holds which key in a nested token">
+  <DiagramRow>
+    <DiagramNode title="Issuer" sub="login.photodrop.example" items="signs with its private key photodrop-2026-12, encrypts with the API's public key" />
+    <DiagramArrow label="JWE containing a JWS" />
+    <DiagramNode title="API" sub="api.photodrop.example" items="decrypts with its own private key, verifies with the issuer's public key" />
+  </DiagramRow>
+</Diagram>
+
+The API publishes an **encryption** public key for issuers to use, just as the issuer publishes a **signing** public key for APIs. In a JWK set, `"use": "enc"` marks the former and `"use": "sig"` the latter (Part 5).
+
+## By hand in JwtLab
+
+Building one by hand is the quickest way to see that JWE, like JWS, is only familiar pieces glued together. Add `Jwe.cs`. The API's encryption key pair is generated in memory for the demo; the kid `photodrop-api-enc-1` names it.
+
+```csharp
+using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.IdentityModel.JsonWebTokens;
+using Microsoft.IdentityModel.Tokens;
+
+public static class Jwe
+{
+    // The API's own encryption key pair. The issuer knows only the public half.
+    static readonly RSA ApiEncryptionKey = RSA.Create(2048);
+    const string ApiEncryptionKid = "photodrop-api-enc-1";
+
+    // Nested JWT: the signed token becomes the plaintext of a JWE (RSA-OAEP + A256GCM).
+    public static string EncryptByHand(string signedToken)
+    {
+        // 1. Protected header. cty JWT says "the plaintext is itself a JWT".
+        var header = Base64Url.Encode(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            alg = "RSA-OAEP", enc = "A256GCM", kid = ApiEncryptionKid, cty = "JWT",
+        }));
+
+        // 2. A fresh random content encryption key (CEK), wrapped with the API's public key.
+        var cek = RandomNumberGenerator.GetBytes(32);
+        var encryptedKey = ApiEncryptionKey.Encrypt(cek, RSAEncryptionPadding.OaepSHA1);
+
+        // 3. A fresh 96-bit initialization vector.
+        var iv = RandomNumberGenerator.GetBytes(12);
+
+        // 4 and 5. AES-256-GCM; the encoded header is the additional authenticated data.
+        var plaintext = Encoding.UTF8.GetBytes(signedToken);
+        var ciphertext = new byte[plaintext.Length];
+        var tag = new byte[16];
+        using (var aes = new AesGcm(cek, tagSizeInBytes: 16))
+            aes.Encrypt(iv, plaintext, ciphertext, tag, associatedData: Encoding.ASCII.GetBytes(header));
+
+        return string.Join('.', header, Base64Url.Encode(encryptedKey), Base64Url.Encode(iv),
+                           Base64Url.Encode(ciphertext), Base64Url.Encode(tag));
+    }
+
+    public static string DecryptByHand(string jwe)
+    {
+        var p = jwe.Split('.');
+        var cek = ApiEncryptionKey.Decrypt(Base64Url.Decode(p[1]), RSAEncryptionPadding.OaepSHA1);
+        var ciphertext = Base64Url.Decode(p[3]);
+        var plaintext = new byte[ciphertext.Length];
+        using var aes = new AesGcm(cek, tagSizeInBytes: 16);
+        aes.Decrypt(Base64Url.Decode(p[2]), ciphertext, Base64Url.Decode(p[4]), plaintext,
+                    associatedData: Encoding.ASCII.GetBytes(p[0]));   // throws if anything was changed
+        return Encoding.UTF8.GetString(plaintext);
+    }
+
+    // RunAsync: below.
+}
+```
+
+Line by line, against the five parts:
+
+1. The header names `RSA-OAEP` for the key and `A256GCM` for the content, the recipient's `kid`, and `cty`.
+2. The CEK is 32 random bytes, a fresh AES-256 key used for this one token. `RSA-OAEP` in RFC 7518 means OAEP padding with SHA-1, which is .NET's `RSAEncryptionPadding.OaepSHA1`; `RSA-OAEP-256` would be `OaepSHA256`. SHA-1's known weaknesses concern collisions, which do not affect its use inside OAEP.
+3. The IV is 12 random bytes, the size AES-GCM is designed for. It must never repeat with the same key; a fresh key per token makes that automatic.
+4. `AesGcm.Encrypt` produces ciphertext of exactly the plaintext's length, and
+5. a 16-byte tag over the ciphertext **and** the header text.
+
+Decryption runs the same steps backwards, and `AesGcm.Decrypt` throws an `AuthenticationTagMismatchException` if the tag does not match, before returning a single byte.
+
+The demo method signs a token with `LabIssuer` from Part 7, encrypts it, prints the parts, decrypts it by hand, and then hands the same JWE to the library:
+
+```csharp
+    public static async Task RunAsync()
+    {
+        var jwe = EncryptByHand(LabIssuer.IssueGenuine("user-1042", "Asha Rahman", "member"));
+        var parts = jwe.Split('.');
+        Console.WriteLine($"parts: {parts.Length}");
+        string[] names = ["protected header", "encrypted key", "initialization vector", "ciphertext", "authentication tag"];
+        for (var i = 0; i < 5; i++)
+            Console.WriteLine($"  {i + 1}. {names[i],-22} {Base64Url.Decode(parts[i]).Length,4} bytes");
+        Console.WriteLine($"header: {Encoding.UTF8.GetString(Base64Url.Decode(parts[0]))}");
+
+        var inner = DecryptByHand(jwe);
+        Console.WriteLine($"decrypted by hand, inner token starts: {inner[..40]}...");
+
+        // The library decrypts the same token, then validates the signed token inside it.
+        var handler = new JsonWebTokenHandler();
+        var parameters = new TokenValidationParameters
+        {
+            ValidIssuer = LabIssuer.Issuer,
+            ValidAudience = LabIssuer.Audience,
+            IssuerSigningKey = new RsaSecurityKey(LabIssuer.PublicKey) { KeyId = LabIssuer.Kid },
+            // ValidAlgorithms covers decryption too: list the key and content algorithms as well.
+            ValidAlgorithms = [SecurityAlgorithms.RsaSha256, SecurityAlgorithms.RsaOAEP,
+                               SecurityAlgorithms.Aes256Gcm, SecurityAlgorithms.Aes256CbcHmacSha512],
+            TokenDecryptionKey = new RsaSecurityKey(ApiEncryptionKey) { KeyId = ApiEncryptionKid },
+        };
+        var result = await handler.ValidateTokenAsync(jwe, parameters);
+        Console.WriteLine($"library: valid={result.IsValid}, sub={result.Claims["sub"]}");
+
+        // Flip one bit of the ciphertext: the tag check fails.
+        var ciphertext = Base64Url.Decode(parts[3]);
+        ciphertext[0] ^= 1;
+        var tampered = string.Join('.', parts[0], parts[1], parts[2], Base64Url.Encode(ciphertext), parts[4]);
+        var tamperedResult = await handler.ValidateTokenAsync(tampered, parameters);
+        Console.WriteLine($"tampered: valid={tamperedResult.IsValid}, {tamperedResult.Exception?.GetType().Name}");
+
+        // ...the library-built token follows, in the next section...
+    }
+```
+
+Add `case "jwe": await Jwe.RunAsync(); break;` to `Program.cs`, then `dotnet run -- jwe`:
+
+```text
+parts: 5
+  1. protected header         74 bytes
+  2. encrypted key           256 bytes
+  3. initialization vector    12 bytes
+  4. ciphertext              698 bytes
+  5. authentication tag       16 bytes
+header: {"alg":"RSA-OAEP","enc":"A256GCM","kid":"photodrop-api-enc-1","cty":"JWT"}
+decrypted by hand, inner token starts: eyJhbGciOiJSUzI1NiIsInR5cCI6ImF0K2p3dCIs...
+library: valid=True, sub=user-1042
+tampered: valid=False, SecurityTokenDecryptionFailedException
+```
+
+The ciphertext is exactly as long as the signed token inside it, which starts, as every JWS in this topic does, with `eyJhbGciOi`. The library accepted the hand-made JWE, decrypted it, and then validated the inner token exactly as Part 6 would: signature, issuer, audience, lifetime. One flipped bit made the whole token fail.
+
+The JWE as a whole is about 1,400 characters, against about 700 for the signed token alone: encryption roughly doubled its size here, mostly because of the 256-byte encrypted key and Base64URL's 4-for-3 expansion. Part 3 explained why size matters for headers.
+
+<Callout label="Watch out">The `ciphertext` length gives away the plaintext length. RFC 8725 section 3.6 warns against compressing data before encrypting it (JWE allows a `zip` header), because compression makes the length depend on the content, which can leak what the content is.</Callout>
+
+## With JsonWebTokenHandler
+
+### Decrypting: two things to configure
+
+The API needs two extra settings compared with Part 6:
+
+- **`TokenDecryptionKey`** (or `TokenDecryptionKeys`): the API's own private encryption key. The handler matches it by `kid` with the JWE header.
+- **`ValidAlgorithms` must include the encryption algorithms.** This surprised the first run of this demo. With `ValidAlgorithms` set to RS256 only, as Part 7 recommended for signed tokens, validation failed with:
+
+```text
+IDX10603: Decryption failed. Keys tried: ''.
+```
+
+"Keys tried" is empty because the handler skipped the decryption key: neither `RSA-OAEP` nor `A256GCM` was in the allowed list. The same list governs signing and encryption algorithms, which is consistent with RFC 8725's rule that only explicitly allowed algorithms are used, but the error message does not say so. Listing the key management and content algorithms you expect fixes it.
+
+### Creating: the library's choice of content algorithm
+
+To create a nested token, give `SecurityTokenDescriptor` both `SigningCredentials` (the issuer's key) and `EncryptingCredentials` (the API's **public** encryption key). The rest of `RunAsync`:
+
+```csharp
+        // Letting the library build the nested token: sign, then encrypt.
+        var built = handler.CreateToken(new SecurityTokenDescriptor
+        {
+            Issuer = LabIssuer.Issuer,
+            Audience = LabIssuer.Audience,
+            Subject = new ClaimsIdentity([new Claim("sub", "user-1042"), new Claim("name", "Asha Rahman")]),
+            Expires = DateTime.UtcNow.AddMinutes(10),
+            SigningCredentials = new SigningCredentials(
+                new RsaSecurityKey(LabIssuer.PrivateKey) { KeyId = LabIssuer.Kid }, SecurityAlgorithms.RsaSha256),
+            EncryptingCredentials = new EncryptingCredentials(
+                new RsaSecurityKey(ApiEncryptionKey.ExportParameters(false)) { KeyId = ApiEncryptionKid },
+                SecurityAlgorithms.RsaOAEP, SecurityAlgorithms.Aes256CbcHmacSha512),
+        });
+        Console.WriteLine($"library-built header: {Encoding.UTF8.GetString(Base64Url.Decode(built.Split('.')[0]))}");
+        var builtResult = await handler.ValidateTokenAsync(built, parameters);
+        Console.WriteLine($"library-built: valid={builtResult.IsValid}, name={builtResult.Claims["name"]}");
+
+        // Without the decryption key, nobody can read it.
+        var noKey = await handler.ValidateTokenAsync(built, new TokenValidationParameters
+        {
+            ValidIssuer = LabIssuer.Issuer, ValidAudience = LabIssuer.Audience,
+            IssuerSigningKey = new RsaSecurityKey(LabIssuer.PublicKey) { KeyId = LabIssuer.Kid },
+        });
+        Console.WriteLine($"no decryption key: {noKey.Exception?.Message.Split('.')[0]}");
+```
+
+```text
+library-built header: {"alg":"RSA-OAEP","enc":"A256CBC-HS512","kid":"photodrop-api-enc-1","typ":"JWT","cty":"JWT"}
+library-built: valid=True, name=Asha Rahman
+no decryption key: IDX10609: Decryption failed
+```
+
+Why `A256CBC-HS512` and not `A256GCM`, which the hand-built token used? Because with the version used here (`Microsoft.IdentityModel.JsonWebTokens` 8.25.0), the handler **creates** JWEs only with the AES-CBC-HMAC family. Asking it for `A256GCM` with `RSA-OAEP` fails with:
+
+```text
+IDX10617: Encryption failed. Keywrap is only supported for: 'A128CBC-HS256', 'A192CBC-HS384' and 'A256CBC-HS512'. The content encryption specified is: 'A256GCM'.
+```
+
+and with `dir` and `A256GCM` it fails with IDX10616. It **decrypts** `A256GCM` without complaint, as the hand-built token showed. Both families are authenticated encryption and both are fine choices; the practical rule is to check what your library can produce and consume before agreeing algorithms with another party. For a `dir` token, the algorithm name to pass is `JwtConstants.DirectKeyUseAlg` (`"dir"`) with a `SymmetricSecurityKey` of the right size for `enc` (64 bytes for `A256CBC-HS512`); the demo for this part does not need it, but the same code with those two changes ran successfully.
+
+Notice also that the library put both `typ` and `cty` in the outer header, and that the error when the API has no decryption key is IDX10609, before any signature check: without decryption there is nothing to verify.
+
+## The rules that matter for JWE
+
+RFC 8725 has four rules specific to encryption. Each one maps to a mistake that has happened:
+
+| Rule | Section | What goes wrong without it |
+| --- | --- | --- |
+| Validate all cryptographic operations, including the inner signature | 3.3 | A library decrypts successfully and forgets to verify the nested JWS, so anyone who can encrypt for the API (everyone) can forge tokens |
+| Avoid `RSA1_5` | 3.2 | Padding-oracle attacks recover content keys |
+| Validate ECDH-ES public keys | 3.4 | An attacker sends points not on the curve and recovers the recipient's private key |
+| Do not compress before encrypting | 3.6 | The ciphertext length reveals information about the content |
+
+The first rule is the important one for application code: after decrypting, the inner token must go through **every** check from Part 6. `JsonWebTokenHandler` does that, as the `library: valid=True` line shows only after the signature, issuer and audience were verified. Hand-written code must do the same.
+
+## Alternatives to JWE
+
+When the requirement is "the client must not read the claims", there are two simpler designs to consider first:
+
+- **Leave the claim out.** The API looks up sensitive data by `sub` from its own store.
+- **Use an opaque reference token.** The client receives a random string; the API asks the issuer what it means (introspection, covered in the OAuth topic). The client sees nothing, and revocation becomes easy, at the cost of a call to the issuer.
+
+JWE is the right tool when claims must travel with the token, through parties that must not read them, to a recipient that must not call home.
+
+## Common questions
+
+**Is a JWE more secure than a JWS?**
+It is different: a JWS proves who made it, a JWE hides what it says. A JWE alone proves nothing about who made it when the encryption key is public. For tokens that grant access, use a nested token (signed, then encrypted), or simply a JWS with no secrets in it.
+
+**Can a JWE be decoded on jwt.ms?**
+Only its header. The other four parts are random-looking bytes. That is the point, and also the reason debugging encrypted tokens needs the API's private key and a tool you trust, such as JwtLab.
+
+**Why is a fresh content key generated for every token?**
+So that no two tokens share a key and IV, which AES-GCM requires, and so that one recovered content key exposes one token only. The recipient's long-term key is used only to encrypt 32 random bytes per token.
+
+**Does encrypting the token protect it from theft?**
+No. A stolen JWE is still a bearer token: the thief does not need to read it, only to send it, and the API will decrypt and accept it. Part 8's storage advice and Part 9's lifetimes apply unchanged.
+
+**Which key does the API publish for encryption, and how does it rotate it?**
+The API publishes a public key marked `"use": "enc"` in its own JWK set, and rotates it with the same overlap rule as signing keys (Part 5): publish the next key, let issuers start using it, keep the old private key until every token encrypted with it has expired.
+
+**Does Microsoft Entra encrypt access tokens?**
+Entra access tokens for your own APIs are signed JWTs, readable by whoever holds them; Microsoft's guidance is that clients should still treat them as opaque. Some tokens Microsoft issues for its own services are encrypted, which is one reason clients are told not to try reading them. Do not build a client that depends on decoding an access token.
+
+## Further reading
+
+- [RFC 7516: JSON Web Encryption (JWE)](https://datatracker.ietf.org/doc/html/rfc7516): the five-part format and the processing rules
+- [RFC 7518: JSON Web Algorithms](https://datatracker.ietf.org/doc/html/rfc7518), section 4 (key management) and section 5 (content encryption)
+- [RFC 7519: JSON Web Token](https://datatracker.ietf.org/doc/html/rfc7519), sections 5.2 (`cty`) and 11.2 (signing and encryption order)
+- [RFC 8725: JSON Web Token Best Current Practices](https://datatracker.ietf.org/doc/html/rfc8725), sections 3.2 to 3.6
+- [AesGcm class](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.aesgcm) (Microsoft Learn)
+- [EncryptingCredentials class](https://learn.microsoft.com/en-us/dotnet/api/microsoft.identitymodel.tokens.encryptingcredentials) (Microsoft Learn)
+- [JsonWebTokenHandler class](https://learn.microsoft.com/en-us/dotnet/api/microsoft.identitymodel.jsonwebtokens.jsonwebtokenhandler) (Microsoft Learn)

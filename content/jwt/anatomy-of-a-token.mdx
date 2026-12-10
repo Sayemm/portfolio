@@ -1,0 +1,440 @@
+---
+title: "Anatomy of a token: three Base64URL strings and two dots"
+date: 2026-12-10
+status: written
+minutes: 16
+order: 2
+lead: "A JWT looks like noise, but it is not encrypted and not opaque: anyone holding one can read every claim inside it. This part takes a token apart with no library, first in PowerShell and then in a new C# console app, JwtLab, that the rest of the topic builds on. It pins down the exact compact format, what the signature proves and what it does not, every common header field, and how JWS, JWE, JWK, JWA and JWT fit together."
+---
+
+[Cryptography Part 14](/notes/cryptography/a-jwt-built-from-these-pieces) **built** an HS256 token by hand: JSON header, JSON payload, Base64URL, HMAC-SHA256, dots. This part goes the other way. It starts from a finished token, as an API receives it, and takes it apart precisely enough that you could write the parsing code of a token library yourself. By the end, you will have done exactly that, in a small console app called **JwtLab** that the next eight parts keep extending.
+
+Here is the token from Cryptography Part 14 again. It is the specimen for this whole part:
+
+```text
+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEwNDIiLCJuYW1lIjoiQXNoYSBSYWhtYW4iLCJyb2xlIjoibWVtYmVyIiwiaWF0IjoxNzk2NDU3NjAwLCJleHAiOjE3OTY0NjEyMDB9.QSgQogcwAjaRl0wUt64i0PArQWYUWJZlBy-hGZMyMfY
+```
+
+## The exact shape: JWS compact serialization
+
+A signed JWT uses a format defined by **JSON Web Signature** (JWS, RFC 7515) called the **compact serialization**. "Serialization" just means "a way of writing it down as text". The rule is short enough to write as a formula:
+
+```text
+BASE64URL(UTF8(header JSON))  "."  BASE64URL(payload bytes)  "."  BASE64URL(signature bytes)
+```
+
+Every piece of that formula matters:
+
+- **Exactly three segments, exactly two dots.** A dot never appears inside a segment, because the Base64URL alphabet (letters, digits, `-` and `_`) has no dot. So splitting on `.` is unambiguous.
+- **Base64URL without padding.** Not standard Base64: `+` and `/` are replaced by `-` and `_`, and trailing `=` characters are removed ([Cryptography Part 2](/notes/cryptography/base64-and-base64url)).
+- **The header is JSON, encoded as UTF-8.** The **JOSE header**, to give it its full name (JOSE is explained at the end of this part). It must be a JSON object.
+- **The payload is bytes.** For a JWT, those bytes are a UTF-8 JSON object called the **claims set**. JWS itself does not care what the payload is; the JWT standard is what says it must be JSON.
+- **The signature covers the first two segments as text.** The **signing input** is the ASCII bytes of `header-segment.payload-segment`, dot included, exactly as written. Cryptography Part 14 showed why: re-serializing JSON would never reproduce the same bytes reliably.
+
+The number of segments also tells you what kind of token you are looking at:
+
+| Dots | Segments | What it is |
+| --- | --- | --- |
+| 2 | 3 | A **JWS**: header, payload, signature. Almost every JWT you will meet |
+| 2, last segment empty | 3 | An **unsecured JWT** (`"alg": "none"`): header, payload, and no signature at all. Part 7 explains why APIs must reject it |
+| 4 | 5 | A **JWE**: an encrypted token. Part 10 takes one apart |
+| anything else | | Not a JWT. Reject it |
+
+<Diagram title="The three segments of a JWS">
+  <DiagramRow>
+    <DiagramNode title="Header" sub="eyJhbGci..." items="alg, typ, kid" />
+    <DiagramArrow label="." />
+    <DiagramNode title="Payload" sub="eyJzdWIi..." items="the claims set" />
+    <DiagramArrow label="." />
+    <DiagramNode title="Signature" sub="QSgQogcw..." items="over header.payload, as text" />
+  </DiagramRow>
+</Diagram>
+
+## Hands-on: decode it by hand in PowerShell
+
+No helper functions this time: each step written out, so nothing is hidden. This runs in Windows PowerShell 5.1 and PowerShell 7.
+
+### Step 1: split, and look at the lengths
+
+```powershell
+$token = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEwNDIiLCJuYW1lIjoiQXNoYSBSYWhtYW4iLCJyb2xlIjoibWVtYmVyIiwiaWF0IjoxNzk2NDU3NjAwLCJleHAiOjE3OTY0NjEyMDB9.QSgQogcwAjaRl0wUt64i0PArQWYUWJZlBy-hGZMyMfY'
+$parts = $token.Split('.')
+$parts.Count
+$parts | ForEach-Object { "$($_.Length) chars, length mod 4 = $($_.Length % 4)" }
+```
+
+```text
+3
+36 chars, length mod 4 = 0
+120 chars, length mod 4 = 0
+43 chars, length mod 4 = 3
+```
+
+Three segments: a JWS. The lengths matter because Base64 works in groups of four characters (each group encodes three bytes). A length that is a multiple of four needs no padding. A remainder of 3 means one `=` was removed; a remainder of 2 means two were removed. A remainder of 1 is impossible in valid Base64URL, and a careful decoder rejects it.
+
+### Step 2: see why plain Base64 decoding fails
+
+```powershell
+[Convert]::FromBase64String($parts[2])
+```
+
+```text
+Exception calling "FromBase64String" with "1" argument(s): "The input is not a valid Base-64 string as it contains a non-base 64 character, more than two padding characters, or an illegal character among the padding characters. "
+```
+
+The signature contains a `-`, which is not in the standard Base64 alphabet, and its length is not a multiple of four. Both are Base64URL features.
+
+### Step 3: turn Base64URL back into Base64, then into bytes
+
+```powershell
+$sig = $parts[2].Replace('-', '+').Replace('_', '/') + '='   # remainder 3: add one '='
+$sig
+$sigBytes = [Convert]::FromBase64String($sig)
+$sigBytes.Length
+($sigBytes | ForEach-Object { $_.ToString('x2') }) -join ''
+```
+
+```text
+QSgQogcwAjaRl0wUt64i0PArQWYUWJZlBy+hGZMyMfY=
+32
+412810a20730023691974c14b7ae22d0f02b416614589665072fa119933231f6
+```
+
+32 bytes: the size of an HMAC-SHA256 output, exactly as Cryptography Part 14 computed it. The signature is **binary**; there is no text inside it to read.
+
+### Step 4: decode the header and the payload
+
+These two segments happen to need no padding and contain no `-` or `_`, so plain Base64 decoding works on them directly. That is luck, not a rule; the helper in Cryptography Part 14 handles every case.
+
+```powershell
+$headerBytes = [Convert]::FromBase64String($parts[0])
+($headerBytes[0..5] | ForEach-Object { $_.ToString() }) -join ' '
+[Text.Encoding]::UTF8.GetString($headerBytes)
+[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[1])) | ConvertFrom-Json | Format-List
+```
+
+```text
+123 34 97 108 103 34
+{"alg":"HS256","typ":"JWT"}
+
+sub  : user-1042
+name : Asha Rahman
+role : member
+iat  : 1796457600
+exp  : 1796461200
+```
+
+Bytes 123 and 34 are `{` and `"`: the start of a JSON object, which is why every JWT starts with `eyJ`. The whole token is now readable, and no key was involved at any point.
+
+## Base64URL is encoding, not encryption
+
+It is worth saying plainly, because it is the most common misunderstanding about JWTs: **Base64URL is an encoding**, a reversible change of alphabet with no key. Anyone who holds a signed JWT can read its header and payload. That includes the user, any browser extension that can see it, any proxy or load balancer that logs request headers, and anyone who finds it in a log file, a screenshot or a support ticket.
+
+The same thing in a browser tool: in **CyberChef**, use the **From Base64** operation with the alphabet set to the URL-safe variant, or its dedicated **JWT Decode** operation, and paste the token. The claims appear instantly. On jwt.ms, Microsoft's decoder, the result is the same, with an explanation of each claim.
+
+<Callout label="Watch out">The fact that a token is unreadable at a glance tempts people to put things in it that they would never put in a URL: email addresses, internal ids, phone numbers, even API keys. Treat every claim as public to whoever holds the token. Part 3 lists what must never go in, and Part 10 covers the rare cases where the payload truly must be encrypted.</Callout>
+
+## Hands-on: JwtLab, the topic's console app
+
+From here on, experiments live in a .NET 10 console app. Create it:
+
+```powershell
+dotnet new console -n JwtLab -o jwt-lab
+cd jwt-lab
+```
+
+### Base64Url.cs
+
+The first helper does Base64URL both ways. .NET 9 and later include `System.Buffers.Text.Base64Url`, which does the same job; JwtLab writes its own so the rules are visible, and calls it `Base64Url` so the method names read naturally. JwtLab never imports `System.Buffers.Text`, so the two names do not collide.
+
+```csharp
+using System.Text;
+
+// Base64URL without padding (RFC 4648 section 5, as used by RFC 7515).
+// Written by hand on purpose: .NET 9+ also has System.Buffers.Text.Base64Url.
+public static class Base64Url
+{
+    public static string Encode(byte[] bytes) =>
+        Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    public static byte[] Decode(string text)
+    {
+        if (text.IndexOfAny(['+', '/', '=', ' ', '\r', '\n']) >= 0)
+            throw new FormatException("Not Base64URL: contains +, /, = or whitespace.");
+
+        string base64 = text.Replace('-', '+').Replace('_', '/');
+        base64 = (base64.Length % 4) switch
+        {
+            0 => base64,
+            2 => base64 + "==",
+            3 => base64 + "=",
+            _ => throw new FormatException("Not Base64URL: impossible length."),
+        };
+        return Convert.FromBase64String(base64);
+    }
+
+    // Convenience for JSON parts: UTF-8 text in, Base64URL out, and back.
+    public static string EncodeText(string text) => Encode(Encoding.UTF8.GetBytes(text));
+    public static string DecodeText(string text) => Encoding.UTF8.GetString(Decode(text));
+}
+```
+
+`Decode` is deliberately **strict**. It refuses characters from the standard Base64 alphabet, padding and whitespace, none of which can appear in a correctly produced token. Accepting them would mean that several different strings decode to the same bytes, and code that compares or caches tokens as strings could then treat two spellings of one token as two different tokens. Rejecting anything unexpected early is a habit that pays off in Part 7.
+
+### Jwt.cs
+
+The second helper splits a token into its parts and builds one from parts. Splitting does **not** check anything; it only decodes.
+
+```csharp
+using System.Text;
+
+// The three parts of a JWS compact serialization, exactly as received.
+public sealed record JwtParts(
+    string EncodedHeader, string EncodedPayload, string EncodedSignature,
+    string HeaderJson, string PayloadJson, byte[] Signature)
+{
+    // The bytes the signature covers: ASCII(encoded header + "." + encoded payload).
+    public byte[] SigningInput => Encoding.ASCII.GetBytes($"{EncodedHeader}.{EncodedPayload}");
+}
+
+public static class Jwt
+{
+    public static JwtParts Split(string token)
+    {
+        string[] parts = token.Split('.');
+        if (parts.Length != 3)
+            throw new FormatException($"Expected 3 parts (a JWS), found {parts.Length}.");
+
+        return new JwtParts(
+            parts[0], parts[1], parts[2],
+            Base64Url.DecodeText(parts[0]),
+            Base64Url.DecodeText(parts[1]),
+            Base64Url.Decode(parts[2]));
+    }
+
+    // Builds header.payload, hands the signing input to 'sign', appends the result.
+    public static string Create(string headerJson, string payloadJson, Func<byte[], byte[]> sign)
+    {
+        string signingInput = $"{Base64Url.EncodeText(headerJson)}.{Base64Url.EncodeText(payloadJson)}";
+        byte[] signature = sign(Encoding.ASCII.GetBytes(signingInput));
+        return $"{signingInput}.{Base64Url.Encode(signature)}";
+    }
+}
+```
+
+Two design points are worth noticing:
+
+- `JwtParts` keeps the **encoded** segments as well as the decoded ones, and `SigningInput` is built from the encoded ones. Verification must use the text exactly as received, never a re-encoding of the decoded JSON.
+- `Jwt.Create` takes the signing step as a function, `Func<byte[], byte[]>`: "give me the signing input, I will give you signature bytes". That keeps the format separate from the algorithm. Part 4 plugs in HS256, RS256, PS256 and ES256 without touching this file.
+
+### AnatomyDemo.cs
+
+```csharp
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+public static class AnatomyDemo
+{
+    // The token built by hand in Cryptography Part 14.
+    const string Token =
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" +
+        ".eyJzdWIiOiJ1c2VyLTEwNDIiLCJuYW1lIjoiQXNoYSBSYWhtYW4iLCJyb2xlIjoibWVtYmVyIiwiaWF0IjoxNzk2NDU3NjAwLCJleHAiOjE3OTY0NjEyMDB9" +
+        ".QSgQogcwAjaRl0wUt64i0PArQWYUWJZlBy-hGZMyMfY";
+
+    const string Secret = "photodrop-demo-secret-change-me-0123456789abcdef"; // demo only
+
+    public static void Run()
+    {
+        JwtParts parts = Jwt.Split(Token);
+
+        Console.WriteLine($"Header    ({parts.EncodedHeader.Length} chars): {parts.HeaderJson}");
+        Console.WriteLine($"Payload   ({parts.EncodedPayload.Length} chars): {parts.PayloadJson}");
+        Console.WriteLine($"Signature ({parts.EncodedSignature.Length} chars): {parts.Signature.Length} bytes");
+        Console.WriteLine($"  hex: {Convert.ToHexString(parts.Signature).ToLowerInvariant()}");
+
+        using JsonDocument header = JsonDocument.Parse(parts.HeaderJson);
+        foreach (JsonProperty field in header.RootElement.EnumerateObject())
+            Console.WriteLine($"  header.{field.Name} = {field.Value}");
+
+        byte[] expected = HMACSHA256.HashData(Encoding.UTF8.GetBytes(Secret), parts.SigningInput);
+        bool valid = CryptographicOperations.FixedTimeEquals(expected, parts.Signature);
+        Console.WriteLine($"HS256 signature valid with the demo secret: {valid}");
+    }
+}
+```
+
+### Program.cs
+
+Replace the template's `Program.cs` with a small switch, so each part can add its own demo without removing earlier ones:
+
+```csharp
+// JwtLab: one console app, one demo per part. Run with: dotnet run -- <demo>
+string demo = args.Length > 0 ? args[0] : "anatomy";
+
+switch (demo)
+{
+    case "anatomy": AnatomyDemo.Run(); break;     // Part 2
+    default: Console.WriteLine($"Unknown demo '{demo}'."); break;
+}
+```
+
+Run it:
+
+```powershell
+dotnet run -- anatomy
+```
+
+```text
+Header    (36 chars): {"alg":"HS256","typ":"JWT"}
+Payload   (120 chars): {"sub":"user-1042","name":"Asha Rahman","role":"member","iat":1796457600,"exp":1796461200}
+Signature (43 chars): 32 bytes
+  hex: 412810a20730023691974c14b7ae22d0f02b416614589665072fa119933231f6
+  header.alg = HS256
+  header.typ = JWT
+HS256 signature valid with the demo secret: True
+```
+
+The same values as the PowerShell walk-through, and the signature verifies with the demo secret, using `FixedTimeEquals` for the reason [Cryptography Part 7](/notes/cryptography/hmac) gave.
+
+<NoteToSelf>"Decoding a token checks it." No: `Jwt.Split`, like the PowerShell steps, CyberChef and jwt.ms, only **reads** the token. A forged token decodes just as nicely as a genuine one. Only the signature check, plus the other checks in Part 6, says whether the content can be trusted.</NoteToSelf>
+
+## What the signature proves, and what it does not
+
+A valid signature is a precise, narrow guarantee.
+
+**It proves integrity.** The header and payload segments are byte for byte what the signer signed. Changing one character anywhere in them changes the signing input, and the signature no longer matches (Cryptography Part 14 forged `"role":"admin"` and watched it fail).
+
+**It proves who signed, up to the key.** With HS256, the signer was someone holding the shared secret, which includes every service that can verify. With RS256 or ES256, the signer held the private key that matches the public key used to verify, which should be only the issuer ([Cryptography Part 10](/notes/cryptography/digital-signatures)). Part 4 compares the algorithms.
+
+That is all. Everything else needs a separate check or a separate mechanism:
+
+| A valid signature does **not** prove | Why not | Where it is handled |
+| --- | --- | --- |
+| The content is secret | The payload is only encoded | Part 10 (encryption), Part 3 (what to leave out) |
+| The token is still current | An expired token keeps its valid signature forever | `exp` and `nbf`, Part 6 |
+| The token was meant for this API | A token for another API has a perfectly valid signature | `aud`, Parts 3 and 6 |
+| The signer is an issuer this API trusts | An attacker's own server signs its own tokens validly | Trusted keys and `iss`, Parts 5 and 6 |
+| The sender is the user in `sub` | Whoever holds a bearer token can use it | Transport and storage, Parts 7 and 8 |
+| The claims are still true | The token is a snapshot from when it was issued | Lifetimes and revocation, Part 9 |
+| The token has not been used before | Copying a token does not change it | `jti` and replay defences, Parts 3 and 7 |
+
+## The header, field by field
+
+The header says how to process the rest of the token. RFC 7515 registers a set of header parameter names; four matter in everyday tokens.
+
+### alg: the algorithm (required)
+
+Which algorithm produced the signature, as a short name from the **JSON Web Algorithms** standard (JWA, RFC 7518): `HS256`, `RS256`, `PS256`, `ES256` and so on, or `none` for an unsecured token. It is the only header parameter every JWS must have.
+
+There is a subtle problem here, and it drives much of Parts 6 and 7. The verifier has to read `alg` **before** it has checked the signature, so at that moment `alg` is just attacker-controllable text. A verifier that lets the header choose the algorithm can be talked into using `none`, or into using the wrong kind of key. The rule, from the JWT Best Current Practices (RFC 8725), is that the **server** decides which algorithms it accepts, and the header may only pick from that list.
+
+### typ: the type of the whole token (optional)
+
+A media type for the complete token, written without the `application/` prefix. RFC 7519 recommends `"JWT"` for plain JWTs. More specific types exist: an OAuth access token in the standard JWT profile (RFC 9068) carries `"at+jwt"`. Media types are case-insensitive, so `"jwt"` and `"JWT"` mean the same.
+
+`typ` looks decorative, but it becomes a security check once an issuer signs several kinds of JWT with the same key: an ID token, an access token, perhaps a logout token. Without a type check, an API could accept a token that was never meant to be an access token. RFC 8725 calls the remedy **explicit typing**, and Part 6 enforces it.
+
+### kid: which key (optional)
+
+The **key id**: a hint saying which of the signer's keys made the signature, so the verifier can pick the right public key from a key set during rotation ([Cryptography Part 11](/notes/cryptography/keys-in-real-life)). The standard does not define its structure; it is just a string. Entra uses certificate thumbprints; other issuers use GUIDs or names such as `photodrop-2026-12`.
+
+Like `alg`, `kid` is read before verification, so it is untrusted input. It must only ever be used to **look up** a key among keys the server already trusts, never as a file path, a database query fragment or a URL. Part 5 builds the lookup; Part 7 shows what happens when `kid` is fed into a path or a SQL query.
+
+### cty: the type of the payload (optional)
+
+`cty` (content type) describes the **payload** rather than the whole token. For ordinary JWTs it is absent. It has one important job: when a JWT is wrapped inside another JWT, typically signed first and then encrypted, the outer token carries `"cty": "JWT"` to say that the payload is itself a JWT. Part 10 builds such a **nested JWT**.
+
+### The others
+
+RFC 7515 also registers parameters that point at or embed keys and certificates. They are rare in ordinary access tokens, and dangerous when a verifier trusts them blindly:
+
+| Parameter | Meaning |
+| --- | --- |
+| `jku` | A URL of a JWK Set that contains the signing key |
+| `jwk` | The public signing key itself, embedded in the header |
+| `x5u` | A URL of an X.509 certificate chain for the key |
+| `x5c` | The X.509 certificate chain itself, embedded |
+| `x5t`, `x5t#S256` | A SHA-1 or SHA-256 thumbprint of the certificate (Entra sends `x5t`) |
+| `crit` | A list of header parameters the verifier **must** understand, or reject the token |
+
+<Callout label="Watch out">`jku`, `jwk`, `x5u` and `x5c` let the token tell the verifier where to find the key that checks it. An attacker can simply point them at a key of their own. A verifier must decide its trusted keys from configuration (Part 5), never from the token being verified. Part 7 demonstrates the attack.</Callout>
+
+Issuers may add their own header parameters too, but because the header is read before verification, a verifier should ignore anything it does not need.
+
+## The JOSE family: who defines what
+
+JWTs sit inside a family of standards from the IETF's **JOSE** working group (JavaScript Object Signing and Encryption). The names are easy to mix up, so here is the map:
+
+| Name | RFC | Defines | Used in this topic |
+| --- | --- | --- | --- |
+| **JWS**, JSON Web Signature | 7515 | Signing any payload; the header; the compact format above | Every signed token, Parts 2 to 7 |
+| **JWE**, JSON Web Encryption | 7516 | Encrypting any payload; the five-part format | Part 10 |
+| **JWK**, JSON Web Key | 7517 | Keys as JSON, and key sets (JWKS) | Part 5 |
+| **JWA**, JSON Web Algorithms | 7518 | The algorithm names (`HS256`, `RS256`, `ES256`, `RSA-OAEP`, `A256GCM` and more) and their rules | Parts 4 and 10 |
+| **JWT**, JSON Web Token | 7519 | The claims set and registered claim names, carried inside a JWS or JWE | Part 3 and throughout |
+
+And a few later standards that build on them:
+
+| RFC | Adds |
+| --- | --- |
+| 7520 | Worked examples of every JOSE format, useful for testing your own code |
+| 7638 | A standard way to compute a thumbprint of a JWK, often used as a `kid` (Part 5) |
+| 8725 | JWT Best Current Practices: the security rules this topic keeps quoting |
+| 9068 | A standard profile for OAuth access tokens as JWTs, including `typ` set to `at+jwt` |
+
+<Diagram title="How the JOSE standards fit together">
+  <DiagramRow>
+    <DiagramNode title="JWA" sub="RFC 7518" items="algorithm names and rules" />
+    <DiagramArrow label="used by" />
+    <DiagramNode title="JWS and JWE" sub="RFC 7515, 7516" items="sign or encrypt any payload" />
+    <DiagramArrow label="carry" />
+    <DiagramNode title="JWT" sub="RFC 7519" items="a JSON claims set" />
+  </DiagramRow>
+  <DiagramRow>
+    <DiagramNode title="JWK" sub="RFC 7517" items="keys and key sets as JSON, used to sign, verify, encrypt and decrypt" />
+  </DiagramRow>
+</Diagram>
+
+Two consequences of this layering are worth knowing:
+
+- **A JWT is a JWS (or a JWE) whose payload happens to be a JSON claims set.** When people say "JWT" they nearly always mean a signed one, a JWS. Webhooks and document-signing systems sometimes use JWS with payloads that are not claims at all.
+- **JWS has other serializations.** Besides the compact form, RFC 7515 defines a JSON serialization (a JSON object with `payload`, `protected` and `signature` members) that can carry several signatures over one payload. JWTs always use the compact form, because it fits in an HTTP header and is URL-safe.
+
+## Common questions
+
+**Why does every JWT start with `eyJ`?**
+Because every header is a JSON object, and its first two bytes, `{"`, always encode to `eyJ` in Base64URL. Most payloads start with `{"` too, which is why the second segment usually starts with `eyJ` as well.
+
+**Can a JWT contain a dot inside a segment?**
+No. Base64URL uses only letters, digits, `-` and `_`. A token with more or fewer than two dots is either a JWE (four dots) or malformed.
+
+**Is the header covered by the signature?**
+Yes. The signing input is the encoded header, a dot and the encoded payload, so changing `alg` or `kid` breaks the signature. The danger is that the verifier reads the header before it has checked the signature, so it must treat the header as untrusted until then.
+
+**What is the difference between `typ` and `cty`?**
+`typ` describes the whole token ("this is a JWT", "this is an access token JWT"). `cty` describes what is inside the payload, and in practice is only used to say "the payload is itself a JWT" in nested tokens.
+
+**Why does JwtLab have its own `Base64Url` class when .NET has one?**
+To make every step visible while learning, and to make the strictness rules explicit. In production code, use `System.Buffers.Text.Base64Url` (.NET 9 and later) or the token library's own decoder, which are tested and faster.
+
+**Is it safe to decode tokens on jwt.ms or in CyberChef?**
+Both decode in the browser, but they are still code loaded from someone else's server. Use them for demo tokens. For real tokens, use the PowerShell steps above or JwtLab, which run entirely on your machine.
+
+**If a token has `"alg": "none"`, is it still a JWT?**
+Yes: RFC 7519 calls it an unsecured JWT, with an empty signature segment. It exists for cases where integrity is guaranteed some other way. An API receiving tokens over the internet must never accept one, and Part 7 shows the attack that used to work against libraries that did.
+
+**Does the order of fields in the header or payload matter?**
+Not to the meaning, but it does to the bytes. Two tokens with the same claims in a different order have different segments and different signatures. That is exactly why verification works on the text as received, never on re-serialized JSON.
+
+## Further reading
+
+- [RFC 7515: JSON Web Signature (JWS)](https://datatracker.ietf.org/doc/html/rfc7515), the compact serialization and the header parameters
+- [RFC 7519: JSON Web Token (JWT)](https://datatracker.ietf.org/doc/html/rfc7519), including unsecured JWTs, `typ` and `cty`
+- [RFC 7516: JSON Web Encryption (JWE)](https://datatracker.ietf.org/doc/html/rfc7516)
+- [RFC 7517: JSON Web Key (JWK)](https://datatracker.ietf.org/doc/html/rfc7517)
+- [RFC 7518: JSON Web Algorithms (JWA)](https://datatracker.ietf.org/doc/html/rfc7518)
+- [RFC 8725: JSON Web Token Best Current Practices](https://datatracker.ietf.org/doc/html/rfc8725), algorithm verification and explicit typing
+- [RFC 4648: The Base16, Base32, and Base64 Data Encodings](https://datatracker.ietf.org/doc/html/rfc4648), section 5 defines Base64URL
+- [Base64Url class](https://learn.microsoft.com/en-us/dotnet/api/system.buffers.text.base64url) (Microsoft Learn)
+- [CyberChef](https://gchq.github.io/CyberChef/)

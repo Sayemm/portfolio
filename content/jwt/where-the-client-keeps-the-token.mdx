@@ -1,0 +1,381 @@
+---
+title: "Where the client keeps the token"
+date: 2026-12-10
+status: written
+minutes: 20
+order: 8
+lead: "A bearer token is only as safe as the place it sits between requests. This part compares every option a browser offers (localStorage, sessionStorage, memory, cookies readable by scripts, HttpOnly cookies) against the two attacks that decide the choice, XSS and CSRF; builds a small backend-for-frontend in ASP.NET Core so the token never reaches the browser at all; and covers secure storage on desktop and mobile, and why a token never belongs in a URL."
+---
+
+Part 7 ended with the one attack no signature can stop: someone obtains a copy of a genuine token and uses it. Every defence there was about making a stolen token less useful. This part is about making it harder to steal in the first place, which mostly comes down to a single question: **where does the client keep the token between requests?**
+
+[HTTP Part 9](/notes/http/proving-who-you-are-on-each-request) answered that question in one table. This part opens each row: what each storage place really is, which attack reaches it, what an attacker can still do after you choose well, and the pattern current guidance recommends for anything that matters. HTTP Part 8 ([cookies and sessions](/notes/http/cookies-and-sessions)) explained cookie attributes; they are used here without being re-explained.
+
+## The two attacks that decide everything
+
+Two browser attacks shape every storage decision. Both were introduced in HTTP Part 8; here is what each means for a token.
+
+**Cross-site scripting (XSS)** is an attacker's script running inside your page, on your origin. It usually gets there through content that is displayed without being encoded: a photo caption, a user name, a search term echoed back. Once it runs, it has the same powers as your own scripts. It can read anything your scripts can read, and it can send requests from the page, which the browser treats exactly like your own.
+
+**Cross-site request forgery (CSRF)** is another site making the user's browser send a request to yours. The attacker never sees anything; they rely on the browser **automatically attaching** credentials, which cookies do and the `Authorization` header does not.
+
+The asymmetry is the whole story:
+
+| | Reaches tokens that scripts can read | Reaches cookies |
+| --- | --- | --- |
+| XSS | Yes: it reads them and sends them anywhere | `HttpOnly` cookies: cannot read them, but can make requests that carry them, while the page is open |
+| CSRF | No: another site cannot read your page's storage or set your `Authorization` header | Yes, unless `SameSite` or another defence stops the browser from attaching them |
+
+So a token stored where scripts can read it is exposed to XSS, and a token in a cookie is exposed to CSRF unless the cookie is configured to resist it. No choice escapes both by itself. The difference is that CSRF has reliable, mechanical defences, while XSS has to be prevented everywhere in the application, by every developer, forever.
+
+## The options in a browser
+
+### localStorage
+
+`localStorage` is a key-value store the browser keeps per **origin** (scheme, host and port, from [HTTP Part 10](/notes/http/same-origin-and-cors)). Anything written there stays on disk until code removes it, across reloads, tabs and browser restarts. Any script running on the origin can read all of it with one line, `localStorage.getItem('access_token')`, or list everything with `Object.entries(localStorage)`.
+
+That combination makes it the most convenient place and the worst one for a token:
+
+- **Every XSS bug, anywhere on the origin, can steal it.** One script injected into a comment page reads the token used by the admin page, because both share the origin.
+- **It lingers.** A token written on Monday is still on the disk on Friday, on a shared or lost laptop, long after the user thought they had left.
+- **Third-party scripts can read it.** Analytics, chat widgets, A/B testing tools and anything else loaded with a `script` tag run on your origin with the same powers.
+
+### sessionStorage
+
+`sessionStorage` has the same interface, but each **tab** has its own store, cleared when the tab closes. It shortens the "lingers" problem and isolates tabs from each other. It does nothing against XSS: a script in the tab reads it just as easily.
+
+### Memory
+
+A token held in a JavaScript variable, ideally inside a closure or a module that does not expose it globally, disappears when the page reloads. That gives two real benefits: nothing is written to disk, and a script that simply scans storage finds nothing.
+
+It is not immune. An injected script runs in the same page and can wrap `fetch` so that it sees every request the app sends, including the `Authorization` header. It is harder, not impossible. And the cost is practical: after every reload the app must obtain a new token, typically by a silent request to the sign-in server that relies on the sign-in server's own session cookie. The OAuth topic covers how that works.
+
+### A cookie that scripts can read
+
+Putting the token in an ordinary cookie, without `HttpOnly`, combines the weaknesses of both worlds: scripts can read it (XSS) and the browser sends it automatically (CSRF). The browser-apps guidance discussed below calls this "NOT RECOMMENDED", in capitals. It happens surprisingly often, usually because a front-end library writes the cookie with `document.cookie`, which can never create an `HttpOnly` cookie.
+
+### An HttpOnly cookie
+
+An `HttpOnly` cookie is set by the **server** in a `Set-Cookie` header, and the browser refuses to show it to scripts: `document.cookie` simply leaves it out. An injected script cannot read it, copy it or send it to another site.
+
+Two consequences follow, and both shape the rest of this part:
+
+1. Scripts cannot read the token, so scripts cannot put it in an `Authorization` header. The **server** receiving the cookie has to do something with it. Either the API itself accepts the cookie (then it is really a session cookie, as in Part 1), or a server in between turns the cookie into a bearer token. That second design is the backend for frontend, below.
+2. Cookies are sent automatically, so CSRF is back on the table and must be handled.
+
+### The comparison
+
+| Storage | Script can read it | Sent automatically | Survives reload | Main exposure |
+| --- | --- | --- | --- | --- |
+| `localStorage` | Yes, any script on the origin | No | Yes, indefinitely | XSS, lingering on disk |
+| `sessionStorage` | Yes, any script in the tab | No | Yes, for the tab | XSS |
+| Memory (closure) | Only by intercepting the app's own calls | No | No | XSS, with more effort |
+| Cookie without `HttpOnly` | Yes | Yes | Depends on expiry | XSS and CSRF |
+| `HttpOnly` cookie | No | Yes | Depends on expiry | CSRF; script-driven requests while the page is open |
+
+## What XSS can still do with an HttpOnly cookie
+
+It is tempting to read the table and conclude that `HttpOnly` cookies make XSS harmless. They do not. While the injected script runs inside the page, it can call your server with `fetch`, and the browser attaches the cookie as it would for your own code. The attacker cannot take the credential away, but can **use** it for as long as the victim keeps the page open: read albums, delete photos, change an email address.
+
+What `HttpOnly` removes is **exfiltration**: the token leaving the browser and being used later, from the attacker's own machine, at leisure, until it expires. That is a large difference, and it is why the guidance prefers it. It is not a replacement for preventing XSS:
+
+- **Encode output.** Razor encodes everything written with `@` by default; the danger is `Html.Raw`, string-built HTML and JavaScript that writes `innerHTML`.
+- **Content Security Policy (CSP).** A response header that tells the browser which scripts may run, for example only scripts from your own origin and none written inline. A strict CSP turns many XSS bugs into blocked scripts.
+- **Fewer third-party scripts** on pages that handle sensitive actions.
+
+<NoteToSelf>"The token is in an HttpOnly cookie, so XSS is not a concern" is the misconception. The accurate version: an HttpOnly cookie stops XSS from stealing the credential, and does not stop XSS from using it while the page is open. Preventing XSS is still the job.</NoteToSelf>
+
+## Defending a token cookie against CSRF
+
+HTTP Part 8 covered `SameSite` in full. For a cookie that stands in for a token, the practical settings are:
+
+- **`SameSite=Strict`** when the cookie is only used by the app's own scripts calling its own server. A cross-site request never carries it.
+- **`SameSite=Lax`** when users must arrive signed in from links in emails or other sites. Then `GET` requests must never change anything.
+- **`Secure`**, **`HttpOnly`**, `Path=/` and no `Domain`, which the **`__Host-`** name prefix makes the browser enforce.
+
+A second, independent layer is cheap: require a **custom request header** on every API call, such as `X-CSRF: 1`. A cross-site HTML form cannot add custom headers, and a cross-site `fetch` with a custom header triggers a CORS preflight (HTTP Part 10) that your server will not approve. The BFF below does both.
+
+Remember what "site" means here: `photodrop.example` and `api.photodrop.example` are the **same site**, so `SameSite` does not protect one subdomain from another. A vulnerable page on any `photodrop.example` subdomain counts as same-site.
+
+## The backend-for-frontend pattern
+
+The **backend for frontend (BFF)** is a small server that belongs to the web app and sits between the browser and the APIs:
+
+<Diagram title="Backend for frontend">
+  <DiagramRow>
+    <DiagramNode title="Browser" sub="photodrop.example" items="holds one HttpOnly cookie, never sees a token" />
+    <DiagramArrow label="cookie + X-CSRF" />
+    <DiagramNode title="BFF" sub="same site as the page" items="holds the tokens, signs in, proxies calls" />
+    <DiagramArrow label="Bearer token" />
+    <DiagramNode title="PhotoDrop API" sub="api.photodrop.example" items="validates the token as usual" />
+  </DiagramRow>
+</Diagram>
+
+1. The browser signs in **through the BFF**. The BFF obtains the tokens and keeps them on the server side (or encrypted inside its cookie, so only the BFF can read them).
+2. The browser receives one `HttpOnly`, `Secure`, `SameSite` cookie for the BFF's own origin.
+3. When the page needs albums, its scripts call the BFF, for example `/bff/albums`. The BFF finds the token for that session, calls the API with `Authorization: Bearer ...`, and passes the answer back.
+
+The API does not change at all: it still validates bearer tokens exactly as Part 6 describes. What changes is that **no token ever reaches the browser**, so no script, injected or not, can read one.
+
+In August 2026 the IETF published the browser-apps guidance as **RFC 10017**, "OAuth 2.0 for Browser-Based Applications", a Best Current Practice. It describes three architectures in decreasing order of security: the BFF, a **token-mediating backend** (a server obtains tokens and keeps the refresh token, but hands access tokens to the browser), and a client that does everything in the browser. It strongly recommends the BFF for business applications, sensitive applications and applications that handle personal data. The OAuth topic covers the sign-in flows themselves; this part only needs the storage consequence.
+
+### A BFF in ASP.NET Core
+
+A BFF does not need a framework. Here is a complete one in a single minimal API, `PhotoDrop.Bff`, using only ASP.NET Core's built-in cookie authentication. It signs in against an issuer's `/sign-in` endpoint and proxies one API call. Part 11 builds exactly that issuer (on `https://localhost:7100`) and API (on `https://localhost:7200`); the code below was run against them, and you can do the same once you reach Part 11. For now, read it for the shape.
+
+```powershell
+dotnet new web -n PhotoDrop.Bff -f net10.0 -o PhotoDrop.Bff
+```
+
+Set its address to `https://localhost:7050` in `Properties/launchSettings.json`, then replace `Program.cs`:
+
+```csharp
+using System.Net.Http.Headers;
+using System.Security.Claims;
+using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
+    .AddCookie(options =>
+    {
+        options.Cookie.Name = "__Host-photodrop";            // Secure, Path=/, no Domain: enforced by the browser
+        options.Cookie.HttpOnly = true;                       // no script can read it
+        options.Cookie.SecurePolicy = CookieSecurePolicy.Always;
+        options.Cookie.SameSite = SameSiteMode.Strict;        // never sent on cross-site requests
+        options.ExpireTimeSpan = TimeSpan.FromHours(8);       // the browser session, not the access token
+        options.SlidingExpiration = false;
+        // This is an API for the page's own scripts: answer 401, do not redirect to a login page.
+        options.Events.OnRedirectToLogin = context =>
+        {
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return Task.CompletedTask;
+        };
+    });
+builder.Services.AddAuthorization();
+builder.Services.AddHttpClient("issuer", c => c.BaseAddress = new Uri("https://localhost:7100"));
+builder.Services.AddHttpClient("api", c => c.BaseAddress = new Uri("https://localhost:7200"));
+
+var app = builder.Build();
+
+// Extra CSRF defence: every /bff call must carry a header that a cross-site form cannot add.
+app.Use(async (context, next) =>
+{
+    if (context.Request.Path.StartsWithSegments("/bff") && !context.Request.Headers.ContainsKey("X-CSRF"))
+    {
+        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+        return;
+    }
+    await next();
+});
+
+app.UseAuthentication();
+app.UseAuthorization();
+
+// Sign in: the BFF talks to the issuer; the browser only ever gets the cookie.
+app.MapPost("/bff/sign-in", async (SignInForm form, IHttpClientFactory http, HttpContext context) =>
+{
+    var response = await http.CreateClient("issuer").PostAsJsonAsync("/sign-in",
+        new { username = form.Username, password = form.Password });
+    if (!response.IsSuccessStatusCode) return Results.Unauthorized();
+
+    var tokens = await response.Content.ReadFromJsonAsync<TokenResponse>();
+    var identity = new ClaimsIdentity([new Claim("username", form.Username)], CookieAuthenticationDefaults.AuthenticationScheme);
+    var properties = new AuthenticationProperties();
+    properties.StoreTokens([new AuthenticationToken { Name = "access_token", Value = tokens!.AccessToken }]);
+
+    // The token goes inside the cookie's encrypted ticket (ASP.NET Core Data Protection).
+    await context.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme, new ClaimsPrincipal(identity), properties);
+    return Results.NoContent();
+});
+
+// A proxied API call: cookie in, bearer token out.
+app.MapGet("/bff/albums", async (HttpContext context, IHttpClientFactory http) =>
+{
+    var accessToken = await context.GetTokenAsync("access_token");
+    var request = new HttpRequestMessage(HttpMethod.Get, "/albums");
+    request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+
+    var response = await http.CreateClient("api").SendAsync(request);
+    return Results.Content(await response.Content.ReadAsStringAsync(), "application/json",
+                           statusCode: (int)response.StatusCode);
+}).RequireAuthorization();
+
+app.MapPost("/bff/sign-out", async (HttpContext context) =>
+{
+    await context.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+    return Results.NoContent();
+});
+
+app.Run();
+
+record SignInForm(string Username, string Password);
+record TokenResponse([property: JsonPropertyName("access_token")] string AccessToken);
+```
+
+The pieces, in order:
+
+- **The cookie settings** are the checklist from HTTP Part 8, applied. `ExpireTimeSpan` is the life of the browser session with the BFF, which is separate from the access token's own `exp`.
+- **`OnRedirectToLogin`**: cookie authentication was designed for server-rendered sites and redirects anonymous users to a login page. For calls made by scripts, a plain 401 is what the page can handle.
+- **The `X-CSRF` check** runs before anything else for every `/bff` path, as the second CSRF layer.
+- **`StoreTokens`** puts the access token inside the authentication ticket. The cookie authentication handler serialises that ticket and encrypts it with ASP.NET Core **Data Protection** before writing the cookie, so the browser holds a blob that only this app can decrypt. The alternative, for large tokens or to allow server-side sign-out, is a server-side ticket store (`CookieAuthenticationOptions.SessionStore`), where the cookie holds only a reference.
+- **`GetTokenAsync`** reads the token back out of the decrypted ticket for the outgoing call.
+
+What a call looks like from the outside, with a `curl.exe` cookie jar standing in for the browser:
+
+```powershell
+curl.exe -s -i -c jar.txt -X POST https://localhost:7050/bff/sign-in -H "X-CSRF: 1" -H "Content-Type: application/json" -d '{\"username\":\"asha\",\"password\":\"asha-lab-password\"}'
+curl.exe -s -b jar.txt https://localhost:7050/bff/albums -H "X-CSRF: 1"
+curl.exe -s -o NUL -w "%{http_code}" -b jar.txt https://localhost:7050/bff/albums
+```
+
+The sign-in response carries no token, only the cookie (its value shortened here; the real one was about 1,400 characters, mostly the encrypted access token):
+
+```text
+HTTP/1.1 204 No Content
+Cache-Control: no-cache,no-store
+Set-Cookie: __Host-photodrop=CfDJ8OCDpI2Zfr9Gnor3KoM9tosX66wuRWHbiXQ-xhCM...; path=/; secure; samesite=strict; httponly
+```
+
+The proxied call returns Asha's albums, exactly what the API itself returns for her token:
+
+```text
+[{"id":"a-1","ownerId":"user-1042","title":"Lisbon, spring"}]
+```
+
+Without the `X-CSRF` header the BFF answers **400**, and with the header but without the cookie it answers **401**. The cookie value starts with `CfDJ8`, the recognisable prefix of an ASP.NET Core Data Protection payload: it is ciphertext, and nothing in it can be decoded the way Part 2 decoded a JWT.
+
+### What the BFF costs
+
+| | Cost | Mitigation |
+| --- | --- | --- |
+| Another hop | Every API call passes through the BFF | Host it next to the web app; it is a thin proxy |
+| A server to run | A pure static front end becomes a front end plus a small server | Many apps already have one serving the HTML |
+| Refreshing tokens | The BFF must refresh access tokens when they expire | Part 9 covers refresh tokens; the BFF is where they live |
+| Cookie size | Tokens inside an encrypted cookie can exceed browser cookie limits | A server-side session store |
+
+For a PhotoDrop-style app that handles people's photos, the guidance is clear that these costs are worth paying.
+
+## Desktop and mobile apps
+
+Native apps have no `localStorage` and no XSS in the browser sense, but they share the question: where does the token, and especially the long-lived refresh token (Part 9), sit between runs?
+
+The answer is the operating system's own protected storage, which ties the secret to the signed-in user or the device:
+
+| Platform | Facility | Protection |
+| --- | --- | --- |
+| Windows | Data Protection API (DPAPI), Credential Manager | Encrypted with a key derived from the Windows user's credentials |
+| macOS, iOS | Keychain | Encrypted, access-controlled per app |
+| Android | Keystore, encrypted shared preferences | Keys held by the OS, often in hardware |
+
+.NET wraps these. On Windows, `ProtectedData` from the `System.Security.Cryptography.ProtectedData` package calls DPAPI:
+
+```csharp
+using System.Security.Cryptography;
+using System.Text;
+
+// Windows only: DPAPI encrypts with a key tied to the signed-in Windows user.
+var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "PhotoDrop", "refresh-token.bin");
+
+void Save(string refreshToken)
+{
+    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+    var entropy = Encoding.UTF8.GetBytes("PhotoDrop.Desktop");   // optional extra input, not a secret
+    var encrypted = ProtectedData.Protect(Encoding.UTF8.GetBytes(refreshToken), entropy, DataProtectionScope.CurrentUser);
+    File.WriteAllBytes(path, encrypted);
+}
+
+string? Load()
+{
+    if (!File.Exists(path)) return null;
+    var entropy = Encoding.UTF8.GetBytes("PhotoDrop.Desktop");
+    return Encoding.UTF8.GetString(ProtectedData.Unprotect(File.ReadAllBytes(path), entropy, DataProtectionScope.CurrentUser));
+}
+
+Save("example-refresh-token-value");
+Console.WriteLine($"On disk: {Convert.ToHexString(File.ReadAllBytes(path))[..48]}...");
+Console.WriteLine($"Loaded : {Load()}");
+File.Delete(path);
+```
+
+```text
+On disk: 01000000D08C9DDF0115D1118C7A00C04FC297EB01000000...
+Loaded : example-refresh-token-value
+```
+
+The file on disk is an encrypted DPAPI blob; another Windows user on the same machine, or someone who copies the file to another machine, cannot decrypt it. The compiler warns (CA1416) that `ProtectedData` is Windows-only; a Windows-only app targets `net10.0-windows` to make that explicit.
+
+DPAPI does **not** protect against malware running as the same user: such code can call `Unprotect` just as your app does. No client-side storage can fully defend against code running with the user's own rights, which is one more reason for short access tokens and refresh token rotation (Part 9).
+
+In practice you rarely write this yourself:
+
+- **.NET MAUI** apps use `SecureStorage`, which maps to Keychain, Android Keystore-backed storage and Windows protection behind one API.
+- Apps that sign in with Microsoft Entra use **MSAL**, whose token cache can be persisted with platform protection (DPAPI on Windows, Keychain on macOS) or delegated to the Windows account broker.
+
+## Never in a URL
+
+One rule holds for every kind of client: a token never goes in a URL, not in the query string and not in the path. URLs are copied into browser history, server access logs, proxy logs and analytics; they are shared when people copy links; and they are sent to other sites in the `Referer` header when a page links out.
+
+Older browser sign-in flows did return tokens in the URL **fragment** (the part after `#`, which browsers do not send to servers), and that was one reason those flows were retired; the OAuth topic tells that story. The rule for your own code is simple: tokens travel in the `Authorization` header or, through a BFF, in an `HttpOnly` cookie.
+
+## Hands-on: look at your own app's storage in Edge
+
+On any web app you develop, open Edge DevTools (F12):
+
+1. **Application** tool, **Storage** section: expand **Local storage** and **Session storage** and select your origin. Anything that looks like `eyJ...` is a JWT that any script on the page can read. Copy one into jwt.ms only if it is a demo token.
+2. Still in **Application**, open **Cookies**. The **HttpOnly** column shows which cookies scripts cannot see.
+3. **Console** tool: type `document.cookie` and press Enter. `HttpOnly` cookies are missing from the result, while the Application tool still lists them; that difference is `HttpOnly` working. Then type `Object.keys(localStorage)`: whatever it lists, an injected script could list too.
+4. **Network** tool: reload the page, select an API request, and look at **Request Headers**. A bearer token appears in `Authorization`; with a BFF, you see only a `Cookie` header with an opaque value.
+
+Doing this once on your own app is the fastest way to see which of the rows above you are actually in.
+
+## Choosing
+
+| Client | Recommended | Acceptable | Avoid |
+| --- | --- | --- | --- |
+| Browser app handling personal or business data | BFF with an `HttpOnly`, `Secure`, `SameSite` cookie | Token-mediating backend with tokens in memory | `localStorage`; script-readable cookies |
+| Small browser app with low-value data | Memory, with short lifetimes | `sessionStorage` | `localStorage` for refresh tokens |
+| Server-rendered site | Cookie session (Part 1), no JWT in the browser at all | | |
+| Desktop or mobile app | OS protected storage, through MSAL or `SecureStorage` | DPAPI or Keychain by hand | Plain files, app settings |
+| Service or script | Memory, fetched at start, refreshed before expiry | | Tokens in configuration files |
+
+## Common questions
+
+**Is localStorage ever acceptable for a token?**
+For a low-value app with short-lived access tokens and no refresh token in the browser, some teams accept the risk knowingly. For anything with personal data, payments or administrative powers, the current guidance points to a BFF. The deciding question is: if any script on this origin ran, what could it take away and use later?
+
+**If an XSS bug can use the HttpOnly cookie anyway, what did the BFF gain?**
+The attacker can act only while the victim's page is open, only through the requests the BFF allows, and cannot take the credential away. Without the BFF, one injected script can send a refresh token to the attacker's server and keep generating access tokens for days. Limiting an attack in time and scope is a real gain.
+
+**Does a BFF need CORS?**
+No, as long as the page and the BFF share an origin, which is the normal setup. The BFF calls the API server to server, where CORS does not apply. That removal of CORS configuration is a small side benefit of the pattern.
+
+**Why `SameSite=Strict` and an `X-CSRF` header? Is one not enough?**
+Either is usually enough on its own today. Using both costs nothing and protects against older browsers, browser bugs, and the same-site subdomain case where `SameSite` does not help.
+
+**Where does the BFF keep refresh tokens?**
+In the same place as the access token: inside the encrypted cookie, or in a server-side session store keyed by the cookie. The BFF refreshes the access token when it expires, so the browser never takes part. Part 9 covers refresh tokens.
+
+**Can a mobile app use `HttpOnly` cookies instead?**
+Native apps do not have the browser's script-isolation model, so the cookie flag means little there. They use the operating system's protected storage, and keep access tokens in memory.
+
+**Is an encrypted token (JWE) a reason to store it in localStorage?**
+No. Encryption (Part 10) stops someone from reading the claims. A stolen encrypted token still works exactly like a stolen signed one: the API decrypts it and accepts it.
+
+## Further reading
+
+- [RFC 10017: OAuth 2.0 for Browser-Based Applications](https://www.rfc-editor.org/rfc/rfc10017.html): the three architectures (section 6) and token storage options (section 8)
+- [HTML5 Security cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/HTML5_Security_Cheat_Sheet.html) (OWASP): local storage and why not to keep session identifiers there
+- [Cross-Site Request Forgery Prevention cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html) (OWASP): `SameSite`, custom request headers
+- [Cross Site Scripting Prevention cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html) (OWASP)
+- [Prevent Cross-Site Scripting in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/cross-site-scripting) (Microsoft Learn)
+- [Content Security Policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CSP) (MDN Web Docs)
+- [Window.localStorage](https://developer.mozilla.org/en-US/docs/Web/API/Window/localStorage) and [Window.sessionStorage](https://developer.mozilla.org/en-US/docs/Web/API/Window/sessionStorage) (MDN Web Docs)
+- [View and edit local storage](https://learn.microsoft.com/en-us/microsoft-edge/devtools/storage/localstorage) (Microsoft Edge DevTools)
+- [ASP.NET Core Data Protection overview](https://learn.microsoft.com/en-us/aspnet/core/security/data-protection/introduction) (Microsoft Learn)
+- [ProtectedData class](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.protecteddata) (Microsoft Learn)
+- [.NET MAUI secure storage](https://learn.microsoft.com/en-us/dotnet/maui/platform-integration/storage/secure-storage) (Microsoft Learn)
+- [Token cache serialization in MSAL.NET](https://learn.microsoft.com/en-us/entra/msal/dotnet/how-to/token-cache-serialization) (Microsoft Learn)

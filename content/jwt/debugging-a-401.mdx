@@ -1,0 +1,451 @@
+---
+title: "Debugging a 401"
+date: 2026-12-10
+status: written
+minutes: 20
+order: 12
+lead: "A 401 says only that the API did not accept the caller. This part turns it into a diagnosis: reading the WWW-Authenticate header, logging with JwtBearer events, switching on IdentityModel's own logs safely, decoding the common IDX error codes, and recognising the failures that do not look like token failures at all. Every message shown was produced by breaking PhotoDrop on purpose."
+---
+
+Sooner or later every API that checks tokens answers a perfectly reasonable request with `401 Unauthorized`, and the person who sent it has no idea why. The token looks fine on [jwt.ms](https://jwt.ms). The same call worked yesterday. The API's log says nothing.
+
+The checks are the nine from Part 6, so a 401 always means one of a small number of things. The hard part is finding out **which**, because by default the API tells the caller very little and logs even less. This part builds the tools to find out, using the PhotoDrop.Issuer and PhotoDrop.Api pair from Part 11 and a set of deliberately broken tokens.
+
+[Customer identity Part 6](/notes/customer-identity/checking-the-token-in-your-api) already explained the difference between 401 and 403 and the `WWW-Authenticate` header's `error` values from RFC 6750. This part assumes that and goes further: what each message really means, what the messages hide, and where to look next.
+
+## Three places a 401 can come from
+
+<Diagram title="Where a 401 is decided">
+  <DiagramRow>
+    <DiagramNode title="No token reached the handler" sub="header missing or not Bearer" items="bare WWW-Authenticate: Bearer" />
+    <DiagramNode title="Token rejected" sub="one of the nine checks failed" items="error=invalid_token, usually a description" />
+    <DiagramNode title="Handler could not check" sub="keys or issuer unknown" items="looks like a token failure, is not" />
+  </DiagramRow>
+</Diagram>
+
+1. **No token arrived.** The client did not send an `Authorization` header, sent it with another scheme such as `Basic`, or something in between removed it. The handler had nothing to check, so there is no error code at all.
+2. **A token arrived and failed a check.** Signature, issuer, audience, lifetime, type, algorithm. The response says `error="invalid_token"` and, by default, a short description.
+3. **The handler could not run the checks.** The API could not download the discovery document or keys. This is a server-side problem, but it reaches the client as an ordinary-looking token error, which makes it the most misleading case.
+
+The first job is always to decide which of the three you are in, and the response header usually tells you.
+
+## A set of broken tokens to practise on
+
+Diagnosing on demand needs failures on demand. Add a `broken-tokens` demo to JwtLab that signs tokens with PhotoDrop.Issuer's private key file, so they look exactly like real tokens except for one defect each. It reuses `Jwt.Create`, `RsaAlgorithm` and `HmacAlgorithm` from Parts 2 and 4. Add `BrokenTokens.cs`:
+
+```csharp
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+// LAB ONLY: mints deliberately broken tokens with PhotoDrop.Issuer's private key file,
+// so every failure in Part 12 can be produced on demand.
+public static class BrokenTokens
+{
+    public static void Print(string issuerKeyPath)
+    {
+        using RSA key = RSA.Create();
+        key.ImportFromPem(File.ReadAllText(issuerKeyPath));
+        var rs256 = new RsaAlgorithm("RS256", key);
+        string kid = Path.GetFileNameWithoutExtension(issuerKeyPath);
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+        string Claims(Action<Dictionary<string, object>>? change = null)
+        {
+            var claims = new Dictionary<string, object>
+            {
+                ["iss"] = "https://localhost:7100", ["aud"] = "https://api.photodrop.example",
+                ["sub"] = "user-1042", ["name"] = "Asha Rahman", ["role"] = "member",
+                ["scope"] = "albums.read albums.write", ["iat"] = now, ["nbf"] = now, ["exp"] = now + 600,
+            };
+            change?.Invoke(claims);
+            return JsonSerializer.Serialize(claims);
+        }
+        string Rs256(string claims, string typ = "at+jwt", string? keyId = null) =>
+            Jwt.Create($$"""{"alg":"RS256","kid":"{{keyId ?? kid}}","typ":"{{typ}}"}""", claims, rs256.Sign);
+
+        string good = Rs256(Claims());
+        JwtParts parts = Jwt.Split(good);
+        string edited = Base64Url.EncodeText(parts.PayloadJson.Replace("member", "admin"));
+        byte[] demoSecret = Encoding.UTF8.GetBytes("photodrop-demo-secret-change-me-0123456789abcdef");
+
+        var tokens = new Dictionary<string, string>
+        {
+            ["good"] = good,
+            ["tampered"] = $"{parts.EncodedHeader}.{edited}.{parts.EncodedSignature}",
+            ["expired"] = Rs256(Claims(c => { c["iat"] = now - 1200; c["nbf"] = now - 1200; c["exp"] = now - 600; })),
+            ["not-yet-valid"] = Rs256(Claims(c => { c["nbf"] = now + 600; c["exp"] = now + 1200; })),
+            ["wrong-audience"] = Rs256(Claims(c => c["aud"] = "https://labs.photodrop.example")),
+            ["wrong-issuer"] = Rs256(Claims(c => c["iss"] = "https://localhost:7100/")),
+            ["wrong-typ"] = Rs256(Claims(), typ: "JWT"),
+            ["unknown-kid"] = Rs256(Claims(), keyId: "photodrop-1999-01"),
+            ["hs256"] = Jwt.Create("""{"alg":"HS256","typ":"at+jwt"}""", Claims(), new HmacAlgorithm("HS256", demoSecret).Sign),
+            ["no-exp"] = Rs256(Claims(c => c.Remove("exp"))),
+        };
+        foreach (var (name, token) in tokens) Console.WriteLine($"{name} {token}");
+    }
+}
+```
+
+Register it in `Program.cs`'s switch:
+
+```csharp
+case "broken-tokens": BrokenTokens.Print(args[1]); break;   // Part 12
+```
+
+Start PhotoDrop.Issuer and PhotoDrop.Api, then, from the folder that holds all three projects, send every token to `/me` with a small PowerShell loop:
+
+```powershell
+$lines = dotnet run --project jwt-lab -- broken-tokens PhotoDrop.Issuer\keys\photodrop-2026-12.pem
+foreach ($line in $lines) {
+    $name, $token = $line.Split(' ')
+    $response = curl.exe -s -i https://localhost:7200/me -H "Authorization: Bearer $token"
+    $status = $response | Select-String '^HTTP/'
+    $challenge = $response | Select-String '^WWW-Authenticate'
+    "{0,-15} {1} {2}" -f $name, $status, $challenge
+}
+```
+
+<Callout label="Watch out">
+This demo reads a private signing key, which only works because the issuer is your own lab. Treat `keys/` like a password file: never commit it, and never copy a real issuer's key anywhere to "test something". If you can mint tokens with a key, so can anyone who finds the copy.
+</Callout>
+
+## Step 1: read the response
+
+Here is what came back, one line per token (the `WWW-Authenticate` value is shown after the status):
+
+| Token | Status | `WWW-Authenticate` |
+| --- | --- | --- |
+| no header | 401 | `Bearer` |
+| `Authorization: Basic abc` | 401 | `Bearer` |
+| `not-a-jwt` | 401 | `Bearer error="invalid_token"` |
+| good | 200 | none |
+| tampered | 401 | `error_description="The signature is invalid"` |
+| expired | 401 | `error_description="The token expired at '12/10/2026 19:13:20'"` |
+| not-yet-valid | 401 | `error_description="The token is not valid before '12/10/2026 19:33:20'"` |
+| wrong-audience | 401 | `error_description="The audience '(null)' is invalid"` |
+| wrong-issuer | 401 | `error_description="The issuer 'https://localhost:7100/' is invalid"` |
+| wrong-typ | 401 | `Bearer error="invalid_token"`, no description |
+| unknown-kid | **200** | none |
+| hs256 | 401 | `error_description="The signature key was not found"` |
+| no-exp | 401 | `error_description="The token has no expiration"` |
+
+Every 401 that had a token carried `error="invalid_token"`; the table shows only the part that differs. The descriptions come from `JwtBearerOptions.IncludeErrorDetails`, which is on by default. Read the table row by row and four lessons fall out.
+
+**A bare `Bearer` means no token was checked.** Both "no header" and `Basic` gave the same answer. If the client believes it sent a token and you see a bare `Bearer`, the token never reached the handler. Look at the request, not the token: a header name typo, a scheme other than `Bearer`, a proxy or gateway that strips `Authorization`, or a redirect that the client followed without the header. HTTP clients often drop `Authorization` when following a redirect to another host, which is the safe behaviour but a confusing one.
+
+**The scheme name is not case-sensitive.** `bearer` in lower case was accepted. That matches RFC 6750 and the HTTP rules for scheme names, so do not waste time on it.
+
+**Some descriptions mislead.** The wrong-audience token said the audience was `'(null)'`, although the token clearly had one. The wrong-type token had no description at all. Both are deliberate: since version 8 of the IdentityModel libraries, values from the token are scrubbed out of exception messages to avoid leaking data into logs and responses. Step 3 shows how to put them back on your own machine.
+
+**A 200 can be a bug.** The token signed with the right key but carrying a `kid` the API had never seen was **accepted**. The handler did not find the `kid`, tried every key it had, and one verified the signature. That is `TryAllIssuerSigningKeys`, which defaults to true, and [Part 6](/notes/jwt/validating-a-token) explains why it exists and when to switch it off. For debugging, it means a wrong `kid` is not always the reason for a failure.
+
+<NoteToSelf>
+"The issuer 'https://localhost:7100/' is invalid" looks like a mistake by the library, because that is obviously the right server. The difference is the trailing slash. The issuer check is an exact string comparison: `https://localhost:7100` and `https://localhost:7100/` are different issuers. Copy issuer values from the discovery document, never type them.
+</NoteToSelf>
+
+## Step 2: log on the server with JwtBearer events
+
+The response tells the caller something. The server should know more, and by default it logs almost nothing about rejected tokens at the default log level. `JwtBearerOptions.Events` gives you hooks into each stage of the handler. An **event** here is a property holding a function that the handler calls at a fixed point, passing a context object you can inspect or change:
+
+| Event | When it runs | Useful for |
+| --- | --- | --- |
+| `OnMessageReceived` | Before anything else, once per request | Seeing whether a token arrived at all; reading a token from somewhere other than the header |
+| `OnTokenValidated` | After every check passed | Logging who called; extra checks such as a deny list (Part 9) |
+| `OnAuthenticationFailed` | When a check threw an exception | The real reason, with the IDX code |
+| `OnChallenge` | When the handler is about to send a 401 | Logging the final `error` and description; shaping the response |
+| `OnForbidden` | When a policy failed and a 403 is sent | Logging which endpoint refused whom |
+
+Add them inside `AddJwtBearer` in PhotoDrop.Api, after the validation settings:
+
+```csharp
+options.Events = new JwtBearerEvents
+{
+    OnMessageReceived = context =>
+    {
+        var header = context.Request.Headers.Authorization.ToString();
+        Log(context.HttpContext).LogInformation("Authorization header: {State}",
+            header.Length == 0 ? "missing"
+            : header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? $"Bearer, {header.Length - 7} chars"
+            : "present but not Bearer");
+        return Task.CompletedTask;
+    },
+    OnAuthenticationFailed = context =>
+    {
+        Log(context.HttpContext).LogWarning("Token rejected: {Type}: {Message}",
+            context.Exception.GetType().Name, context.Exception.Message);
+        return Task.CompletedTask;
+    },
+    OnTokenValidated = context =>
+    {
+        var user = context.Principal!;
+        Log(context.HttpContext).LogInformation("Token accepted for {Sub}, scope '{Scope}'",
+            user.FindFirstValue("sub"), user.FindFirstValue("scope"));
+        return Task.CompletedTask;
+    },
+    OnChallenge = context =>
+    {
+        Log(context.HttpContext).LogWarning("401 for {Path}: error={Error} description={Description}",
+            context.Request.Path, context.Error ?? "(none)", context.ErrorDescription ?? "(none)");
+        return Task.CompletedTask;
+    },
+    OnForbidden = context =>
+    {
+        Log(context.HttpContext).LogWarning("403 for {Path}", context.Request.Path);
+        return Task.CompletedTask;
+    },
+};
+```
+
+And, after the `AddJwtBearer` call, a one-line helper that gets a logger with a fixed category name:
+
+```csharp
+static ILogger Log(HttpContext http) =>
+    http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("PhotoDrop.Auth");
+```
+
+Notice what the events log and what they do not. They log the **length** of the token, the user's `sub` and the scope, never the token itself. A logged token is a usable token for as long as it lives, and logs are read by far more people and systems than the API is. Each handler returns `Task.CompletedTask` and changes nothing, so adding them does not change any response.
+
+Run the same requests again and the console now explains each one. The tampered token:
+
+```text
+info: PhotoDrop.Auth[0]
+      Authorization header: Bearer, 789 chars
+warn: PhotoDrop.Auth[0]
+      Token rejected: SecurityTokenInvalidSignatureException: IDX10511: Signature validation failed. Keys tried:
+      'Microsoft.IdentityModel.Tokens.RsaSecurityKey, KeyId: 'photodrop-2026-12', ...'.
+      Number of keys in TokenValidationParameters: '0'.
+      Number of keys in Configuration: '1'.
+warn: PhotoDrop.Auth[0]
+      401 for /me: error=invalid_token description=The signature is invalid
+```
+
+The no-token request shows the first kind of 401 clearly: the message hook ran, found nothing, and the challenge had no error at all.
+
+```text
+info: PhotoDrop.Auth[0]
+      Authorization header: missing
+warn: PhotoDrop.Auth[0]
+      401 for /me: error=(none) description=(none)
+```
+
+Ben's attempt to create an album shows a token that was accepted and then refused by a policy:
+
+```text
+info: PhotoDrop.Auth[0]
+      Token accepted for user-2077, scope 'albums.read photos.read'
+warn: PhotoDrop.Auth[0]
+      403 for /albums
+```
+
+Two of the earlier puzzles are now solved by the exception text: the wrong-type token logged `IDX10257: Token type validation failed. Type: 'JWT'`, and the HS256 token logged `IDX10517: Signature validation failed. The token's kid is missing`, together with the list of keys tried. The audience message still said only `IDX10214: Audience validation failed`, which is the scrubbing that Step 3 deals with.
+
+<Callout label="Tip">
+Events are also where you change behaviour, not only log it. `OnMessageReceived` can set `context.Token` to read a token from a cookie or a query string (SignalR does this for WebSockets), and `OnChallenge` can call `context.HandleResponse()` and write a custom body. Keep such changes small and deliberate; every line in these hooks runs on every request.
+</Callout>
+
+## Step 3: let IdentityModel speak, on your machine only
+
+The validation itself runs inside the IdentityModel libraries (`Microsoft.IdentityModel.*`), not inside ASP.NET Core. They have their own logging and their own privacy switches. Three settings control what they reveal:
+
+| Setting | Default | When on |
+| --- | --- | --- |
+| `IdentityModelEventSource.ShowPII` | false | Values such as issuer, audience and key ids appear in log messages instead of a "PII is hidden" placeholder |
+| `IdentityModelEventSource.LogCompleteSecurityArtifact` | false | Whole tokens can appear in logs, not just their header and claims |
+| App context switch `Switch.Microsoft.IdentityModel.DoNotScrubExceptions` | off | Values go back into **exception** messages, which reach `OnAuthenticationFailed` and the 401 description |
+
+**PII**, personally identifiable information, is anything that can identify a person, such as a name, an email address or a user id. The libraries treat most token values as potential PII, which is why messages show placeholders by default.
+
+The libraries also send their own log lines to an `IIdentityLogger`, an interface with two methods. A ten-line class sends them to the console. Add this near the top of PhotoDrop.Api's `Program.cs`, right after the builder is created:
+
+```csharp
+if (builder.Environment.IsDevelopment())
+{
+    IdentityModelEventSource.ShowPII = true;                    // LOCAL ONLY: real values in messages
+    IdentityModelEventSource.LogCompleteSecurityArtifact = false; // never print whole tokens
+    LogHelper.Logger = new ConsoleIdentityLogger();
+    AppContext.SetSwitch("Switch.Microsoft.IdentityModel.DoNotScrubExceptions", true); // put values back into exceptions
+}
+```
+
+And this class at the bottom of the file, with `using Microsoft.IdentityModel.Abstractions;` and `using Microsoft.IdentityModel.Logging;` added at the top:
+
+```csharp
+// Sends the library's own log lines (IDX codes) to the console, warnings and worse only.
+sealed class ConsoleIdentityLogger : IIdentityLogger
+{
+    public bool IsEnabled(EventLogLevel level) => level <= EventLogLevel.Warning;
+    public void Log(LogEntry entry) => Console.WriteLine($"IdentityModel {entry.EventLogLevel}: {entry.Message}");
+}
+```
+
+`EventLogLevel` counts upward from the most severe, so `level <= EventLogLevel.Warning` keeps critical errors, errors and warnings. With all of this switched on, the wrong-audience token finally says what is wrong, in the log:
+
+```text
+IdentityModel Error: IDX10214: Audience validation failed. Audiences: 'https://labs.photodrop.example'.
+Did not match: validationParameters.ValidAudience: 'https://api.photodrop.example' or validationParameters.ValidAudiences: 'null'.
+```
+
+and in the response:
+
+```text
+WWW-Authenticate: Bearer error="invalid_token", error_description="The audience 'https://labs.photodrop.example' is invalid"
+```
+
+The first line the libraries print with `ShowPII` on is a warning to themselves: `PII logging is ON, do not use in production.`
+
+<Callout label="Watch out">
+All three switches make the API reveal more, to its logs and, with the exception switch, to every caller. Keep them behind `IsDevelopment()` as shown, never in configuration that could be flipped on in production. In production, the events from Step 2 log enough to diagnose almost everything without exposing token contents.
+</Callout>
+
+## Step 4: decode the IDX code
+
+Every message from the IdentityModel libraries starts with an **IDX code**, a stable identifier you can search for even when the wording changes between versions. These are the ones met in this series, each produced on purpose in the PhotoDrop lab:
+
+| Code | Meaning | Typical cause | Produced by |
+| --- | --- | --- | --- |
+| IDX14100 | Not a JWT: no dots | Sending something that is not a token: an opaque token, a token with quotes, the word `undefined` | `Bearer not-a-jwt` |
+| IDX14120 | Only one dot | A truncated token, often cut by a log or a copy | `Bearer abc.def` |
+| IDX10511 | Signature failed with the keys tried | Token changed after signing, or signed by a different issuer's key | tampered |
+| IDX10517 | No `kid`, and no key matched | An HS256 token sent to an RS256 API, or a token from another issuer | hs256 |
+| IDX10503 | Signature failed, key not identified | Similar, when the token's `kid` names no known key | Part 7's attacks |
+| IDX10504 | Token has no signature | `alg: none`, or a signature stripped off | Part 7 |
+| IDX10204 | No issuer to compare with | The handler has no discovery document, see Step 5 | issuer down |
+| IDX10205 | Issuer does not match | Trailing slash, `http` vs `https`, v1 vs v2 endpoints, wrong tenant | wrong-issuer |
+| IDX10214 | Audience does not match | Token requested for another API; client ID vs application ID URI | wrong-audience |
+| IDX10222 | Not valid yet (`nbf`) | Issuer clock ahead of the API's | not-yet-valid |
+| IDX10223 | Expired | Client using a cached token too long; API clock ahead | expired |
+| IDX10225 | No `exp` claim | Issuer misconfigured; the handler requires expiry | no-exp |
+| IDX10257 | Wrong `typ` | An ID token sent where an access token is expected | wrong-typ |
+| IDX10228 | Token replayed | Same token seen twice with a replay cache on | Part 7 |
+| IDX20803 | Could not get configuration | Authority unreachable, wrong URL, TLS failure | issuer down |
+
+<Callout label="Tip">
+When an IDX code is new to you, search for it together with "Microsoft.IdentityModel". The libraries' GitHub wiki and issue tracker hold explanations for most codes, and the code is the same in every language the message might be shown in.
+</Callout>
+
+## Step 5: failures that are not about the token
+
+The most expensive debugging sessions are the ones where the token was fine all along. Three common cases, two of which do not even produce a 401.
+
+### The issuer is down when the API starts
+
+Stop PhotoDrop.Issuer, restart PhotoDrop.Api so it has no cached keys, and send Asha's perfectly valid token. The response:
+
+```text
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer error="invalid_token", error_description="The issuer 'https://localhost:7100' is invalid"
+```
+
+That description is wrong in a dangerous way: it sends you to check the issuer string, which is correct. The IdentityModel log tells the real story:
+
+```text
+IdentityModel Error: IDX20804: Unable to retrieve document from: 'https://localhost:7100/.well-known/openid-configuration'.,
+  InnerException: No connection could be made because the target machine actively refused it. (localhost:7100).
+IdentityModel Error: IDX20803: Unable to obtain configuration from: 'https://localhost:7100/.well-known/openid-configuration'. ...
+IdentityModel Warning: IDX10261: Unable to retrieve configuration from authority: 'https://localhost:7100/.well-known/openid-configuration'.
+IdentityModel Error: IDX10204: Unable to validate issuer. validationParameters.ValidIssuer is null or whitespace AND
+  validationParameters.ValidIssuers is null or empty.
+```
+
+Read it bottom up. IDX10204: there was no issuer to compare with. IDX10261 and IDX20803: because the configuration could not be fetched. IDX20804: because the connection was refused. Each request also took about **4 seconds**, because the handler retried the download every time. Starting the issuer again fixed the very next request, in 80 milliseconds, with no API restart.
+
+If the issuer goes down **after** the API has fetched the keys, nothing visible happens. In the lab, stopping the issuer while the API was running left Asha's calls returning 200 in about 13 milliseconds, with no log lines at all, because the API had no reason to contact the issuer. When a refresh is due and fails, the handler logs IDX20806, "Returning the current configuration", and keeps the cached keys. That is the resilience Part 5 promised. It is only the cold start that has nothing to fall back on.
+
+The lesson: when a 401 mentions the issuer and the issuer looks right, check whether the API can reach the authority URL **from where the API runs**. Firewalls, proxies, missing certificates in a container, and DNS are the usual suspects.
+
+### MapInboundClaims: a 200 with missing data
+
+[Customer identity Part 6](/notes/customer-identity/checking-the-token-in-your-api) explained claim mapping. Here is what it looks like in a debugging session. PhotoDrop.Api was run with one line flipped to the default:
+
+```csharp
+options.MapInboundClaims = true;
+```
+
+Nothing returned 401. Instead:
+
+| Request | Normal result | With mapping on |
+| --- | --- | --- |
+| Asha `/me` | `"sub":"user-1042"`, `"role":"member"` | `"sub":null`, `"role":null` |
+| Asha `GET /albums` | `a-1` | `[]`, an empty list |
+| Priya `/admin/albums` | 200 | 403 |
+
+The handler renamed `sub` and `role` to long URI claim types, so every lookup by the short name found nothing. Asha silently saw no albums, and the administrator was refused even though `RoleClaimType` was set to `role`, because the claim was no longer called `role`. The symptom is "authenticated but behaves as if the user has nothing", and the cause is never in the token. Log the claim types in `OnTokenValidated` once and the renaming is obvious.
+
+### Clocks
+
+Lifetime checks compare the token's `exp` and `nbf` with the API server's clock, allowing `ClockSkew` either way (one minute in PhotoDrop.Api, five by default). If the issuer's clock runs ahead of the API's by more than that, fresh tokens fail with IDX10222, "not yet valid". If the API's clock runs ahead, tokens expire early with IDX10223.
+
+The tell-tale sign is that failures depend on **which server** handled the request, or appear right after a token is issued and then vanish. Windows can show how far a machine's clock is from a time server with a built-in tool:
+
+```powershell
+w32tm /stripchart /computer:time.windows.com /dataonly /samples:2
+```
+
+```text
+Tracking time.windows.com [168.61.215.74:123].
+Collecting 2 samples.
+The current time is 2026-12-10 1:28:27 PM.
+13:28:27, +00.0833132s
+13:28:29, +00.0834994s
+```
+
+Eighty milliseconds off is fine. Several minutes off means the machine is not synchronising time, which is a server fix, not a token fix. Raising `ClockSkew` to hide it also lets expired tokens live longer for everyone.
+
+Note one more clock trap in the table from Step 1: the expiry message shows times like `'12/10/2026 19:13:20'`. Those are **UTC**, formatted with the server's culture. Compare them with UTC, not your local time, before deciding a token is or is not expired.
+
+## Triage: a 401 or 403, step by step
+
+Put the steps together and most token problems take minutes rather than hours:
+
+| # | Look at | If you see | Then |
+| --- | --- | --- | --- |
+| 1 | Status code | 403 | The token is valid. Check scopes, roles and ownership, not the token. A new token will not help |
+| 2 | `WWW-Authenticate` | bare `Bearer` | No token reached the handler. Check the header name, the `Bearer` scheme, proxies, redirects |
+| 3 | `WWW-Authenticate` | `invalid_token` with a description | Read the description; map it to a check in Part 6 |
+| 4 | The token on jwt.ms | `aud`, `iss`, `exp`, `typ`, `kid` | Compare each with the API's settings and the discovery document, character for character |
+| 5 | API log with the events | `Token rejected:` line | Read the exception type and IDX code; use the table in Step 4 |
+| 6 | IDX code | IDX10204, IDX20803 or a misleading issuer message | Check that the API can reach its authority |
+| 7 | Development only | `(null)`, hidden PII, no description | Switch on `ShowPII` and the scrubbing switch locally to see values |
+| 8 | A 200 with wrong behaviour | Null `sub`, empty lists, admins refused | Check `MapInboundClaims`, `NameClaimType`, `RoleClaimType` |
+| 9 | Failures by server or by minute | IDX10222 or IDX10223 | Check clocks with `w32tm` before touching `ClockSkew` |
+
+Edge DevTools helps with steps 1 to 3 when the client is a browser: in the **Network** tab, select the failing request and look at **Headers** for the status, the `WWW-Authenticate` response header and the `Authorization` request header. If the request header is missing there, the problem is in the client code, not the API.
+
+## Common questions
+
+**Should `IncludeErrorDetails` be turned off in production?**
+It is a trade-off. The descriptions help legitimate client developers fix their calls, and they reveal no secrets by default because values are scrubbed. They do tell an attacker exactly which check a forged token failed. Many APIs leave them on for internal callers and off for public ones. The decision matters less than having the events in Step 2 log the full reason on the server either way.
+
+**Why does jwt.ms say the token is fine when the API says it is invalid?**
+jwt.ms decodes a token; it does not validate it against your API. It does not know your audience, issuer, allowed algorithms or the current keys, and it does not check the signature against your issuer. Use it to read claims, then compare them with the API's settings yourself.
+
+**The token works in Postman or the `.http` file but not from the app. Why?**
+Compare the actual requests. Usually the app sends a different token (an ID token, or a token for another API), sends it without the `Bearer ` prefix, or loses the header on a redirect or through a proxy. The `OnMessageReceived` log line shows what arrived.
+
+**Is it safe to log the token's claims?**
+Log the few claims you need to identify the call, such as `sub`, the client id and the scope, and only where your logging rules allow user identifiers. Never log the whole token or the `Authorization` header: anyone who reads the log could replay it until it expires.
+
+**Why do some IDX messages say PII is hidden?**
+Because `ShowPII` is off, which is the correct production setting. Turn it on locally to see the values, as in Step 3, and leave it off everywhere else.
+
+**What is the difference between IDX10503, IDX10511 and IDX10517?**
+All three mean the signature could not be verified. IDX10511 says keys were tried and none verified it, which points to a changed token or a key from another issuer. IDX10517 says the token had no `kid` and no key matched. IDX10503 appears when the token's `kid` names a key the handler does not have. In every case, compare the token's `kid` and `alg` with the issuer's JWKS.
+
+**After a key rotation, some requests fail for a few minutes. Is that a bug?**
+It is the behaviour Part 11 demonstrated: an API that meets an unknown `kid` refreshes its keys at most once every five minutes. The fix is on the issuer side: publish the next key well before signing with it.
+
+**How are tokens from Microsoft Entra debugged, rather than tokens from your own issuer?**
+Exactly the same way. The events and the IdentityModel logging are identical, and the most common Entra causes show up as IDX10214 (a token for another API, or client ID versus application ID URI) and IDX10205 (v1 versus v2 issuer, or the wrong tenant). [Customer identity Part 6](/notes/customer-identity/checking-the-token-in-your-api) lists the Entra-specific settings.
+
+## Further reading
+
+- [JwtBearerEvents class](https://learn.microsoft.com/en-us/dotnet/api/microsoft.aspnetcore.authentication.jwtbearer.jwtbearerevents) (Microsoft Learn)
+- [JwtBearerOptions class](https://learn.microsoft.com/en-us/dotnet/api/microsoft.aspnetcore.authentication.jwtbearer.jwtbeareroptions) (Microsoft Learn): `IncludeErrorDetails`, `MapInboundClaims`, `Events`
+- [Configure JWT bearer authentication in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/configure-jwt-bearer-authentication) (Microsoft Learn)
+- [Logging in .NET and ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/logging) (Microsoft Learn)
+- [PII in Microsoft.IdentityModel logs](https://github.com/AzureAD/azure-activedirectory-identitymodel-extensions-for-dotnet/wiki/PII) (IdentityModel wiki)
+- [App context switches in IdentityModel](https://github.com/AzureAD/azure-activedirectory-identitymodel-extensions-for-dotnet/wiki/App-Context-Switches-in-IdentityModel) (IdentityModel wiki): `DoNotScrubExceptions`
+- [RFC 6750: Bearer Token Usage](https://datatracker.ietf.org/doc/html/rfc6750), section 3: the `WWW-Authenticate` response and its error codes
+- [WWW-Authenticate header](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/WWW-Authenticate) (MDN)
+- [Inspect network activity](https://learn.microsoft.com/en-us/microsoft-edge/devtools/network/) (Microsoft Edge DevTools)

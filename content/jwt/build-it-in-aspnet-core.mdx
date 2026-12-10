@@ -1,0 +1,675 @@
+---
+title: "Build it in ASP.NET Core"
+date: 2026-12-10
+status: written
+minutes: 23
+order: 11
+lead: "Ten parts of theory become two small programs: PhotoDrop.Issuer, which signs in a user and issues RS256 access tokens with a discovery document and a key set, and PhotoDrop.Api, which checks those tokens with AddJwtBearer and turns scopes and roles into policies. A .http file drives both, and a key rotation is run three ways to see exactly what breaks and what does not."
+---
+
+Every piece of this series has so far lived in JwtLab, a console app where each step was visible. Real systems split the work between two programs: one that **issues** tokens and one that **accepts** them. This part builds both as ASP.NET Core minimal APIs on .NET 10 and runs them against each other on your own machine:
+
+- **PhotoDrop.Issuer** at `https://localhost:7100`: checks a username and password, signs an access token with RSA, and publishes a discovery document and a JSON Web Key Set (JWKS), exactly the shapes Part 5 took apart.
+- **PhotoDrop.Api** at `https://localhost:7200`: the PhotoDrop albums API. It uses `AddJwtBearer`, the ASP.NET Core handler that runs Part 6's checks on every request, and authorization policies built from the token's `scope` and `role` claims.
+
+[Customer identity Part 6](/notes/customer-identity/checking-the-token-in-your-api) already built an API that checks Microsoft Entra tokens, and explained `MapInboundClaims`, policies, and 401 versus 403. This part does not repeat those explanations. What is new here is the other side: **your own issuer**, so that nothing is hidden, and a rotation you can break on purpose.
+
+<Callout label="Watch out">
+PhotoDrop.Issuer is a learning tool. It keeps users in code and private keys in files on disk, and it has no rate limiting, no lockout, no consent and no refresh tokens. A real sign-in server is a large, audited product. The OAuth topic explains what a real authorization server must do, and in practice you use one (Microsoft Entra, or another identity provider) rather than write one.
+</Callout>
+
+## The two programs and what flows between them
+
+<Diagram title="PhotoDrop on localhost">
+  <DiagramRow>
+    <DiagramNode title="Client" sub=".http file or PowerShell" items="POST /sign-in, GET /albums with Bearer" />
+    <DiagramArrow label="username, password" />
+    <DiagramNode title="PhotoDrop.Issuer" sub="localhost:7100" items="/sign-in, /.well-known/openid-configuration, /jwks" />
+  </DiagramRow>
+  <DiagramRow>
+    <DiagramNode title="Client" sub="holds the access token" items="Authorization: Bearer eyJ..." />
+    <DiagramArrow label="token on every call" />
+    <DiagramNode title="PhotoDrop.Api" sub="localhost:7200" items="AddJwtBearer, policies, /albums" />
+    <DiagramArrow label="fetches keys, cached" />
+    <DiagramNode title="PhotoDrop.Issuer" sub="public keys only" items="discovery, JWKS" />
+  </DiagramRow>
+</Diagram>
+
+Two things to notice before writing any code:
+
+1. The API **never talks to the issuer about a token**. It downloads the issuer's public keys once, caches them, and from then on checks every token locally. That is the stateless property from Part 1, with its cost: the API cannot know a token was revoked unless you add one of Part 9's mechanisms.
+2. The token's `aud` (audience) is `https://api.photodrop.example`, the API's public identity, not `https://localhost:7200`. The audience is a name agreed between issuer and API, not the address the API happens to listen on. That keeps the same tokens valid whether the API runs locally, in a container or behind a gateway.
+
+## Create the two projects
+
+Create both projects next to the `jwt-lab` folder. The issuer needs only the token library from Parts 6 and 10; the API needs the JWT bearer handler.
+
+```powershell
+dotnet new web -n PhotoDrop.Issuer
+dotnet add PhotoDrop.Issuer package Microsoft.IdentityModel.JsonWebTokens --version 8.25.0
+
+dotnet new web -n PhotoDrop.Api
+dotnet add PhotoDrop.Api package Microsoft.AspNetCore.Authentication.JwtBearer --version 10.0.16
+```
+
+Pin the JWT bearer package to the 10.0 line so it matches the .NET 10 runtime. Version 10.0.16 pulls in version 8.19.2 of the IdentityModel libraries, slightly older than the 8.25.0 used in JwtLab; everything in this part behaves the same on both.
+
+Build both projects once. If the build prints warning `NU1903` about `Microsoft.Bcl.Cryptography`, NuGet's audit has found a known vulnerability in a **transitive** package, one your project does not reference itself but gets through another package. When this part was written, the IdentityModel libraries pulled in version 10.0.2 of that package, which a security advisory published in December 2026 (GHSA-jhxf-6qff-p2jg) marks as vulnerable, fixed in 10.0.16. Referencing the fixed version directly overrides the transitive one:
+
+```powershell
+dotnet list PhotoDrop.Api package --vulnerable --include-transitive
+dotnet add PhotoDrop.Api package Microsoft.Bcl.Cryptography --version 10.0.16
+dotnet add PhotoDrop.Issuer package Microsoft.Bcl.Cryptography --version 10.0.16
+```
+
+The same applies to `jwt-lab`, which Part 5 already pinned. After that, `dotnet list package --vulnerable --include-transitive` reports no vulnerable packages. Treat these warnings as real: token validation code is exactly the code you want patched.
+
+`dotnet new web` picks random ports. Replace each project's `Properties/launchSettings.json` with a single HTTPS profile so the addresses match this series. The issuer's:
+
+```json
+{
+  "profiles": {
+    "https": {
+      "commandName": "Project",
+      "launchBrowser": false,
+      "applicationUrl": "https://localhost:7100",
+      "environmentVariables": { "ASPNETCORE_ENVIRONMENT": "Development" }
+    }
+  }
+}
+```
+
+The API's file is identical except for `https://localhost:7200`. If the browser or `curl.exe` complains about the certificate, run `dotnet dev-certs https --trust` once; [HTTP Part 11](/notes/http/https-from-the-outside) explained what that certificate is.
+
+## PhotoDrop.Issuer: configuration and keys
+
+The issuer has three settings that matter: its own name (the `iss` it writes), the audience it issues tokens for, and which signing keys exist. Put them in `appsettings.json`:
+
+```json
+{
+  "Issuer": "https://localhost:7100",
+  "Audience": "https://api.photodrop.example",
+  "Signing": {
+    "KeyFolder": "keys",
+    "ActiveKid": "photodrop-2026-12",
+    "PublishedKids": [ "photodrop-2026-12" ]
+  },
+  "Logging": { "LogLevel": { "Default": "Information", "Microsoft.AspNetCore": "Warning" } },
+  "AllowedHosts": "*"
+}
+```
+
+`Signing` encodes Part 5's rotation rule directly. **PublishedKids** is every key that appears in the JWKS, so verifiers can find it. **ActiveKid** is the one key that signs new tokens. Rotation is then a matter of editing these two values in the right order, which the last section does.
+
+The key ring holds the RSA key pairs. Add `KeyRing.cs`:
+
+```csharp
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using Microsoft.Extensions.Options;
+
+public sealed class SigningOptions
+{
+    public string KeyFolder { get; set; } = "keys";
+    public string ActiveKid { get; set; } = "";
+    public string[] PublishedKids { get; set; } = [];
+}
+
+// Holds the issuer's RSA key pairs. LAB ONLY: private keys sit in PEM files on disk.
+// In production they live in a key vault or HSM and never leave it.
+public sealed class KeyRing(IOptionsMonitor<SigningOptions> options)
+{
+    readonly ConcurrentDictionary<string, RSA> _keys = new();
+
+    // The key that signs new tokens. Refuse to sign with a key nobody can look up yet.
+    public (string Kid, RSA Key) Active
+    {
+        get
+        {
+            var current = options.CurrentValue;
+            if (!current.PublishedKids.Contains(current.ActiveKid))
+                throw new InvalidOperationException($"Active key '{current.ActiveKid}' is not published in the JWKS.");
+            return (current.ActiveKid, Load(current.ActiveKid));
+        }
+    }
+
+    // Every key a verifier may meet: the active one, the next one, and the previous one.
+    public IEnumerable<(string Kid, RSA Key)> Published =>
+        options.CurrentValue.PublishedKids.Select(kid => (kid, Load(kid)));
+
+    RSA Load(string kid) => _keys.GetOrAdd(kid, k =>
+    {
+        var folder = options.CurrentValue.KeyFolder;
+        Directory.CreateDirectory(folder);
+        var path = Path.Combine(folder, k + ".pem");
+        var rsa = RSA.Create(2048);
+        if (File.Exists(path)) rsa.ImportFromPem(File.ReadAllText(path));
+        else File.WriteAllText(path, rsa.ExportPkcs8PrivateKeyPem());
+        return rsa;
+    });
+}
+```
+
+Three design points, each tied to an earlier part:
+
+- **`IOptionsMonitor`, not `IOptions`.** An options monitor always returns the current configuration, and ASP.NET Core reloads `appsettings.json` when the file changes. So a rotation is an edit to a file, with no restart. Because `Active` and `Published` read `CurrentValue` on every call, the change takes effect on the next request.
+- **The guard in `Active`.** It refuses to sign with a key that is not in the JWKS. Signing with an unpublished key produces tokens that no verifier can check, which is the most common way a rotation goes wrong; this one line turns that mistake into an immediate error at the issuer instead of a wave of 401s at every API.
+- **Keys are created on first use** and saved as PKCS#8 PEM, the format from [Cryptography Part 9](/notes/cryptography/key-pairs), if no file exists yet. A key id should always name exactly one key, so instead of letting the issuer generate a second, different `photodrop-2026-12`, copy the two key pairs JwtLab created in Parts 4 and 5 (run this next to the `jwt-lab` folder):
+
+  ```powershell
+  New-Item -ItemType Directory -Force PhotoDrop.Issuer\keys | Out-Null
+  Copy-Item jwt-lab\keys\photodrop-2026-12.rsa.pem PhotoDrop.Issuer\keys\photodrop-2026-12.pem
+  Copy-Item jwt-lab\keys\photodrop-2027-03.rsa.pem PhotoDrop.Issuer\keys\photodrop-2027-03.pem
+  ```
+
+  The issuer runs with the project folder as its working directory, so it finds them there. These files are private keys: they stay out of source control, and in production they would never exist as files at all. Azure Key Vault, for example, can hold an RSA key and sign with it without ever revealing the private part.
+
+## PhotoDrop.Issuer: three endpoints
+
+Replace the issuer's `Program.cs`:
+
+```csharp
+using Microsoft.AspNetCore.Identity;
+using Microsoft.IdentityModel.JsonWebTokens;
+using Microsoft.IdentityModel.Tokens;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.Configure<SigningOptions>(builder.Configuration.GetSection("Signing"));
+builder.Services.AddSingleton<KeyRing>();
+var app = builder.Build();
+
+var issuer = app.Configuration["Issuer"]!;       // https://localhost:7100
+var audience = app.Configuration["Audience"]!;   // https://api.photodrop.example
+var handler = new JsonWebTokenHandler();
+
+// LAB ONLY: hard-coded users. Passwords are hashed the same way ASP.NET Core Identity does it.
+var hasher = new PasswordHasher<DemoUser>();
+var users = new[]
+{
+    new DemoUser("asha", "user-1042", "Asha Rahman", "member", ["albums.read", "albums.write", "photos.read", "photos.write"]),
+    new DemoUser("ben", "user-2077", "Ben Okafor", "member", ["albums.read", "photos.read"]),
+    new DemoUser("priya", "user-0007", "Priya Nair", "admin", ["albums.read", "photos.read"]),
+}.ToDictionary(u => u.Username);
+foreach (var user in users.Values)
+    user.PasswordHash = hasher.HashPassword(user, $"{user.Username}-lab-password");
+
+// 1. Discovery: where the keys are, and the exact issuer string to expect.
+app.MapGet("/.well-known/openid-configuration", () => Results.Json(new
+{
+    issuer,
+    jwks_uri = $"{issuer}/jwks",
+    id_token_signing_alg_values_supported = new[] { "RS256" },
+}));
+
+// 2. JWKS: the public half of every published key, as a JWK.
+app.MapGet("/jwks", (KeyRing keys) => Results.Json(new
+{
+    keys = keys.Published.Select(k =>
+    {
+        var p = k.Key.ExportParameters(includePrivateParameters: false);
+        return new
+        {
+            kty = "RSA", use = "sig", alg = "RS256", kid = k.Kid,
+            n = Base64UrlEncoder.Encode(p.Modulus), e = Base64UrlEncoder.Encode(p.Exponent),
+        };
+    }),
+}));
+
+// 3. Sign-in: check the password, then issue a short-lived RS256 access token.
+app.MapPost("/sign-in", (SignInRequest request, KeyRing keys) =>
+{
+    if (!users.TryGetValue(request.Username, out var user) ||
+        hasher.VerifyHashedPassword(user, user.PasswordHash, request.Password) == PasswordVerificationResult.Failed)
+        return Results.Json(new { error = "invalid_grant", error_description = "Wrong username or password." }, statusCode: 400);
+
+    var requested = request.Scope?.Split(' ', StringSplitOptions.RemoveEmptyEntries) ?? user.Scopes;
+    var granted = requested.Intersect(user.Scopes).ToArray();   // never more than the user may have
+
+    var (kid, key) = keys.Active;
+    var now = DateTime.UtcNow;
+    var token = handler.CreateToken(new SecurityTokenDescriptor
+    {
+        TokenType = "at+jwt",                   // header typ: "this is an access token"
+        Issuer = issuer,
+        Audience = audience,
+        IssuedAt = now,
+        NotBefore = now,
+        Expires = now.AddMinutes(10),
+        Claims = new Dictionary<string, object>
+        {
+            ["sub"] = user.Id,
+            ["name"] = user.Name,
+            ["role"] = user.Role,
+            ["scope"] = string.Join(' ', granted),
+            ["jti"] = Guid.NewGuid().ToString("N"),
+        },
+        SigningCredentials = new SigningCredentials(new RsaSecurityKey(key) { KeyId = kid }, SecurityAlgorithms.RsaSha256),
+    });
+
+    return Results.Ok(new { access_token = token, token_type = "Bearer", expires_in = 600, scope = string.Join(' ', granted) });
+});
+
+app.Run();
+
+record SignInRequest(string Username, string Password, string? Scope);
+
+sealed class DemoUser(string username, string id, string name, string role, string[] scopes)
+{
+    public string Username { get; } = username;
+    public string Id { get; } = id;
+    public string Name { get; } = name;
+    public string Role { get; } = role;
+    public string[] Scopes { get; } = scopes;
+    public string PasswordHash { get; set; } = "";
+}
+```
+
+The users are the series' cast: Asha (`user-1042`) may do everything with albums and photos; Ben (`user-2077`) may only read. A third user, **Priya Nair** (`user-0007`), has the role `admin` so that a role-based policy has someone to admit. The lab passwords follow one pattern, such as `asha-lab-password`, and are hashed with `PasswordHasher<TUser>`, the hasher ASP.NET Core Identity uses (PBKDF2 with a salt, the scheme from [Cryptography Part 6](/notes/cryptography/hashing-passwords)), so even the toy never compares plain passwords.
+
+Walking through the three endpoints:
+
+**Discovery.** The document has the two fields a JWT verifier needs, `issuer` and `jwks_uri`, plus the algorithm list. Part 5 showed the full document a real provider publishes; an API using `Authority` reads only these. The `issuer` value is the exact string the API will demand in `iss`, character for character, which matters in Part 12.
+
+**JWKS.** Each published key becomes a JWK with the fields Part 5 listed. `ExportParameters(includePrivateParameters: false)` returns only the modulus `n` and exponent `e`, so the private key cannot leak through this endpoint by accident. `Base64UrlEncoder` is the library's version of JwtLab's `Base64Url.Encode`.
+
+**Sign-in.** It checks the password and then builds the token with `JsonWebTokenHandler.CreateToken`, the same call Part 9 used. Every claim and header value has been met before:
+
+| Value | Set by | Why | Part |
+| --- | --- | --- | --- |
+| `typ: at+jwt` | `TokenType` | Marks an access token, so an ID token cannot be swapped in | 6, 7 |
+| `kid` | `KeyId` on the key | Lets the API pick the right key from the JWKS | 5 |
+| `iss`, `aud` | `Issuer`, `Audience` | Who made it, and which API it is for | 3 |
+| `iat`, `nbf`, `exp` | `IssuedAt`, `NotBefore`, `Expires` | A 10-minute life | 3, 9 |
+| `sub`, `name`, `role` | `Claims` | Who the user is and their role | 3 |
+| `scope` | `Claims` | What this token may do, one space-separated string | 3 |
+| `jti` | `Claims` | A unique id, for replay checks and deny lists | 7, 9 |
+
+The scope logic deserves a second look. The client may ask for scopes; the issuer grants only the **intersection** of what was asked and what the user may have, and reports the granted set back. The OAuth topic builds the full version with consent screens; the rule that a token never carries more than the user is allowed is already here.
+
+<NoteToSelf>
+It is tempting to put "the user's permissions" into the token as a long list. A token is a snapshot: everything in it stays true until it expires, even if the permission is taken away a minute after issue. Short lifetimes (Part 9) and a small, stable set of scopes and roles keep that snapshot from going stale in harmful ways.
+</NoteToSelf>
+
+## PhotoDrop.Api: checking the token
+
+The API's `appsettings.json` names the issuer and the audience it expects:
+
+```json
+{
+  "Auth": {
+    "Authority": "https://localhost:7100",
+    "Audience": "https://api.photodrop.example"
+  },
+  "Logging": { "LogLevel": { "Default": "Information", "Microsoft.AspNetCore": "Warning" } },
+  "AllowedHosts": "*"
+}
+```
+
+Replace its `Program.cs`:
+
+```csharp
+using System.Collections.Concurrent;
+using System.Security.Claims;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.IdentityModel.Tokens;
+
+var builder = WebApplication.CreateBuilder(args);
+var auth = builder.Configuration.GetSection("Auth");
+
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        options.Authority = auth["Authority"];   // discovery document and JWKS come from here
+        options.Audience = auth["Audience"];     // tokens for any other API are refused
+        options.MapInboundClaims = false;        // keep "sub", "scope", "role" as the token spells them
+
+        var tvp = options.TokenValidationParameters;
+        tvp.ValidAlgorithms = [SecurityAlgorithms.RsaSha256];   // the server decides, not the header
+        tvp.ValidTypes = ["at+jwt"];                            // only access tokens, never ID tokens
+        tvp.NameClaimType = "name";
+        tvp.RoleClaimType = "role";
+        tvp.ClockSkew = TimeSpan.FromMinutes(1);
+    });
+
+builder.Services.AddAuthorizationBuilder()
+    // Any endpoint that names no policy still needs a valid token.
+    .SetFallbackPolicy(new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build())
+    .AddPolicy("albums.read", p => p.RequireAssertion(c => HasScope(c.User, "albums.read")))
+    .AddPolicy("albums.write", p => p.RequireAssertion(c => HasScope(c.User, "albums.write")))
+    .AddPolicy("admin", p => p.RequireRole("admin"));
+
+var app = builder.Build();
+app.UseAuthentication();
+app.UseAuthorization();
+
+var albums = new ConcurrentDictionary<string, Album>(new Dictionary<string, Album>
+{
+    ["a-1"] = new("a-1", "user-1042", "Lisbon, spring"),
+    ["a-2"] = new("a-2", "user-2077", "Bikes of Lagos"),
+});
+
+app.MapGet("/me", (ClaimsPrincipal user) => new
+{
+    sub = user.FindFirstValue("sub"),
+    name = user.Identity?.Name,
+    role = user.FindFirstValue("role"),
+    scope = user.FindFirstValue("scope"),
+});
+
+app.MapGet("/albums", (ClaimsPrincipal user) =>
+        albums.Values.Where(a => a.OwnerId == user.FindFirstValue("sub")))
+    .RequireAuthorization("albums.read");
+
+app.MapPost("/albums", (NewAlbum body, ClaimsPrincipal user) =>
+    {
+        var album = new Album($"a-{albums.Count + 1}", user.FindFirstValue("sub")!, body.Title);
+        albums[album.Id] = album;
+        return Results.Created($"/albums/{album.Id}", album);
+    })
+    .RequireAuthorization("albums.write");
+
+app.MapDelete("/albums/{id}", (string id, ClaimsPrincipal user) =>
+    {
+        if (!albums.TryGetValue(id, out var album)) return Results.NotFound();
+        if (album.OwnerId != user.FindFirstValue("sub")) return Results.Forbid();   // a valid token is not ownership
+        albums.TryRemove(id, out _);
+        return Results.NoContent();
+    })
+    .RequireAuthorization("albums.write");
+
+app.MapGet("/admin/albums", () => albums.Values).RequireAuthorization("admin");
+
+app.Run();
+
+// scope is one space-separated string, so split it before comparing.
+static bool HasScope(ClaimsPrincipal user, string scope) =>
+    user.FindFirstValue("scope")?.Split(' ').Contains(scope) == true;
+
+record Album(string Id, string OwnerId, string Title);
+record NewAlbum(string Title);
+```
+
+### What AddJwtBearer does with these settings
+
+Part 6 listed the nine checks a verifier runs. Here is where each one lives in this file:
+
+| Part 6 step | Setting that drives it | Value here |
+| --- | --- | --- |
+| 1. Parse | Built in | Three Base64URL parts, valid JSON |
+| 2. Allowed algorithms | `ValidAlgorithms` | RS256 only |
+| 3. Find the key by `kid` | `Authority` | Keys from `https://localhost:7100/jwks`, cached |
+| 4. Signature | Built in | Checked with the key found |
+| 5. Issuer | `Authority` | The discovery document's `issuer` |
+| 6. Audience | `Audience` | `https://api.photodrop.example` |
+| 7. Lifetime | `ClockSkew` | `exp` and `nbf` with 1 minute of tolerance |
+| 8. Type | `ValidTypes` | `at+jwt` |
+| 9. Required claims | Built in, plus policies | `exp` required; `sub` and `scope` read by endpoints |
+
+`Authority` does a lot of work in one line. It is the URL from which the handler builds `https://localhost:7100/.well-known/openid-configuration`, downloads it, follows `jwks_uri`, and caches the keys. Part 5 opened that machinery, the `ConfigurationManager` class, and showed its refresh rules. The handler also takes the expected issuer from that document, so there is no separate `ValidIssuer` setting to get wrong.
+
+Three settings go beyond the defaults, and each closes a hole from Part 7:
+
+- **`ValidAlgorithms`** pins RS256. The library already refuses `none` and an HMAC key built from an RSA public key, but pinning means the API's rule is written down rather than inherited.
+- **`ValidTypes`** demands `at+jwt`, so an ID token from the same issuer, which has the same `iss` and a valid signature, is not accepted as an access token.
+- **`ClockSkew`** is 1 minute instead of the default 5. Part 6 explained the trade-off: enough for real clock drift between servers, short enough that an expired token is not honoured for long.
+
+`MapInboundClaims = false`, `NameClaimType` and `RoleClaimType` are the settings [Customer identity Part 6](/notes/customer-identity/checking-the-token-in-your-api) explains in full: without them the handler renames `sub` and `role` to long URI claim types and every `FindFirstValue("sub")` in this file returns null. Part 12 reproduces that failure.
+
+### Policies: scope for what a client may do, role for who the user is
+
+Authorization runs after authentication and asks a different question: this token is genuine, but may it do **this**?
+
+- **`albums.read` and `albums.write`** check the `scope` claim. A scope is what the user allowed **this client** to do. The `scope` claim is one string with spaces between values, so `HasScope` splits it; a plain `RequireClaim("scope", "albums.write")` would compare against the whole string and fail as soon as a token has two scopes.
+- **`admin`** checks the `role` claim. A role describes the **user**, whichever client they use. `RequireRole` works because `RoleClaimType` is set to `role`.
+- **The fallback policy** applies to every endpoint that does not name a policy, such as `/me`. Without it, a forgotten `RequireAuthorization` would make an endpoint public. With it, the default is closed.
+
+The `DELETE` endpoint adds a third layer that no policy can express: **ownership**. Asha's token may have `albums.write`, but that does not let her delete Ben's album. The endpoint compares the album's owner with the token's `sub` and returns `Results.Forbid()`, a 403, when they differ. Scopes and roles say what kind of action is allowed; only the resource itself knows who owns it. Missing ownership checks are among the most common API vulnerabilities, and no token setting can prevent them.
+
+## Run both and drive them with a .http file
+
+Open two terminals:
+
+```powershell
+dotnet run --project PhotoDrop.Issuer
+dotnet run --project PhotoDrop.Api
+```
+
+A `.http` file is a plain text file of HTTP requests that Visual Studio and VS Code (with the REST Client extension) can send one at a time, showing the full response. It is the Microsoft-tooling equivalent of a saved collection of `curl.exe` commands, and it lives next to the code. Save this as `photodrop.http`:
+
+```http
+@issuer = https://localhost:7100
+@api = https://localhost:7200
+
+### 1. What the issuer publishes
+GET {{issuer}}/.well-known/openid-configuration
+
+### 2. Its public keys
+GET {{issuer}}/jwks
+
+### 3. Sign in as Asha
+# @name asha
+POST {{issuer}}/sign-in
+Content-Type: application/json
+
+{ "username": "asha", "password": "asha-lab-password" }
+
+### 4. Sign in as Ben, asking for more than he may have
+# @name ben
+POST {{issuer}}/sign-in
+Content-Type: application/json
+
+{ "username": "ben", "password": "ben-lab-password", "scope": "albums.read albums.write" }
+
+### 5. Sign in as Priya (role admin)
+# @name priya
+POST {{issuer}}/sign-in
+Content-Type: application/json
+
+{ "username": "priya", "password": "priya-lab-password" }
+
+### 6. No token
+GET {{api}}/me
+
+### 7. Asha: who am I?
+GET {{api}}/me
+Authorization: Bearer {{asha.response.body.$.access_token}}
+
+### 8. Asha: list her albums
+GET {{api}}/albums
+Authorization: Bearer {{asha.response.body.$.access_token}}
+
+### 9. Asha: create an album
+POST {{api}}/albums
+Authorization: Bearer {{asha.response.body.$.access_token}}
+Content-Type: application/json
+
+{ "title": "Porto, autumn" }
+
+### 10. Ben: create an album (no albums.write)
+POST {{api}}/albums
+Authorization: Bearer {{ben.response.body.$.access_token}}
+Content-Type: application/json
+
+{ "title": "Not allowed" }
+
+### 11. Asha: delete Ben's album
+DELETE {{api}}/albums/a-2
+Authorization: Bearer {{asha.response.body.$.access_token}}
+
+### 12. Asha: admin list
+GET {{api}}/admin/albums
+Authorization: Bearer {{asha.response.body.$.access_token}}
+
+### 13. Priya: admin list
+GET {{api}}/admin/albums
+Authorization: Bearer {{priya.response.body.$.access_token}}
+```
+
+The `@issuer` and `@api` lines are **file variables**. The `# @name asha` comment names a request, and `{{asha.response.body.$.access_token}}` reads a field from that request's JSON response with a JSONPath expression, so once request 3 has run, every later request carries Asha's fresh token. No copying and pasting of tokens, which is also a good habit: tokens pasted into chat tools and tickets are tokens leaked.
+
+If you prefer the terminal, the same calls work in PowerShell:
+
+```powershell
+$body = @{ username = "asha"; password = "asha-lab-password" } | ConvertTo-Json
+$asha = Invoke-RestMethod -Method Post https://localhost:7100/sign-in -ContentType application/json -Body $body
+$headers = @{ Authorization = "Bearer $($asha.access_token)" }
+Invoke-RestMethod https://localhost:7200/me -Headers $headers
+```
+
+### What came back
+
+Request 1 returned the discovery document:
+
+```json
+{"issuer":"https://localhost:7100","jwks_uri":"https://localhost:7100/jwks","id_token_signing_alg_values_supported":["RS256"]}
+```
+
+Request 3 returned a token response with `"token_type": "Bearer"`, `"expires_in": 600` and `"scope": "albums.read albums.write photos.read photos.write"`. Pasting the token into [jwt.ms](https://jwt.ms) shows the header `{"alg":"RS256","kid":"photodrop-2026-12","typ":"at+jwt"}` and every claim from the table above. Request 4 is the interesting sign-in: Ben asked for `albums.read albums.write` and the response said `"scope": "albums.read"`. The issuer quietly dropped what he may not have, and the client can see that from the response without decoding the token.
+
+Request 7, Asha's `/me`, returned exactly the claims the token carries, with the short names intact:
+
+```json
+{"sub":"user-1042","name":"Asha Rahman","role":"member","scope":"albums.read albums.write photos.read photos.write"}
+```
+
+The full run:
+
+| # | Request | Status | Why |
+| --- | --- | --- | --- |
+| 6 | `/me`, no token | 401, `WWW-Authenticate: Bearer` | Fallback policy needs a user; no token means none |
+| 7 | Asha `/me` | 200 | Valid token, fallback policy satisfied |
+| 8 | Asha `GET /albums` | 200, only `a-1` | Has `albums.read`; the list is filtered by `sub` |
+| 9 | Asha `POST /albums` | 201 Created, `a-3` | Has `albums.write` |
+| 10 | Ben `POST /albums` | 403, no `WWW-Authenticate` | Valid token, but no `albums.write` |
+| 11 | Asha `DELETE /albums/a-2` | 403 | Has the scope, but does not own the album |
+| 12 | Asha `/admin/albums` | 403 | Role `member`, not `admin` |
+| 13 | Priya `/admin/albums` | 200 | Role `admin` |
+
+The split between 401 and 403 is the one [Customer identity Part 6](/notes/customer-identity/checking-the-token-in-your-api) described: 401 means "no valid identity, try again with a token"; 403 means "identity accepted, action refused". A client that gets a 403 should not sign in again and retry, because a fresh token will carry the same scopes and role.
+
+## Key rotation, three ways
+
+[Part 5](/notes/jwt/finding-the-key) described rotation without downtime: publish the next key, wait at least one verifier cache lifetime, switch signing, wait for old tokens to expire, retire the old key. It also opened `ConfigurationManager`, the class inside `AddJwtBearer` that caches the key set. Its relevant settings, all on `JwtBearerOptions`:
+
+| Setting | Default | What it means |
+| --- | --- | --- |
+| `AutomaticRefreshInterval` | 12 hours | How long the cached discovery document and keys are trusted before a routine refresh |
+| `RefreshInterval` | 5 minutes | The minimum time between two refreshes triggered by a failure |
+| `RefreshOnIssuerKeyNotFound` | true | When a token's `kid` is not in the cache, ask for a refresh |
+
+With the issuer and API running, edit the issuer's `appsettings.json` while it runs. Because of `IOptionsMonitor`, each edit takes effect on the next sign-in. The three experiments below were run in this order against one running API.
+
+### Mistake 1: switch to a key nobody has published
+
+Set `"ActiveKid": "photodrop-2027-03"` but leave `PublishedKids` as it is. The next sign-in returns **500**, and the issuer's log shows the `KeyRing` guard:
+
+```text
+System.InvalidOperationException: Active key 'photodrop-2027-03' is not published in the JWKS.
+```
+
+That is the guard doing its job. Without it, the issuer would happily sign tokens with a `kid` that exists nowhere in the JWKS, and every API would reject every new token.
+
+### Mistake 2: publish and switch at the same moment
+
+Now set both together:
+
+```json
+"ActiveKid": "photodrop-2027-03",
+"PublishedKids": [ "photodrop-2026-12", "photodrop-2027-03" ]
+```
+
+Sign in as Asha and call `/me` with the new token. The **first** call fails:
+
+```text
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer error="invalid_token", error_description="The signature key was not found"
+```
+
+The **next** call with the same token succeeds. The API's cached key set did not contain `photodrop-2027-03`; `RefreshOnIssuerKeyNotFound` asked the configuration manager for a refresh, and the following request used the new key set. So a single request per API instance failed. That sounds harmless, but with ten API instances it is ten failed user actions per rotation, and the next experiment shows it can be much worse.
+
+Repeat the mistake within five minutes with a third key id (publish and switch to a new `kid` again). This time **every** call with the new tokens failed with the same 401, from 13:01:08 until 13:06:34, after which they all succeeded. The refresh triggered by an unknown `kid` is rate-limited by `RefreshInterval`, five minutes by default, and the API had refreshed only moments before. Part 5 explained why that limit must exist: anyone can send a token with a made-up `kid`, and without the limit every such token would make the API fetch the key set. The price is that a careless rotation can lock out every new token for up to five minutes.
+
+### The right way: publish, wait, switch
+
+Reset the issuer to the starting state, then run the sequence from Part 5:
+
+1. **Publish only.** Add `photodrop-2027-03` to `PublishedKids`, keep `ActiveKid` on `photodrop-2026-12`. New tokens are still signed with the old key, and the JWKS now carries both.
+2. **Wait** at least one `AutomaticRefreshInterval`, so that every API instance has refreshed its cache and knows the new key.
+3. **Switch.** Set `ActiveKid` to `photodrop-2027-03`.
+4. **Wait** for the longest token lifetime plus clock skew, 11 minutes here, so tokens signed with the old key expire.
+5. **Retire.** Remove `photodrop-2026-12` from `PublishedKids`, and later delete its key file.
+
+Waiting 12 hours is impractical in a lab, so for this experiment only the API's cache lifetime was shortened with one extra line inside `AddJwtBearer`:
+
+```csharp
+options.AutomaticRefreshInterval = TimeSpan.FromMinutes(5);   // LAB ONLY: default is 12 hours
+```
+
+Five minutes is the smallest value the library accepts. With that line, `photodrop-2027-03` was published at 13:10:01. At 13:15:31, after more than five minutes, a call with an old-key token returned 200 and triggered the routine refresh in the background. Then `ActiveKid` was switched. A token signed with the new key returned **200 on its very first call**, and tokens signed with the old key kept returning 200 until they expired. No request failed.
+
+| Approach | First request with a new-key token | Worst case |
+| --- | --- | --- |
+| Switch to an unpublished key | Issuer refuses to sign (500) | Without the guard, every API rejects every new token |
+| Publish and switch together | 401, then 200 | 401 for up to `RefreshInterval` (5 minutes) per API instance |
+| Publish, wait, switch | 200 | None |
+
+Remove the lab line afterwards. In production you keep the 12-hour default and make the issuer wait, which is the issuer's job, not every API's.
+
+<Callout label="Why it matters">
+Rotation is the moment most teams discover how their token setup really works. Rehearsing it on localhost, where a failed request costs nothing, is far cheaper than discovering the five-minute lockout during a real key change. Managed identity providers such as Microsoft Entra rotate their own keys on this same publish-first schedule; your APIs only need to keep the defaults and not pin a single key.
+</Callout>
+
+## What this lab leaves out
+
+PhotoDrop.Issuer and PhotoDrop.Api show the mechanics. A production system would differ in these ways, each covered elsewhere:
+
+| Lab shortcut | Production practice | Where |
+| --- | --- | --- |
+| Users and passwords in code | A real identity provider with MFA and lockout | Passwords, MFA and Passkeys topic |
+| Password posted straight to `/sign-in` | The authorization code flow with PKCE, so apps never see passwords | OAuth topic |
+| Private keys in PEM files | Keys in Key Vault or an HSM, signing inside it | Cryptography Part 11 |
+| No refresh tokens or revocation | Refresh with rotation, a deny list or token versions | Part 9 |
+| Tokens visible to the client | Storage rules, or a backend for frontend | Part 8 |
+| Errors described in detail | Decide how much `error_description` to reveal | Part 12 |
+
+Stop both programs with Ctrl+C in each terminal when you finish.
+
+## Common questions
+
+**Why not use `ValidIssuer` and a fixed key instead of `Authority`?**
+You can: set `TokenValidationParameters.ValidIssuer` and `IssuerSigningKey` and the handler never makes a network call. The cost is that rotation becomes a deployment of every API with the new key. `Authority` lets the issuer rotate on its own schedule while APIs follow automatically, which is why it is the normal choice whenever the issuer publishes a JWKS.
+
+**Is `https://localhost:7100` a valid issuer for real tokens?**
+Only on your machine. The issuer is a name, and every API that trusts it must reach the same discovery document. In production it is a stable public HTTPS URL such as `https://login.photodrop.example`, and it never changes, because every API compares `iss` against it exactly.
+
+**Why does the audience not match the API's URL?**
+Because the audience identifies the API as a logical resource, not a network address. `https://api.photodrop.example` stays the same whether the API runs on localhost, behind a load balancer or in a second region. Microsoft Entra uses an application ID URI or the client ID in the same way.
+
+**Should every endpoint check scopes, or is the fallback policy enough?**
+The fallback policy only proves the caller has a valid token for this API. It does not stop a read-only client from deleting things. Give every endpoint the narrowest policy that matches what it does, and keep the fallback as the safety net for anything forgotten.
+
+**Why did Ben's 403 have no `WWW-Authenticate` header?**
+ASP.NET Core sends a bare 403 when a policy fails. RFC 6750 defines an `insufficient_scope` error for this case, but the handler does not write it by default. An API that wants clients to learn which scope was missing can add it in the `OnForbidden` event, which Part 12 introduces.
+
+**Can the issuer and API be the same application?**
+Yes, and small systems often do it: the app issues a token at sign-in and checks it on later requests. The two jobs stay separate in the code, and the API side should still validate exactly as shown here. Once a second API needs the tokens, a separate issuer with a published JWKS becomes the cleaner design.
+
+**Does the API call the issuer on every request?**
+No. It fetches the discovery document and key set once, then refreshes them at most every 12 hours, or sooner when a token has an unknown `kid` (at most once per 5 minutes). If the issuer goes down, the API keeps validating tokens with its cached keys. Part 12 shows what happens when the API starts while the issuer is down.
+
+**What is the `jti` for if the API never reads it?**
+Nothing yet. It is there so that a deny list (Part 9) or a replay cache (Part 7) can be added to the API without changing the issuer. Issuing it from day one costs a few bytes per token.
+
+## Further reading
+
+- [Configure JWT bearer authentication in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/configure-jwt-bearer-authentication) (Microsoft Learn)
+- [JwtBearerOptions class](https://learn.microsoft.com/en-us/dotnet/api/microsoft.aspnetcore.authentication.jwtbearer.jwtbeareroptions) (Microsoft Learn): `Authority`, `Audience`, `MapInboundClaims`, `AutomaticRefreshInterval`, `RefreshInterval`, `RefreshOnIssuerKeyNotFound`
+- [TokenValidationParameters class](https://learn.microsoft.com/en-us/dotnet/api/microsoft.identitymodel.tokens.tokenvalidationparameters) (Microsoft Learn): `ValidAlgorithms`, `ValidTypes`, `ClockSkew`
+- [ConfigurationManager class](https://learn.microsoft.com/en-us/dotnet/api/microsoft.identitymodel.protocols.configurationmanager-1) (Microsoft Learn)
+- [Policy-based authorization in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authorization/policies) (Microsoft Learn)
+- [Use .http files in Visual Studio](https://learn.microsoft.com/en-us/aspnet/core/test/http-files) (Microsoft Learn): file variables and request variables
+- [Enforce HTTPS in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/enforcing-ssl) (Microsoft Learn): the development certificate
+- [About Azure Key Vault keys](https://learn.microsoft.com/en-us/azure/key-vault/keys/about-keys) (Microsoft Learn)
+- [RFC 9068: JWT Profile for OAuth 2.0 Access Tokens](https://datatracker.ietf.org/doc/html/rfc9068): `at+jwt` and the claims an access token carries
+- [RFC 6750: Bearer Token Usage](https://datatracker.ietf.org/doc/html/rfc6750): the `WWW-Authenticate` errors

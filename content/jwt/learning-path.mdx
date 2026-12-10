@@ -1,0 +1,217 @@
+---
+title: "Learning path: JWTs from the inside out"
+date: 2026-12-10
+status: written
+minutes: 10
+order: 0
+lead: "The map of the JWT topic. It starts from the same first notes on JWTs that Cryptography Parts 14 and 15 checked, lists what those parts and MCP Part 8 already gave you, and then lays out the fourteen parts that go much deeper: the format byte by byte, every claim, every algorithm, key discovery, validation, attacks, storage, lifetimes, encryption, and a working issuer and API in ASP.NET Core."
+---
+
+Most developers meet JSON Web Tokens (JWTs) in the middle of a project, copy a few lines of configuration, and move on. Later, a token is rejected with a cryptic error, or a security review asks why the API accepts tokens meant for another service, and it becomes clear that the few lines of configuration were doing a lot of work nobody looked at.
+
+This topic looks at all of it. The aim is that, by the end, you could write a token issuer and a validator yourself, and therefore understand exactly what the libraries do for you and which settings matter.
+
+## Where this starts: the first notes, again
+
+Cryptography Part 14 began with a set of notes of the kind many developers write the first time they meet JWTs. Here they are again, because this topic picks up the questions they leave open:
+
+```text
+JWT: 3 parts (jwt.io). All 3 parts are encoded to base64, then joined using a dot.
+  Header:            algorithm, type JWT
+  Payload / Claims:  the data that gets sent, e.g. from the frontend: email, password, ...
+  Signature:         header.payload (base64) -> HMAC-SHA256 with a secret -> hash
+                     -> base64 -> header.payload.signature
+Whoever has the secret (the backend) is the only one who can tell whether it is valid.
+Don't keep sensitive info in it. If anyone changes anything, it can be detected.
+```
+
+And the second half, about how the token is used:
+
+```text
+Frontend (email, password)  -> Backend
+Backend (JWT)               -> Frontend
+Frontend decodes the payload (that's okay).
+Frontend sends other requests with the JWT.
+Backend recomputes the hash with its secret and compares.
+Mismatch -> unauthorized.
+```
+
+[Cryptography Part 14](/notes/cryptography/a-jwt-built-from-these-pieces) checked the first block line by line and corrected two things: the encoding is **Base64URL without padding**, and a password **never** goes in the payload. [Cryptography Part 15](/notes/cryptography/the-jwt-flow-and-its-limits) followed the second block through a real app and found its limits.
+
+Read with fresh eyes, the notes still leave many questions unanswered:
+
+| The notes say | The question they leave open | Answered in |
+| --- | --- | --- |
+| "3 parts" | Why three? Are there tokens with five? What else can the header say? | Part 2 |
+| "the data that gets sent" | Which claim names are standard, what does each one mean exactly, and what must never go in? | Part 3 |
+| "HMAC-SHA256 with a secret" | What are the other algorithms, and how do you choose? | Part 4 |
+| "Whoever has the secret" | With key pairs, how does a server find the right public key, and what happens when it changes? | Part 5 |
+| "Backend recomputes the hash and compares" | Is the signature the only check? In what order do the checks run? | Part 6 |
+| "If anyone changes anything, it can be detected" | Can an attacker get a forged token accepted anyway? | Part 7 |
+| "Frontend sends other requests with the JWT" | Where does the frontend keep it between requests? | Part 8 |
+| (nothing) | How does a user sign out, and how long should a token live? | Part 9 |
+| "Don't keep sensitive info in it" | What if the content really must be secret? | Part 10 |
+| (nothing) | What does all of this look like in a real ASP.NET Core issuer and API? | Parts 11 and 12 |
+
+## What you already have
+
+This topic assumes the earlier topics, and does not repeat them at length. In a few lines, here is what they gave you:
+
+- **Cryptography Part 2** ([Base64 and Base64URL](/notes/cryptography/base64-and-base64url)): how bytes become text, and why Base64URL hides nothing.
+- **Cryptography Part 7** ([HMAC](/notes/cryptography/hmac)): a hash mixed with a secret key, and why comparisons must take constant time.
+- **Cryptography Parts 9 and 10** ([key pairs](/notes/cryptography/key-pairs), [digital signatures](/notes/cryptography/digital-signatures)): RSA and ECDSA, signing with a private key and verifying with a public key.
+- **Cryptography Part 11** ([keys in real life](/notes/cryptography/keys-in-real-life)): Key Vault, rotation with overlap, key ids and JSON Web Key Sets, and a first look at Microsoft Entra's published keys.
+- **Cryptography Part 14**: an HS256 token built and verified by hand in PowerShell, then tampered with.
+- **Cryptography Part 15**: the sign-in flow, why JWTs are called stateless, why tokens cannot easily be revoked, HS256 versus RS256, a real Entra token decoded, and a first glimpse of the JWT bearer handler in ASP.NET Core.
+- **MCP Part 8** ([inside a token](/notes/mcp/inside-a-token)): an overview of token anatomy and the four checks (signature, issuer, audience, lifetime), with a forged token rejected by a real server.
+- **HTTP Parts 8 and 9** ([cookies and sessions](/notes/http/cookies-and-sessions), [proving who you are on each request](/notes/http/proving-who-you-are-on-each-request)): cookies, `HttpOnly`, `SameSite`, the `Authorization` header and bearer tokens.
+
+MCP Part 8 and Cryptography Part 15 were overviews: each idea got a paragraph. Here each idea gets a full part, with the standard behind it, the code in front of it, and the mistakes around it.
+
+## The parts
+
+**Part 0: Learning path.** This page.
+
+**Part 1: [Why tokens exist: sessions, self-contained tokens and what stateless costs](/notes/jwt/why-tokens-exist).** Server-side sessions and self-contained tokens, traced side by side through PhotoDrop. What "stateless" really costs, when a session cookie is the better choice, and the difference between opaque tokens and structured ones.
+
+**Part 2: [Anatomy of a token: three Base64URL strings and two dots](/notes/jwt/anatomy-of-a-token).** A token taken apart with no library, in PowerShell and then in C#. Base64URL as encoding, what the signature does and does not prove, every common header field, the exact compact format, and a map of the JOSE family of standards (JWS, JWE, JWK, JWA, JWT). This part also creates the **JwtLab** console app used through Part 10, and again in Part 12.
+
+**Part 3: [Claims in depth: what every field in the payload means](/notes/jwt/claims-in-depth).** Every registered claim (`iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`) and its exact rules, the NumericDate format, public and private claims, Microsoft Entra's claims as a real example, what must never go in a token, and why token size matters.
+
+**Part 4: [Signing algorithms: HS256, RS256, PS256, ES256 and EdDSA](/notes/jwt/signing-algorithms).** HS256, RS256, PS256, ES256 and EdDSA side by side: how each works, key sizes, signature sizes, speed, and how to choose. Each one except EdDSA, which .NET does not have built in, signs and verifies a token in JwtLab.
+
+**Part 5: [Finding the key: discovery documents, JWKS and rotation](/notes/jwt/finding-the-key).** Discovery documents, `jwks_uri`, every field of a JSON Web Key, exporting a .NET key as a JWK, rotating keys without downtime, and a key cache that refreshes when it meets an unknown `kid`.
+
+**Part 6: [Validating a token: every check, in order](/notes/jwt/validating-a-token).** Every check a server must make, in order, and what slips through when each one is skipped. A validator written by hand in JwtLab, then the same rules with `JsonWebTokenHandler` and `TokenValidationParameters`.
+
+**Part 7: [Classic attacks on JWTs, and the defence for each](/notes/jwt/classic-attacks).** `alg: none`, algorithm confusion, `kid` injection, header-supplied keys, weak HS256 secrets, replay and theft, and tokens reused across services. Each attack is demonstrated in JwtLab, then defended.
+
+**Part 8: [Where the client keeps the token](/notes/jwt/where-the-client-keeps-the-token).** Browser storage, memory and `HttpOnly` cookies compared, XSS and CSRF, `SameSite`, the backend-for-frontend pattern, and secure storage on mobile and desktop.
+
+**Part 9: [Lifetimes, refresh tokens and revocation](/notes/jwt/lifetimes-refresh-and-revocation).** Short access tokens and refresh tokens, rotation and reuse detection, sliding and absolute lifetimes, deny lists by `jti`, per-user token versions, and why "sign out" is hard with JWTs.
+
+**Part 10: [Encrypted tokens: JWE](/notes/jwt/encrypted-tokens-jwe).** The five-part encrypted format, key management and content encryption algorithms, nested tokens that are signed then encrypted, built by hand and then with `JsonWebTokenHandler`, and when encryption is worth it.
+
+**Part 11: [Build it in ASP.NET Core](/notes/jwt/build-it-in-aspnet-core).** Two small apps: an issuer that signs RS256 tokens and publishes a discovery document and key set, and an API that validates them with `AddJwtBearer` and enforces scope and role policies. Tested with an `.http` file, including a live key rotation.
+
+**Part 12: [Debugging a 401](/notes/jwt/debugging-a-401).** Reading `WWW-Authenticate` errors, JWT bearer events, IdentityModel logging, the common error codes, clock problems, claim mapping surprises, and a step-by-step triage table.
+
+**Part 13: [Capstone: review a flawed token setup, and the checklist](/notes/jwt/capstone-and-checklist).** One end-to-end review of a deliberately flawed token setup, the full checklist of the series, and where to go next.
+
+<Diagram title="How the parts build on each other">
+  <DiagramRow>
+    <DiagramNode title="The format" sub="Parts 1-3" items="why tokens, anatomy, claims" />
+    <DiagramArrow label="then" />
+    <DiagramNode title="Trust" sub="Parts 4-6" items="algorithms, keys, validation" />
+    <DiagramArrow label="then" />
+    <DiagramNode title="Risk" sub="Parts 7-10" items="attacks, storage, lifetimes, encryption" />
+    <DiagramArrow label="then" />
+    <DiagramNode title="Practice" sub="Parts 11-13" items="ASP.NET Core, debugging, checklist" />
+  </DiagramRow>
+</Diagram>
+
+## The running example: PhotoDrop
+
+PhotoDrop is the fictional photo-upload service used across this notebook. In this topic it has three addresses:
+
+| Address | Role |
+| --- | --- |
+| `https://photodrop.example` | The web app the user sees |
+| `https://login.photodrop.example` | The sign-in server: checks passwords, **issues** tokens |
+| `https://api.photodrop.example` | The API: **accepts** tokens and serves albums and photos |
+
+The demo user is **Asha Rahman**, user id `user-1042`, with the role `member`. Where an attack needs a second user, it is **Ben Okafor**, `user-2077`. Permissions use the scopes `albums.read`, `albums.write`, `photos.read` and `photos.write`.
+
+Two kinds of key appear:
+
+- The **demo HS256 secret** from Cryptography Part 14, `photodrop-demo-secret-change-me-0123456789abcdef`. It is published here, so it is worthless for anything real, which makes it ideal for experiments.
+- An **RSA key pair** with the key id `photodrop-2026-12`, and later a second one, `photodrop-2027-03`, for rotation demos.
+
+## The labs
+
+### JwtLab (Parts 2 to 10, and 12)
+
+A single .NET 10 console app where every experiment happens. Part 2 creates it:
+
+```powershell
+dotnet new console -n JwtLab -o jwt-lab
+cd jwt-lab
+```
+
+Each part adds one or two small files and one demo. `Program.cs` picks the demo by name, so earlier demos keep working:
+
+```powershell
+dotnet run -- anatomy     # Part 2
+dotnet run -- claims      # Part 3
+dotnet run -- sign        # Part 4
+dotnet run -- jwk         # Part 5
+dotnet run -- validate    # Part 6
+dotnet run -- attacks     # Part 7 (and brute-force)
+dotnet run -- lifetimes   # Part 9
+dotnet run -- jwe         # Part 10
+```
+
+The helpers are deliberately small and written by hand, so nothing is hidden:
+
+| File | Added in | What it holds |
+| --- | --- | --- |
+| `Base64Url.cs` | Part 2 | `Base64Url.Encode(byte[])` and `Base64Url.Decode(string)`, plus text versions |
+| `Jwt.cs` | Part 2 | `Jwt.Split(token)` and `Jwt.Create(header, payload, sign)` |
+| `Algorithms.cs`, `LabKeys.cs` | Part 4 | One class per algorithm family behind an `IJwtAlgorithm` interface, and demo keys saved in a `keys` folder |
+| `Jwk.cs` | Part 5 | JWK export and import, and a key cache |
+| `TokenValidator.cs` | Part 6 | A complete validator written by hand |
+| `LabIssuer.cs`, `WeakValidator.cs`, `StrictValidator.cs`, `Attacks.cs` | Part 7 | A stand-in issuer, a deliberately weakened validator, the two correct ones, and the attacks |
+| `Lifetimes.cs` | Part 9 | Refresh tokens, rotation, reuse detection and revocation |
+| `Jwe.cs` | Part 10 | An encrypted token built by hand and with the library |
+| `BrokenTokens.cs` | Part 12 | Deliberately broken tokens for practising diagnosis |
+
+From Part 5 on, JwtLab also uses Microsoft's token libraries (the `Microsoft.IdentityModel.*` NuGet packages, starting with `Microsoft.IdentityModel.Protocols.OpenIdConnect`), so that every hand-written step can be compared with what production code uses.
+
+### PhotoDrop.Issuer and PhotoDrop.Api (Part 11)
+
+Two ASP.NET Core minimal APIs that run side by side: the issuer at `https://localhost:7100` and the API at `https://localhost:7200`. Part 11 builds both and drives them with an `.http` file.
+
+## Tools used across the topic
+
+| Tool | What it is | Used for |
+| --- | --- | --- |
+| **PowerShell** | The Windows shell, which can call any .NET class | Quick decoding and experiments; every snippet runs in Windows PowerShell 5.1 unless a part says otherwise |
+| **`dotnet` CLI** | The .NET SDK command line | Creating and running JwtLab and the Part 11 apps |
+| **jwt.ms** | Microsoft's token decoder, which runs in the browser | Reading real Entra tokens, with explanations of each claim |
+| **CyberChef** | A browser tool for chaining encode, decode and crypto steps | Seeing Base64URL decoding and JWT decoding step by step |
+| **Edge DevTools** | The browser's built-in tools (F12) | Watching tokens travel in the Network tool, and where they are stored |
+| **`.http` files** | Plain-text HTTP requests that VS Code and Visual Studio can send | Calling the Part 11 API with and without tokens |
+| **`curl.exe`** | The command-line HTTP client that ships with Windows | Raw requests, showing every header |
+
+<Callout label="Watch out">Paste only demo tokens into websites. A real access token works as a password until it expires. Decode real tokens locally, with the PowerShell helpers or JwtLab.</Callout>
+
+## Where this leads
+
+Every part of this topic is about a token once it exists: its format, its signature, its checks. It does not cover how a third-party app such as PrintShop obtains a token for Asha's albums without ever seeing her password, or what an ID token is. That is the **OAuth 2.0 and OpenID Connect** topic ([learning path](/notes/oauth/learning-path)), which builds directly on this one. After it, **OAuth for MCP Servers** applies both to AI assistants calling tools.
+
+## Common questions
+
+**Is the Cryptography topic needed first?**
+Parts 2, 7, 9, 10, 11, 14 and 15 of it at least. This topic uses Base64URL, HMAC, RSA and ECDSA signatures, key ids and key sets without re-explaining them, and links back where each one first appears.
+
+**Why build a validator by hand if a library does it?**
+Because a library's settings only make sense once you know what each check is for. The hand-written validator in Part 6 is about a hundred lines; after writing it, every property of `TokenValidationParameters` has an obvious meaning, and every error message points at a step you have written yourself. Production code should still use the library.
+
+**Is this topic about Microsoft Entra?**
+No, it is about JWTs in general. Entra appears as a real-world example because it is a widely used issuer whose tokens and keys you can inspect for free. The Azure Identity and Customer Identity topics cover Entra setup itself.
+
+**Which .NET version is used?**
+.NET 10 for all C# code. Most of it also works on .NET 8 and 9; where an API is newer, the part says so.
+
+**Is it possible to skip straight to Part 11 and build the apps?**
+It is, and the apps will work, but Parts 2 to 6 are what let you change them safely. Part 11 assumes you know why each line of configuration is there.
+
+**Where does OAuth fit in?**
+OAuth is how a client obtains a token; this topic is about the token itself. The two meet at the access token: OAuth issues it, and an API validates it exactly as Part 6 describes.
+
+## Further reading
+
+- [RFC 7519: JSON Web Token (JWT)](https://datatracker.ietf.org/doc/html/rfc7519)
+- [RFC 8725: JSON Web Token Best Current Practices](https://datatracker.ietf.org/doc/html/rfc8725)
+- [Access tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens) (Microsoft Learn)
+- [Configure JWT bearer authentication in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/configure-jwt-bearer-authentication) (Microsoft Learn)

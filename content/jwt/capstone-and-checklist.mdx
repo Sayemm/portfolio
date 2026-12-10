@@ -1,0 +1,314 @@
+---
+title: "Capstone: review a flawed token setup, and the checklist"
+date: 2026-12-10
+status: written
+minutes: 17
+order: 13
+lead: "One exercise pulls the whole series together: a token setup that works in every demo and is broken in more than a dozen ways. Review it yourself first, then compare with the answer key, which ties each flaw to the part that explains it. The part ends with the full checklist of the series and where the learning continues."
+---
+
+Twelve parts have taken a JWT from three Base64URL strings to a working issuer and API. The best test of all that is not building something new but **reviewing** something that already exists, because that is what most developers actually do with tokens: inherit a setup, extend it, and decide whether to trust it.
+
+This part gives you one such setup. Every request in its demo works: users sign in, albums load, the admin page opens for admins. It is also broken in more than a dozen ways, some obvious, some subtle, and a few that only show up on a bad day. Review it with the series in mind, write down every problem you find, and only then read the answer key.
+
+## The scenario
+
+PhotoDrop has hired a contractor to rebuild its sign-in server and albums API quickly. You are asked to review the result before it goes live. You are given four things: a token the new issuer produces, the API's `Program.cs`, a short description of the web app, and the operations runbook for key rotation.
+
+### Exhibit A: a token from the new issuer
+
+Decoded on [jwt.ms](https://jwt.ms), a token issued to Asha at sign-in has this header and payload:
+
+```json
+{ "alg": "RS256", "kid": "photodrop-2026-12", "typ": "JWT" }
+```
+
+```json
+{
+  "iss": "https://login.photodrop.example",
+  "sub": "user-1042",
+  "name": "Asha Rahman",
+  "email": "asha.rahman@photodrop.example",
+  "date_of_birth": "1990-04-12",
+  "isAdmin": "false",
+  "scope": "albums.read albums.write photos.read photos.write",
+  "iat": 1796930909,
+  "exp": 1799522909
+}
+```
+
+The contractor's notes say: "Tokens last 30 days so users are not annoyed by sign-ins. No refresh tokens needed."
+
+### Exhibit B: the API's Program.cs
+
+```csharp
+using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Tokens;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        options.Authority = "https://login.photodrop.example";
+        options.RequireHttpsMetadata = false;
+        options.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateAudience = false,
+            ClockSkew = TimeSpan.FromHours(1),
+            RequireExpirationTime = false,
+            IssuerSigningKeyResolver = (token, securityToken, kid, parameters) =>
+            [
+                new RsaSecurityKey(LoadPublicKey(Path.Combine("keys", kid + ".pem"))),
+                new SymmetricSecurityKey(Encoding.UTF8.GetBytes("photodrop-demo-secret-change-me-0123456789abcdef")),
+            ],
+        };
+        options.Events = new JwtBearerEvents
+        {
+            OnAuthenticationFailed = context =>
+            {
+                Console.WriteLine($"Bad token: {context.Request.Headers.Authorization}");
+                return Task.CompletedTask;
+            },
+        };
+    });
+builder.Services.AddAuthorization();
+
+var app = builder.Build();
+app.UseAuthentication();
+app.UseAuthorization();
+
+app.MapGet("/albums", (ClaimsPrincipal user) => Albums.OwnedBy(user.FindFirstValue("sub")))
+    .RequireAuthorization();
+
+app.MapDelete("/albums/{id}", (string id) => Albums.Delete(id))
+    .RequireAuthorization();
+
+app.MapGet("/admin/albums", (ClaimsPrincipal user) =>
+    user.FindFirstValue("isAdmin") == "true" ? Results.Ok(Albums.All()) : Results.Forbid())
+    .RequireAuthorization();
+
+// Image tags cannot send headers, so the web app puts the token in the URL instead.
+app.MapGet("/photos/{id}/download", (string id, string access_token) => Photos.Download(id));
+
+app.Run();
+
+static RSA LoadPublicKey(string path)
+{
+    var rsa = RSA.Create();
+    rsa.ImportFromPem(File.ReadAllText(path));
+    return rsa;
+}
+```
+
+`Albums` and `Photos` are small in-memory stores, not shown. The file compiles and runs on .NET 10 with `Microsoft.AspNetCore.Authentication.JwtBearer` 10.0.16.
+
+### Exhibit C: the web app
+
+The contractor describes the single-page web app at `https://photodrop.example` like this:
+
+- After sign-in, the access token is saved in `localStorage` so it survives a page reload.
+- Photos are shown with image tags whose address is `https://api.photodrop.example/photos/p-17/download?access_token=` followed by the token.
+- "Sign out" removes the token from `localStorage` and returns to the home page.
+- The app pulls in an analytics script and a chat widget from two other companies' servers.
+
+### Exhibit D: the rotation runbook
+
+> To rotate the signing key: generate the new key pair, copy the public key into the API's `keys` folder, and deploy the issuer configured to sign with the new key. Delete the old key file from both the issuer and the API in the same release, to keep things tidy.
+
+<Callout label="Tip">
+Before reading on, write your findings down. For each, note what an attacker or an unlucky user could do, and which part of the series it comes from. Aim for at least twelve. The answer key below has more than twenty, grouped by exhibit.
+</Callout>
+
+## Answer key: the token (Exhibit A)
+
+| # | Flaw | What can go wrong | Fix | Part |
+| --- | --- | --- | --- | --- |
+| A1 | No `aud` claim | The token is accepted by **any** API that trusts this issuer. A token Asha gave to a small, less careful service can be replayed against the albums API | Issue one audience per API, `https://api.photodrop.example` here, and require it | 3, 7 |
+| A2 | `typ` is `JWT`, not `at+jwt` | An API cannot tell an access token from an ID token or any other JWT the issuer signs | Set `TokenType = "at+jwt"` at the issuer and `ValidTypes` at the API | 6, 7 |
+| A3 | `email` and `date_of_birth` in the payload | Anyone who sees the token can read them: the browser, every script on the page, logs, proxies. Base64URL is encoding, not encryption | Keep personal data out of access tokens; the API can look it up by `sub` | 2, 3 |
+| A4 | `isAdmin` as a string flag | A custom claim with an unclear meaning, compared as text, and a permission frozen into a 30-day token | Use a standard `role` claim and policies, with short lifetimes | 3, 11 |
+| A5 | Thirty-day lifetime (`exp` minus `iat` is 2,592,000 seconds) | A stolen token works for a month. Removing a user's access takes a month to bite | Minutes, not days: 5 to 60 minutes, with refresh tokens for long sessions | 9 |
+| A6 | No refresh tokens | The long lifetime exists only to avoid re-sign-in, which refresh tokens solve properly | Short access tokens plus rotating refresh tokens with reuse detection | 9 |
+| A7 | No `jti` | No way to add a replay cache or deny a single token later | Issue a unique `jti` in every token | 7, 9 |
+
+Two points are worth stressing. **A3 is not fixed by encryption** in this design. Part 10 showed JWE hides claims from the client, but the right fix here is simpler: the albums API does not need a date of birth to list albums, so it should not be in the token at all. And **A1 is the most dangerous flaw in the token**, because it turns every service that accepts PhotoDrop tokens into a place where stolen tokens can be used.
+
+## Answer key: the API (Exhibit B)
+
+| # | Flaw | What can go wrong | Fix | Part |
+| --- | --- | --- | --- | --- |
+| B1 | `ValidateAudience = false` | Together with A1, any token from the issuer is accepted, whatever API it was meant for | Set `Audience` and leave audience validation on | 6, 7 |
+| B2 | `RequireHttpsMetadata = false` | The discovery document and keys may be fetched over plain HTTP; anyone on the network path could substitute their own keys | Leave it at its default, true. Only a local lab ever needs it off | 5 |
+| B3 | The resolver returns an HMAC key built from a hard-coded secret, next to the RSA key | Anyone who knows the demo secret, which has been published, can sign tokens with HS256 that this API accepts. No `ValidAlgorithms` stops it | Remove the symmetric key; pin `ValidAlgorithms` to RS256 | 4, 7 |
+| B4 | The `kid` from the token is used as part of a file path | `kid` is attacker-controlled. Path traversal can point it at any `.pem` file the process can read | Never build paths, queries or URLs from `kid`; look it up in a set of trusted keys | 7 |
+| B5 | A custom resolver replaces `Authority`'s key handling | The JWKS is never used, so rotation needs a file copy to every API, and the cache and refresh rules from Part 5 are gone | Delete the resolver; let `Authority` supply keys | 5, 11 |
+| B6 | `RequireExpirationTime = false` | A token without `exp` is accepted and never expires | Leave it at its default, true | 6 |
+| B7 | `ClockSkew` of one hour | Expired tokens work for an extra hour; a 5-minute token effectively lives 65 minutes | A few minutes at most; fix clocks rather than raising skew | 6, 12 |
+| B8 | No `ValidTypes` and no `ValidAlgorithms` | Nothing rejects an ID token or any other JWT the issuer signs, and the allowed algorithms are whatever keys the resolver returns | Set `ValidTypes` to `at+jwt` and `ValidAlgorithms` to the one algorithm the issuer uses | 6, 11 |
+| B9 | `OnAuthenticationFailed` prints the `Authorization` header | Every rejected token, including expired but otherwise genuine ones, ends up in the logs in full | Log the exception type, IDX code and token length; never the token | 12 |
+| B10 | `FindFirstValue("sub")` with `MapInboundClaims` left at its default | The handler renames `sub`, so the lookup returns null and the albums list is empty for everyone | `MapInboundClaims = false`, and set `NameClaimType` and `RoleClaimType` | 12 |
+| B11 | No scope checks anywhere | A client that was only granted `albums.read` can delete albums | A policy per action: `albums.read`, `albums.write` | 11 |
+| B12 | `DELETE` has no ownership check | Any signed-in user can delete any album by id | Compare the album's owner with `sub`; return 403 when they differ | 11 |
+| B13 | Admin check on a custom string claim inside the endpoint | Easy to forget on the next admin endpoint; meaning tied to one claim's spelling | A role-based `admin` policy | 11 |
+| B14 | `/photos/{id}/download` has no authorization at all | The `access_token` parameter is read and ignored: the endpoint is public. Anyone can download any photo by guessing ids | Require authorization, and use a fallback policy so forgotten endpoints are closed by default | 11 |
+
+B3 and B4 together are the worst combination in the whole exercise. B3 alone lets anyone forge tokens with a published secret. B4 alone may let an attacker choose which key file is used. Neither is visible in a normal demo, where every token is genuine.
+
+B14 is a good example of a flaw that looks like a client problem. The comment explains why the token is in the URL, and a reader nods along. But the endpoint never checks it, so the URL token is both a leak (Exhibit C) and useless.
+
+<NoteToSelf>
+Many of these flaws are not wrong settings but **removed defaults**. The library's defaults validate the audience, require HTTPS metadata, require an expiry and use a five-minute skew. Part 6's section on how validation gets switched off by accident applies directly: when reviewing, search for `= false`, for custom resolvers and for hard-coded keys first.
+</NoteToSelf>
+
+## Answer key: the web app (Exhibit C)
+
+| # | Flaw | What can go wrong | Fix | Part |
+| --- | --- | --- | --- | --- |
+| C1 | Token in `localStorage` | Any script running on the page, including the two third-party scripts and any injected by XSS, can read it and send it elsewhere | A backend for frontend with an HttpOnly cookie, or at least memory storage with short tokens | 8 |
+| C2 | Third-party scripts on the same page as the token | Each one runs with full access to the page; a compromise of either company is a compromise of every PhotoDrop token | Fewer scripts, Content Security Policy, and tokens out of JavaScript's reach | 8 |
+| C3 | Token in the image URL | URLs end up in browser history, server and proxy logs, and `Referer` headers. A month-long token in a log is a month-long key | Never put tokens in URLs. Use cookies via a backend for frontend, or short-lived signed URLs for single files | 8 |
+| C4 | Sign-out only deletes the local copy | The token keeps working for up to 30 days wherever else it was copied: logs, a stolen device, an XSS attacker | Short lifetimes, revoke refresh tokens on sign-out, and a deny list or token version for high-value cases | 9 |
+
+## Answer key: the runbook (Exhibit D)
+
+| # | Flaw | What can go wrong | Fix | Part |
+| --- | --- | --- | --- | --- |
+| D1 | New key used for signing in the same release that introduces it | Any API instance not yet updated rejects every new token | Publish first, wait at least one verifier cache lifetime, then switch | 5, 11 |
+| D2 | Old key deleted at the same time | Every token signed in the last 30 days stops working at once, signing out every user | Keep the old public key published until the longest token lifetime has passed | 5, 11 |
+| D3 | Public keys copied by hand into each API | Rotation depends on every API's deployment; one forgotten service breaks | Publish a JWKS and let APIs use `Authority` | 5 |
+| D4 | No mention of where the private key lives | Probably a file on the issuer's disk, copied around by people | Keep signing keys in a key vault or HSM; sign inside it | 11 |
+
+Part 11's rotation experiment showed D1 in action: publishing and switching together produced 401s, for up to five minutes per API instance when the refresh limit had just been used.
+
+## How a fixed version looks
+
+Every fix above has already been built in this series. The API side is PhotoDrop.Api from Part 11, with the events from Part 12. The issuer side is PhotoDrop.Issuer from Part 11, with a 10-minute lifetime, `at+jwt`, an audience, a `jti` and a role claim. The client side is the backend for frontend from Part 8, which keeps tokens on the server and gives the browser only an HttpOnly, `__Host-` prefixed, `SameSite=Strict` cookie. Refresh, rotation and revocation are Part 9's token service. Rather than repeat that code, the checklist below collects the rules each part established.
+
+## The checklist
+
+Use this list when you build, review or inherit a JWT setup. Each line points to the part that explains it.
+
+### Issuing tokens
+
+- [ ] Sign with an asymmetric algorithm (RS256, PS256 or ES256) when more than one service verifies tokens (Part 4)
+- [ ] Keep signing keys in a key vault or HSM; never in source control or configuration files (Part 11)
+- [ ] Put a `kid` in every header and publish every verifying key in a JWKS behind a discovery document (Part 5)
+- [ ] Set `iss`, `sub`, `aud`, `iat`, `exp` and `jti` in every access token (Part 3)
+- [ ] Set `typ` to `at+jwt` on access tokens (Parts 6, 7)
+- [ ] Give each API its own audience; never issue one token for every service (Parts 3, 7)
+- [ ] Grant only scopes that were requested and that the user may have (Part 11)
+- [ ] Keep personal and secret data out of tokens; use JWE only when a client truly must not read claims (Parts 3, 10)
+- [ ] Keep access tokens short-lived, minutes rather than hours (Part 9)
+
+### Validating tokens
+
+- [ ] Use a maintained library (`AddJwtBearer`, `JsonWebTokenHandler`), not hand-written validation, in production (Part 6)
+- [ ] Pin allowed algorithms on the server; never trust the header's `alg` (Parts 6, 7)
+- [ ] Get keys from the issuer's JWKS via `Authority`; never from the token's `jku`, `x5u`, `jwk` or a path built from `kid` (Parts 5, 7)
+- [ ] Require HTTPS for metadata (Part 5)
+- [ ] Validate issuer, audience, lifetime and type; search for `= false` in validation settings (Part 6)
+- [ ] Keep `ClockSkew` small, and fix clocks rather than widen it (Parts 6, 12)
+- [ ] Require `exp` (Part 6)
+- [ ] Decide on `TryAllIssuerSigningKeys` deliberately (Part 6)
+- [ ] Set `MapInboundClaims = false` and the name and role claim types (Parts 11, 12)
+- [ ] Consider a replay cache for high-value operations (Part 7)
+
+### Authorizing requests
+
+- [ ] Use a fallback policy so endpoints without a policy still require a valid token (Part 11)
+- [ ] Check scopes per action, splitting the `scope` claim before comparing (Part 11)
+- [ ] Check roles with policies, not ad hoc claim comparisons in endpoints (Part 11)
+- [ ] Check resource ownership in the endpoint; a valid token is not permission to touch everything (Part 11)
+- [ ] Return 401 for a missing or invalid token and 403 for a valid token without permission (Parts 11, 12)
+
+### Clients
+
+- [ ] Prefer a backend for frontend for browser apps; keep tokens away from JavaScript (Part 8)
+- [ ] If the browser must hold a token, keep it in memory, short-lived, with a strict Content Security Policy (Part 8)
+- [ ] Never put tokens in URLs (Part 8)
+- [ ] Use the platform's secure storage on desktop and mobile (Part 8)
+- [ ] Treat access tokens as opaque in clients; do not build logic on decoding them (Parts 8, 10)
+
+### Lifetimes and revocation
+
+- [ ] Use refresh tokens for long sessions, rotated on every use, with reuse detection (Part 9)
+- [ ] Give refresh token families an absolute lifetime (Part 9)
+- [ ] Revoke refresh tokens on sign-out and on password change (Part 9)
+- [ ] For immediate revocation, add a deny list by `jti` or a per-user token version, and accept the cost (Part 9)
+
+### Operations
+
+- [ ] Rotate keys by publishing first, waiting a cache lifetime, switching, waiting for tokens to expire, then retiring (Parts 5, 11)
+- [ ] Rehearse a rotation in a test environment, including an emergency one (Part 11)
+- [ ] Log rejected tokens with JwtBearer events: exception type, IDX code, token length, never the token (Part 12)
+- [ ] Keep `ShowPII` and exception unscrubbing for development only (Part 12)
+- [ ] Monitor 401 and 403 rates; a spike after a deployment or rotation is a signal (Part 12)
+- [ ] Keep the token libraries patched, including transitive packages (Parts 5 and 11)
+- [ ] Synchronise server clocks (Part 12)
+
+## What the series covered
+
+| Part | Question it answered |
+| --- | --- |
+| 1 | Why tokens exist, and when a session cookie is better |
+| 2 | What the three parts are, decoded by hand |
+| 3 | What each standard claim means |
+| 4 | Which signing algorithm to use |
+| 5 | How a verifier finds the right key, and how keys rotate |
+| 6 | Every validation check, in order |
+| 7 | How forged and stolen tokens get accepted, and the defences |
+| 8 | Where clients keep tokens |
+| 9 | How long tokens live, and how to end a session |
+| 10 | How to encrypt a token, and why it is rarely needed |
+| 11 | An issuer and API in ASP.NET Core |
+| 12 | How to debug a 401 |
+
+## Where the learning continues
+
+This topic has been about a token once it exists. In every lab, the token came from a password posted straight to an issuer, which no real system should do for third-party apps. The obvious next questions are:
+
+- How does a third-party app such as PrintShop get a token for Asha's albums **without ever seeing her password**?
+- How does a single-page app or a mobile app sign a user in safely, with PKCE?
+- What is an ID token, and how is it different from the access tokens built here?
+- How does an authorization server decide which scopes to put in a token, and ask the user's consent?
+
+Those are the subject of the **OAuth 2.0 and OpenID Connect** topic. Start at its [learning path](/notes/oauth/learning-path). It reuses PhotoDrop, the scopes, the `at+jwt` access tokens and the validation code from this series, and its Part 12 builds a small authorization server, ToyAuth, whose tokens are checked exactly the way this series taught.
+
+After OAuth, two topics build further:
+
+- **OAuth for MCP Servers** ([learning path](/notes/mcp-oauth/learning-path)) applies all of this to AI assistants calling tools on a user's behalf, where audience checks and the refusal to pass tokens through become critical.
+- **Passwords, MFA and Passkeys** ([learning path](/notes/passwords-mfa-passkeys/learning-path)) covers the step this series skipped every time: how the person proves who they are before any token is issued.
+
+## Common questions
+
+**Is finding fewer than twelve flaws a bad result?**
+No. The exhibits were written to hide flaws behind code that works, which is how real flaws look. Go through the checklist against the exhibits once; most people find the missing ones within minutes. The point is to build the habit of reviewing against a list instead of against "it works".
+
+**Which flaws would you fix first on a real system?**
+The ones that let someone forge or reuse tokens: the hard-coded HMAC secret and `kid` path (B3, B4), the missing audience (A1, B1) and the public download endpoint (B14). Then lifetimes and storage (A5, C1, C3). Then operational issues such as the runbook. A flaw that lets anyone mint tokens beats every other kind.
+
+**Is `localStorage` always wrong?**
+It is the weakest of the browser options, because every script on the page can read it. For a page with third-party scripts and month-long tokens it is clearly wrong. For a small internal tool with short tokens and a strict Content Security Policy, the risk may be acceptable. Part 8 compares the options in detail.
+
+**How is a setup that uses Microsoft Entra, rather than its own issuer, reviewed?**
+Exhibit A's checks move to the app registration: token lifetime policies, the audience (application ID URI), app roles and scopes. Exhibits B to D apply unchanged, because the API, the client and key handling are still yours. Entra rotates its own signing keys, so Exhibit D reduces to "do not pin a key".
+
+**Is this checklist complete?**
+For JWTs themselves, it covers everything in this series. It says nothing about how tokens are obtained (the OAuth topic), how users authenticate (the passwords and passkeys topic), or general API security such as input validation and rate limiting. Use it as one list among several.
+
+**Should a team use this checklist in code review?**
+Parts of it fit code review (validation settings, policies, logging), and parts fit design review (lifetimes, storage, rotation). Many teams turn the validation section into a test: an integration test that sends Part 12's broken tokens and asserts each one gets a 401.
+
+## Further reading
+
+- [RFC 8725: JSON Web Token Best Current Practices](https://datatracker.ietf.org/doc/html/rfc8725): the standard's own checklist
+- [RFC 9068: JWT Profile for OAuth 2.0 Access Tokens](https://datatracker.ietf.org/doc/html/rfc9068)
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://datatracker.ietf.org/doc/html/rfc9700)
+- [JSON Web Token for Java Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/JSON_Web_Token_for_Java_Cheat_Sheet.html) (OWASP): the issues apply to every language
+- [HTML5 Security Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/HTML5_Security_Cheat_Sheet.html) (OWASP): local storage
+- [Configure JWT bearer authentication in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/configure-jwt-bearer-authentication) (Microsoft Learn)
+- [TokenValidationParameters class](https://learn.microsoft.com/en-us/dotnet/api/microsoft.identitymodel.tokens.tokenvalidationparameters) (Microsoft Learn)

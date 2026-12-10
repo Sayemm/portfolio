@@ -1,0 +1,348 @@
+---
+title: "Claims in depth: what every field in the payload means"
+date: 2026-12-10
+status: written
+minutes: 16
+order: 3
+lead: "The payload of a JWT is a set of claims, and a handful of short names carry most of the security. This part goes through every registered claim and its exact rules, the NumericDate format behind every timestamp, the difference between registered, public and private claims, Microsoft Entra's claims as a real-world example, what must never go into a token, and why token size quietly matters."
+---
+
+[Part 2](/notes/jwt/anatomy-of-a-token) took a token apart and found the payload to be a JSON object. The JWT standard (RFC 7519) calls that object the **claims set**, and each of its members a **claim**: a statement the issuer makes, such as "the subject of this token is `user-1042`" or "this token expires at 08:15".
+
+[MCP Part 8](/notes/mcp/inside-a-token) gave a one-line table of the common claims. This part gives each one its full treatment: what the standard says exactly, what goes wrong in practice, and how a validator should treat it. Part 6 then turns these rules into code.
+
+## Ground rules for the claims set
+
+Before the individual claims, four rules from RFC 7519 apply to all of them:
+
+1. **The claims set is a JSON object.** Not an array, not a string.
+2. **Claim names are case-sensitive.** `exp` and `Exp` are different claims, and only `exp` means expiry.
+3. **Claim names must be unique.** A payload such as `{"sub":"user-1042","sub":"user-2077"}` is invalid. The standard says a parser must either reject it or use the **last** occurrence. .NET's `JsonDocument` returns the last one, but other parsers may return the first, so two components reading the same token could disagree about who it is for. A careful issuer never produces duplicates, and a strict validator rejects them.
+4. **Every registered claim is optional** as far as RFC 7519 is concerned. It is the **profile** built on top, such as OpenID Connect or the JWT access token profile (RFC 9068), and ultimately the **API's own validation rules**, that decide which claims are required. An API that "checks `exp` if present" accepts tokens that never expire. Part 6 requires them explicitly.
+
+## The registered claims
+
+RFC 7519 defines seven **registered claim names**. They are three letters long on purpose: tokens travel on every request, so every byte counts.
+
+| Claim | Name | Type | One-line meaning |
+| --- | --- | --- | --- |
+| `iss` | issuer | StringOrURI | Who created and signed the token |
+| `sub` | subject | StringOrURI | Who or what the token is about |
+| `aud` | audience | StringOrURI, or an array of them | Who the token is meant for |
+| `exp` | expiration time | NumericDate | On or after this moment, reject the token |
+| `nbf` | not before | NumericDate | Before this moment, reject the token |
+| `iat` | issued at | NumericDate | When the token was created |
+| `jti` | JWT ID | string | A unique id for this particular token |
+
+**StringOrURI** is the standard's term for "any string, but if it contains a colon it must be a URI". Comparisons are exact and case-sensitive, with no normalization.
+
+### iss: the issuer
+
+`iss` names the party that created and signed the token, usually as an HTTPS URL: `https://login.photodrop.example`.
+
+The rule for a validator is **exact string comparison** against the issuer it expects. No trimming, no case folding, no "starts with". That sounds pedantic until you meet real issuers:
+
+- Microsoft Entra's v1.0 tokens use `https://sts.windows.net/{tenant-id}/`, **with** a trailing slash; its v2.0 tokens use `https://login.microsoftonline.com/{tenant-id}/v2.0`. A validator configured for one rejects the other.
+- `https://login.photodrop.example` and `https://login.photodrop.example/` are different issuers as far as the comparison goes.
+
+Why check `iss` at all, if the signature was made with a trusted key? Because one key set can be trusted for several issuers (Entra publishes keys shared by every tenant), and because a key can be shared between a test and a production issuer by mistake. `iss` pins the token to the one authority the API agreed to trust. Part 5 shows that the expected issuer comes from the same discovery document as the keys.
+
+### sub: the subject
+
+`sub` identifies **who the token is about**: usually a user (`user-1042`), or, for a service calling with its own identity, the client. The standard says it must be unique **within the issuer**, or globally unique. In other words, the pair (`iss`, `sub`) is the reliable identifier. A different issuer may have its own, unrelated `user-1042`.
+
+Two practical rules follow:
+
+- **Key your own records by `sub`** (with `iss`, if you accept several issuers), never by email or display name, which change and can be reused.
+- **`sub` is not necessarily the same value everywhere.** Entra, for example, issues a **pairwise** `sub`: the same person gets a different `sub` in each application. For an identifier stable across all applications in a tenant, Entra provides `oid`, covered below.
+
+### aud: the audience
+
+`aud` says which recipients the token is for. It is either a single string or an array of strings:
+
+```json
+{ "aud": "https://api.photodrop.example" }
+```
+
+```json
+{ "aud": ["https://api.photodrop.example", "https://thumbs.photodrop.example"] }
+```
+
+The rule from RFC 7519 is direct: if the recipient does not identify itself with a value in `aud`, the token **must** be rejected. A validator therefore needs to handle both shapes: a string equal to its own identifier, or an array containing it.
+
+The audience check is what stops a token issued for one service being replayed against another, the **cross-service reuse** that MCP Part 8 described and Part 7 demonstrates. Two habits make it stronger:
+
+- **One audience per token.** An array audience means the same token works at several services, so if any one of them leaks it or misuses it, all the others are exposed. OAuth even has a standard request parameter, `resource` (RFC 8707), so that a client asks for a token for one specific API; the OAuth topics cover it.
+- **Use a stable, unambiguous identifier.** PhotoDrop uses the API's URL. Entra v2.0 access tokens use the API's **client ID**, a GUID, while v1.0 tokens may use either the client ID or the API's application ID URI, depending on how the client asked. APIs that accept both versions configure both values.
+
+### exp: expiration time
+
+`exp` is the moment from which the token must no longer be accepted. The standard's wording is exact: the current time must be **before** `exp`. At `exp` itself, the token is already expired.
+
+Clocks on different machines are never perfectly in step, so the standard allows a small **leeway**, "usually no more than a few minutes". This is the **clock skew** setting in validators; .NET's token library defaults to five minutes. Part 6 shows the effect in code.
+
+`exp` is the main defence against stolen tokens, which is why access tokens are short-lived: Entra's are randomly between 60 and 90 minutes by default, and many APIs choose 5 to 15 minutes. Part 9 discusses the trade-offs.
+
+### nbf: not before
+
+`nbf` is the moment **before** which the token must not be accepted. Most issuers set it equal to `iat`, so it only matters when a token is deliberately post-dated (rare), or when the API's clock runs behind the issuer's (common, and handled by the same leeway as `exp`).
+
+### iat: issued at
+
+`iat` records when the token was created. The standard gives it no validation rule; it is information. APIs can still put it to use:
+
+- Rejecting tokens issued **in the future** (beyond the skew), which indicates a broken issuer clock or tampering.
+- Rejecting tokens older than some maximum age, even if `exp` is far away.
+- Rejecting tokens issued before an event, such as "all tokens issued before Asha changed her password". Part 9 builds on this.
+
+<Callout label="Watch out">In Microsoft Entra access tokens, `iat` is documented as when the **authentication** for the token occurred. That is a provider-specific reading of the claim. Always check how your issuer defines each timestamp before building logic on it.</Callout>
+
+### jti: JWT ID
+
+`jti` is a unique identifier for this specific token, chosen by the issuer so that the chance of two tokens sharing one is negligible: a GUID or 16 random bytes in Base64URL. It is case-sensitive.
+
+Its uses:
+
+- **Replay detection.** For tokens meant to be used once, the recipient remembers each `jti` until the token's `exp` and refuses repeats.
+- **Deny lists.** To revoke one particular token before it expires, the API stores its `jti` (Part 9).
+- **Audit trails.** Logging the `jti` instead of the token itself ties a request to a token without leaking a usable credential into logs.
+
+Entra uses its own claim, `uti`, for the same purpose.
+
+## NumericDate: how JWTs write time
+
+`exp`, `nbf` and `iat` are **NumericDate** values: the number of seconds from 1970-01-01T00:00:00Z (the Unix epoch) to the moment in question, in UTC, ignoring leap seconds. The value is a **JSON number**, not a string, and the standard allows fractions, although almost every issuer uses whole seconds.
+
+Converting is one call in either direction. PowerShell:
+
+```powershell
+[DateTimeOffset]::FromUnixTimeSeconds(1796890500).ToString('u')
+[DateTimeOffset]::new(2026, 12, 10, 8, 15, 0, [TimeSpan]::Zero).ToUnixTimeSeconds()
+```
+
+```text
+2026-12-10 08:15:00Z
+1796890500
+```
+
+C#:
+
+```csharp
+DateTimeOffset expires = DateTimeOffset.FromUnixTimeSeconds(1796890500);
+long numericDate = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+```
+
+Three mistakes show up again and again:
+
+| Mistake | What it looks like | Effect |
+| --- | --- | --- |
+| Milliseconds instead of seconds | `"exp": 1796890500000` (13 digits) | The token expires around the year 58,900: effectively never |
+| Local time instead of UTC | A token built from `DateTime.Now` on a server in UTC+5 | Tokens expire hours early or late |
+| A string instead of a number | `"exp": "1796890500"` | Strict validators reject it; lenient ones parse it, so behaviour differs between services |
+
+The third one is not hypothetical. The local test server in [MCP Part 8](/notes/mcp/inside-a-token) wrote `"iat": "1795937295"` as a string. Many libraries cope, which is exactly how such mistakes survive until a stricter service rejects them.
+
+<NoteToSelf>"Unix time runs out in 2038." That is a limit of storing seconds in a signed 32-bit integer. NumericDate is a JSON number with no size limit, and .NET's `ToUnixTimeSeconds` returns a 64-bit `long`. The 2038 problem only appears if some component in the chain squeezes the value into 32 bits.</NoteToSelf>
+
+## Registered, public and private claims
+
+Beyond the seven registered names, RFC 7519 describes two other kinds of claim name:
+
+| Kind | What it is | Examples |
+| --- | --- | --- |
+| **Registered** | The seven names defined in RFC 7519 itself | `iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti` |
+| **Public** | Names registered in the IANA "JSON Web Token Claims" registry by other standards, **or** names chosen to be collision-resistant, such as a URL you control | `name`, `email`, `scope`, `client_id`, `roles`, `groups`, `azp`, `nonce`, `auth_time`, `act`, `cnf`; `https://photodrop.example/claims/plan` |
+| **Private** | Names that a producer and consumer simply agree on, with no registration | PhotoDrop's `role`; Entra's `tid`, `oid` and `scp` |
+
+The **IANA registry** is the official list of claim names that other specifications have defined. Before inventing a claim, it is worth checking whether one already exists: `scope` (a space-separated list of OAuth scopes), `client_id` (the OAuth client that requested the token) and `roles` are all registered, with defined meanings.
+
+Private names are fine inside one system, but they can collide. If PhotoDrop's API uses `role` to mean "PhotoDrop membership level" and a partner's token uses `role` to mean "job title", code that accepts both will confuse them. A collision-resistant name such as `https://photodrop.example/claims/role` avoids that at the cost of size; most systems accept the risk for short private names that only their own services read.
+
+## A real example: Microsoft Entra's claims
+
+Entra access tokens show how a large issuer combines registered, public and private claims. A trimmed v2.0 access token payload, with identifiers replaced:
+
+```json
+{
+  "aud": "6e74172b-be56-4843-9ff4-e66a39bb12e3",
+  "iss": "https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0",
+  "iat": 1796889600,
+  "nbf": 1796889600,
+  "exp": 1796894400,
+  "azp": "4c6b1a2e-9d8f-4b3a-8e2f-1a2b3c4d5e6f",
+  "name": "Asha Rahman",
+  "oid": "11111111-1111-1111-1111-111111111111",
+  "scp": "albums.read photos.read",
+  "sub": "AAAAAAAAAAAAAAAAAAAAAIkzqFVrSaSaFHy782bbtaQ",
+  "tid": "00000000-0000-0000-0000-000000000000",
+  "ver": "2.0"
+}
+```
+
+The claims worth knowing, from Microsoft's access token claims reference:
+
+| Claim | Meaning | How an API uses it |
+| --- | --- | --- |
+| `tid` | The tenant (organization) the user signed in to | Multi-tenant APIs scope data by tenant; combine with other claims for decisions |
+| `oid` | The user's or service principal's object id, the same in every app of that tenant | A stable key for your own records, and the id Microsoft Graph uses |
+| `sub` | A **pairwise** id: different for the same user in each app | Also safe as a key, but only within one app |
+| `scp` | Delegated scopes granted to the client, as **one space-separated string**; only in tokens for a signed-in user | Authorize per scope, for example `albums.read` |
+| `roles` | App roles, as an **array**: assigned to the user, or granted to an app calling as itself | Authorize per role; for app-only tokens it replaces `scp` |
+| `azp` | The client application's id (v2.0 tokens); v1.0 tokens use `appid` instead | Restrict which client apps may call |
+| `ver` | Token version, `"1.0"` or `"2.0"` | Decides which issuer format and metadata apply |
+
+Four lessons travel well beyond Entra:
+
+- **A string and an array that mean similar things.** `scp` is a space-separated string, and `roles` is an array. Checking `scp` for `albums.read` means splitting the string, not a substring search, otherwise `albums.readall` would match too.
+- **Delegated versus app-only tokens.** A token for a user carries `scp`; a token for an app acting as itself carries `roles` and no `scp`. An API that only checks `scp` rejects legitimate service calls; one that only checks `roles` may accept user tokens it should not. The OAuth topic covers both flows.
+- **Display claims are for display.** Microsoft's reference marks `name` and `preferred_username` as mutable and not to be used for authorization decisions.
+- **Internal claims exist.** `aio` and `rh` are documented as internal to Entra; APIs should ignore them. Issuers are entitled to put things in tokens that are not for you.
+
+For setting this up in Entra (exposing scopes, defining app roles, checking them in an API), see [Customer Identity: checking the token in your API](/notes/customer-identity/checking-the-token-in-your-api).
+
+## What never goes in a token
+
+Part 2 established that anyone holding a token can read it. That gives a simple test for every claim: **would it be harmful if this value were printed in a log file read by many people?** Because sooner or later, it will be.
+
+| Never | Why | Instead |
+| --- | --- | --- |
+| Passwords, password hashes | Readable by the holder and every log | Checked once at sign-in (Cryptography Part 14's correction) |
+| API keys, connection strings, signing secrets | A credential inside a credential leaks both | Kept on the server, in Key Vault |
+| Sensitive personal data: health, finance, government ids | Exposes it to everyone in the token's path, and may breach data protection law | Looked up by the API using `sub` |
+| More personal data than the API needs | Email, phone and address end up in logs and browser storage | An opaque user id; the API fetches details it needs |
+| Data that changes often: balances, quotas, detailed permissions | Stale for the token's whole lifetime (Part 1) | Looked up per request, or kept coarse |
+| Internal details: server names, database ids that reveal structure | Free reconnaissance for an attacker | Opaque identifiers |
+| Anything large | Sent on every request | A reference the API can resolve |
+
+<Callout label="Why it matters">A JWT is often stored in browser storage, copied into support tickets, pasted into online decoders and logged by proxies. A token that only contains an opaque user id, an issuer, an audience, a few scopes and times leaks almost nothing useful in any of those places.</Callout>
+
+## Token size, and why headers care
+
+Every claim adds bytes, Base64URL adds a third, and the result travels in the `Authorization` header of every request. Servers and proxies limit header sizes, and the limits are lower than people expect:
+
+- **Kestrel**, ASP.NET Core's web server, allows 32 KB for all request headers together by default (`KestrelServerLimits.MaxRequestHeadersTotalSize`), and rejects larger requests.
+- **Reverse proxies, load balancers and gateways** in front of the app have their own limits, often smaller, and they fail with confusing errors before the request reaches your code.
+- **Cookies** are limited to about 4 KB each, so a token stored in a cookie (Part 8) hits a wall quickly.
+
+The classic way to blow these limits is group membership. Entra solves it with an **overage** rule: when a user belongs to more than 200 groups, a JWT carries no `groups` array at all, but a pointer saying "too many groups; ask Microsoft Graph". APIs that rely on group claims must handle that case.
+
+### Hands-on: build and measure claims in JwtLab
+
+Add `ClaimsDemo.cs` to JwtLab. It builds a PhotoDrop access token with every registered claim, converts its timestamps, shows the two shapes of `aud`, and measures what happens to the size when an issuer puts 200 group ids in.
+
+```csharp
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+public static class ClaimsDemo
+{
+    static readonly byte[] Key = Encoding.UTF8.GetBytes("photodrop-demo-secret-change-me-0123456789abcdef");
+
+    static string SignHs256(object payload) =>
+        Jwt.Create("""{"alg":"HS256","typ":"JWT"}""", JsonSerializer.Serialize(payload),
+                   input => HMACSHA256.HashData(Key, input));
+
+    public static void Run()
+    {
+        var issuedAt = new DateTimeOffset(2026, 12, 10, 8, 0, 0, TimeSpan.Zero);
+
+        var payload = new Dictionary<string, object>
+        {
+            ["iss"] = "https://login.photodrop.example",
+            ["sub"] = "user-1042",
+            ["aud"] = "https://api.photodrop.example",
+            ["iat"] = issuedAt.ToUnixTimeSeconds(),
+            ["nbf"] = issuedAt.ToUnixTimeSeconds(),
+            ["exp"] = issuedAt.AddMinutes(15).ToUnixTimeSeconds(),
+            ["jti"] = "6f1c2b0e9a3d4e58b7c1d2e3f4a5b6c7",
+            ["name"] = "Asha Rahman",
+            ["role"] = "member",
+        };
+
+        string token = SignHs256(payload);
+        Console.WriteLine(Jwt.Split(token).PayloadJson);
+
+        // NumericDate: seconds since 1970-01-01T00:00:00Z, ignoring leap seconds.
+        foreach (string claim in new[] { "iat", "nbf", "exp" })
+        {
+            long seconds = (long)payload[claim];
+            Console.WriteLine($"{claim} = {seconds} = {DateTimeOffset.FromUnixTimeSeconds(seconds):u}");
+        }
+
+        // aud may be one string or an array of strings.
+        payload["aud"] = new[] { "https://api.photodrop.example", "https://thumbs.photodrop.example" };
+        Console.WriteLine(Jwt.Split(SignHs256(payload)).PayloadJson);
+        payload["aud"] = "https://api.photodrop.example";
+
+        // Size: what happens when an issuer puts every group id in the token.
+        Console.WriteLine($"Token with one role: {token.Length} characters");
+        payload["groups"] = Enumerable.Range(0, 200).Select(_ => Guid.NewGuid().ToString()).ToArray();
+        Console.WriteLine($"Token with 200 group ids: {SignHs256(payload).Length} characters");
+    }
+}
+```
+
+Add the demo to the switch in `Program.cs`:
+
+```csharp
+    case "claims": ClaimsDemo.Run(); break;       // Part 3
+```
+
+and run it:
+
+```powershell
+dotnet run -- claims
+```
+
+```text
+{"iss":"https://login.photodrop.example","sub":"user-1042","aud":"https://api.photodrop.example","iat":1796889600,"nbf":1796889600,"exp":1796890500,"jti":"6f1c2b0e9a3d4e58b7c1d2e3f4a5b6c7","name":"Asha Rahman","role":"member"}
+iat = 1796889600 = 2026-12-10 08:00:00Z
+nbf = 1796889600 = 2026-12-10 08:00:00Z
+exp = 1796890500 = 2026-12-10 08:15:00Z
+{"iss":"https://login.photodrop.example","sub":"user-1042","aud":["https://api.photodrop.example","https://thumbs.photodrop.example"],"iat":1796889600,"nbf":1796889600,"exp":1796890500,"jti":"6f1c2b0e9a3d4e58b7c1d2e3f4a5b6c7","name":"Asha Rahman","role":"member"}
+Token with one role: 383 characters
+Token with 200 group ids: 10797 characters
+```
+
+What to notice:
+
+- `JsonSerializer` writes the `long` values as JSON numbers, as NumericDate requires. A `Dictionary<string, object>` is a quick way to build a payload in a lab; Part 11 uses typed claims instead.
+- The token lives for 15 minutes: `exp` minus `iat` is 900 seconds.
+- 200 group GUIDs turn a 383-character token into a 10,797-character one, nearly 11 KB on **every** request, a third of Kestrel's default budget for all headers. Add a few large cookies and some proxy headers and requests start failing.
+
+## Common questions
+
+**Which claims must every token have?**
+RFC 7519 makes none of them mandatory. In practice an access token should always carry `iss`, `sub`, `aud`, `exp` and `iat`, and an API should reject tokens missing `iss`, `aud` or `exp`. Profiles such as RFC 9068 for access tokens and OpenID Connect for ID tokens list their own required claims.
+
+**What is the difference between `sub` and `oid` in Entra?**
+Both identify the user. `sub` is pairwise: the same person has a different `sub` in each application. `oid` is the same in every application of the tenant and matches the user's id in Microsoft Graph. Use `oid` (with `tid`) when several of your apps must agree on who a user is.
+
+**Should an API use `scope` or `scp`?**
+Whichever its issuer emits. `scope` is the registered name, used by the JWT access token profile and many authorization servers; Entra uses `scp`. Both are space-separated strings, so split them before checking.
+
+**Can `aud` be an array with several APIs in it?**
+It can, and validators must accept that shape. It is still better to issue one token per API, so a token leaked or misused by one API cannot be replayed at another.
+
+**Why is `exp` exclusive?**
+The standard says the current time must be before `exp`. A token with `exp` of 08:15:00 is invalid at 08:15:00 exactly. In practice clock skew blurs the edge by minutes, so the distinction matters only in tests, but tests should follow the rule.
+
+**Is a `jti` required to revoke a token?**
+To revoke one specific token, yes, or some other unique handle. Without it, revocation has to work at a coarser level, such as "every token for this user issued before this time", which Part 9 covers.
+
+**Can the user's email go in the token?**
+It can, and identity providers often do for convenience. Ask whether the API really needs it, remember it is readable by anyone holding the token, and never use it as the user's identifier: emails change and get reassigned. `sub` or `oid` is the identifier.
+
+**What happens with claims the API does not recognise?**
+RFC 7519 says that claims not understood by the recipient must be ignored, unless a profile says otherwise. That is what lets issuers add claims without breaking existing APIs.
+
+## Further reading
+
+- [RFC 7519: JSON Web Token (JWT)](https://datatracker.ietf.org/doc/html/rfc7519), sections 4 (claims) and 2 (NumericDate)
+- [IANA JSON Web Token Claims registry](https://www.iana.org/assignments/jwt/jwt.xhtml)
+- [RFC 9068: JWT Profile for OAuth 2.0 Access Tokens](https://datatracker.ietf.org/doc/html/rfc9068)
+- [RFC 8725: JSON Web Token Best Current Practices](https://datatracker.ietf.org/doc/html/rfc8725)
+- [Access token claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference) (Microsoft Learn)
+- [Access tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens) (Microsoft Learn), lifetimes and v1.0 versus v2.0
+- [KestrelServerLimits.MaxRequestHeadersTotalSize](https://learn.microsoft.com/en-us/dotnet/api/microsoft.aspnetcore.server.kestrel.core.kestrelserverlimits.maxrequestheaderstotalsize) (Microsoft Learn)

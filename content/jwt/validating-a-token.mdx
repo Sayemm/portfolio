@@ -1,0 +1,449 @@
+---
+title: "Validating a token: every check, in order"
+date: 2026-12-10
+status: written
+minutes: 18
+order: 6
+lead: "A signature check is one step of about ten. This part lists every check a server must make on an incoming JWT, in the order that keeps it safe, and shows what slips through when each one is skipped. It then writes a complete validator by hand in JwtLab, runs eleven good and bad tokens through it, and does the same with Microsoft's JsonWebTokenHandler and TokenValidationParameters, so every library setting maps onto a step you have written yourself."
+---
+
+The first notes on JWTs said "backend recomputes the hash with its secret and compares; mismatch, unauthorized". [Cryptography Part 15](/notes/cryptography/the-jwt-flow-and-its-limits) added expiry, and [MCP Part 8](/notes/mcp/inside-a-token) named four checks: signature, issuer, audience, lifetime. Both were overviews. In practice, a validator makes around ten decisions before it trusts a single claim, and the order of those decisions matters.
+
+Everything needed is already in place: the format and header fields from [Part 2](/notes/jwt/anatomy-of-a-token), the claim rules from [Part 3](/notes/jwt/claims-in-depth), the algorithm classes from [Part 4](/notes/jwt/signing-algorithms) and the key lookup from [Part 5](/notes/jwt/finding-the-key). This part assembles them.
+
+## The checks, in order
+
+| # | Check | Looks at | If skipped, this gets through |
+| --- | --- | --- | --- |
+| 1 | **Parse** | The raw string | Malformed input reaching code that assumes three parts and valid JSON; oversized tokens |
+| 2 | **Algorithm allowed** | Header `alg` against the server's own list | `alg: none` tokens with no signature; algorithm confusion (Part 7) |
+| 3 | **Key lookup** | Header `kid` against already trusted keys | Tokens signed with a key the attacker supplied or pointed to |
+| 4 | **Signature** | The third segment, over the received text | Any edited or invented token |
+| 5 | **Issuer** | `iss` | Genuine tokens from a different issuer that shares keys, or a test issuer |
+| 6 | **Audience** | `aud` | Genuine tokens issued for another API, replayed here |
+| 7 | **Lifetime** | `exp` and `nbf`, with clock skew | Expired or stolen-long-ago tokens; tokens not yet valid |
+| 8 | **Type** | Header `typ` | Other kinds of JWT from the same issuer, such as ID tokens, used as access tokens |
+| 9 | **Required claims** | `sub` and anything else the API depends on | Tokens that pass every check but leave the API without the facts it needs |
+
+After these, the token is **authentic**: genuine, current, from the right issuer, meant for this API, of the right kind. Only then does **authorization** start: does this caller's `scope` or `role` allow this particular request, and does the data belong to them? That is policy, not validation; Part 11 builds it in ASP.NET Core.
+
+Three principles decide the order:
+
+- **Cheap and structural first.** Parsing and the algorithm check cost nothing and reject junk before any cryptography runs.
+- **Signature before claims.** Until the signature is verified, every claim is attacker-controlled text. The validator does not even parse the payload JSON until then, which keeps a malicious payload away from the JSON parser.
+- **Everything, every time.** The order matters for safety and efficiency, but the result is only valid if **all** checks ran. A validator that returns early with "valid" after the signature check is the classic bug.
+
+## Step 1: parse
+
+The token must be exactly three Base64URL segments, with a header that decodes to a JSON object. JwtLab's `Jwt.Split` and the strict `Base64Url.Decode` from Part 2 already enforce most of this. Two extras belong here:
+
+- **A size limit.** Tokens are untrusted input, and a 10 MB "token" should be refused before anything decodes it. .NET's token library refuses anything over 250 KB by default (`MaximumTokenSizeInBytes`); a JwtLab-sized API can be far stricter.
+- **Five segments mean JWE.** An API that only accepts signed tokens should reject a five-segment token here, not try to process it.
+
+## Step 2: the algorithm is the server's decision
+
+The header's `alg` must be on a list **the server** configured: for PhotoDrop, exactly `RS256`. RFC 8725 is explicit that libraries must let the caller specify the allowed algorithms and must not use any other.
+
+If this check is skipped:
+
+- A token with `"alg": "none"` and an empty signature asks the validator to skip signature checking. A validator that obeys the header accepts a token anyone can write.
+- A token with `"alg": "HS256"` asks the validator to check an HMAC, using whatever key it finds. If that key is the issuer's RSA **public** key, which is public, an attacker can compute a valid HMAC with it. That is the **algorithm confusion** attack, demonstrated in Part 7.
+
+Part 4's design already blocks the second attack: keys are bound to algorithm objects (`RsaAlgorithm`, `HmacAlgorithm`), so an RSA key can never be used to check an HMAC. The allow-list blocks both.
+
+## Step 3: find the key among keys already trusted
+
+Using the header's `kid`, the validator looks up a key in the set it already trusts: configured, or fetched from the issuer's `jwks_uri` by the cache from Part 5. The key must also suit the algorithm: an `RS256` token needs an RSA key marked for signatures.
+
+If this check is skipped, or done carelessly:
+
+- Trusting a `jwk`, `jku` or `x5u` header lets the attacker supply the key that verifies their own token.
+- Using `kid` as a file name or a database query turns an identifier into an injection point (Part 7).
+- Treating "no key found" as "skip verification" turns every unknown `kid` into a pass.
+
+## Step 4: verify the signature
+
+The signature is checked over the **received** text of the first two segments, exactly as Part 2 described, using the key from step 3. HMAC comparisons use constant time; RSA and ECDSA use the library's verify operation.
+
+If skipped, anyone can edit a payload or invent a token. This is the check everyone remembers; the others exist because it is not enough on its own.
+
+## Step 5: issuer
+
+Now, and only now, the payload is parsed. `iss` must exactly equal the configured issuer (Part 3: no trimming, no case folding, trailing slashes count). When keys come from a discovery document, the expected issuer is the document's `issuer` value, which Part 5 required to match your configuration.
+
+If skipped: a valid signature only proves a trusted **key** signed the token. Where several issuers share keys, as Entra's tenants share a key set, any of them could produce a token your API accepts, including a tenant an attacker controls.
+
+## Step 6: audience
+
+`aud`, a string or an array, must contain this API's identifier.
+
+If skipped: a token Asha obtained for PhotoDrop's thumbnail service, `https://thumbs.photodrop.example`, works against the main API too, and so does a token that some other service received and replays. Microsoft's documentation calls accepting tokens meant for another resource an example of the **confused deputy** problem: a service with authority being tricked into using it for someone else. The OAuth for MCP Servers topic shows why this check is mandatory for MCP servers.
+
+## Step 7: lifetime, with clock skew
+
+The current time must be before `exp` and not before `nbf`, each with a small tolerance for clock differences:
+
+```text
+reject if  now  >=  exp + skew
+reject if  now  <   nbf - skew
+```
+
+A missing `exp` is a rejection, not a pass: a token without an expiry is valid forever once stolen.
+
+### Choosing the skew
+
+Clock skew exists because the issuer's clock and the API's clock disagree slightly. .NET's token library defaults to **five minutes**, which is generous: it extends every token's life by five minutes. Servers synchronized with NTP (Windows Time, or the platform's time service in Azure) are rarely more than a second or two apart, so many APIs choose one or two minutes. Setting it to zero causes sporadic failures whenever clocks drift by a second.
+
+If the lifetime check is skipped, a token stolen last year still works. If the skew is too large, short-lived tokens are not short-lived.
+
+## Step 8: type
+
+When the issuer sets `typ` (for example `at+jwt` for access tokens, RFC 9068), the API should require it. RFC 8725 calls this **explicit typing**.
+
+If skipped: an issuer that signs ID tokens, logout tokens and access tokens with the same key produces three kinds of JWT that all pass steps 1 to 7 if they share an audience. Without the type check, an API can be handed a token that was never meant as an access token. ID tokens from OpenID Connect, for instance, are meant for the client app, and their audience is the client's id; the OAuth topic shows why they must never be used to call APIs.
+
+Not every issuer sets a distinctive `typ` (many use plain `JWT`), so this check is configured per issuer: require it where the issuer provides it.
+
+## Step 9: required claims
+
+Finally, the claims the API cannot function without must be present: at least `sub`, and whatever else the API reads, such as `scope`. A token that passes every check but lacks `sub` would leave the API with no idea who is calling, and code that assumes `sub` exists may then behave in unexpected ways.
+
+## Hands-on: a validator written by hand
+
+The whole list fits in one file. Add `TokenValidator.cs` to JwtLab:
+
+```csharp
+using System.Text.Json;
+
+public sealed record ValidationRules
+{
+    public required string Issuer { get; init; }
+    public required string Audience { get; init; }
+    public required string[] AllowedAlgorithms { get; init; }
+    public required Func<string, string?, IJwtAlgorithm?> FindKey { get; init; }   // (alg, kid) -> key
+    public TimeSpan ClockSkew { get; init; } = TimeSpan.FromMinutes(2);
+    public string? RequiredType { get; init; }
+    public string[] RequiredClaims { get; init; } = ["sub"];
+    public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.UtcNow;
+}
+
+public sealed record ValidationResult(bool IsValid, string Reason, JsonElement Claims = default);
+
+public static class TokenValidator
+{
+    public static ValidationResult Validate(string token, ValidationRules rules)
+    {
+        // 1. Parse: exactly three Base64URL parts, a JSON object header.
+        if (token.Length > 16_384) return Fail("token too long");
+        JwtParts parts;
+        JsonElement header;
+        try
+        {
+            parts = Jwt.Split(token);
+            header = JsonDocument.Parse(parts.HeaderJson).RootElement;
+            if (header.ValueKind != JsonValueKind.Object) return Fail("header is not a JSON object");
+        }
+        catch (Exception e) when (e is FormatException or JsonException) { return Fail($"malformed: {e.Message}"); }
+
+        // 2. Algorithm: the server's list decides; the header only selects from it.
+        string? alg = header.TryGetProperty("alg", out JsonElement a) ? a.GetString() : null;
+        if (alg is null || !rules.AllowedAlgorithms.Contains(alg)) return Fail($"algorithm '{alg}' not allowed");
+
+        // 3. Key: look up by kid among keys this server already trusts.
+        string? kid = header.TryGetProperty("kid", out JsonElement k) ? k.GetString() : null;
+        IJwtAlgorithm? key = rules.FindKey(alg, kid);
+        if (key is null) return Fail($"no trusted {alg} key with kid '{kid}'");
+
+        // 4. Signature, over the exact text received.
+        if (!key.Verify(parts.SigningInput, parts.Signature)) return Fail("signature does not match");
+
+        // Only now is the payload worth parsing.
+        JsonElement claims;
+        try { claims = JsonDocument.Parse(parts.PayloadJson).RootElement; }
+        catch (JsonException) { return Fail("payload is not JSON"); }
+        if (claims.ValueKind != JsonValueKind.Object) return Fail("payload is not a JSON object");
+
+        // 5. Issuer: exact, case-sensitive string match.
+        if (!claims.TryGetProperty("iss", out JsonElement iss) || iss.GetString() != rules.Issuer)
+            return Fail("wrong or missing issuer");
+
+        // 6. Audience: a string, or an array that contains this API.
+        if (!claims.TryGetProperty("aud", out JsonElement aud) || !AudienceMatches(aud, rules.Audience))
+            return Fail("token is not for this audience");
+
+        // 7. Lifetime, with clock skew.
+        DateTimeOffset now = rules.Now();
+        if (!claims.TryGetProperty("exp", out JsonElement exp) || exp.ValueKind != JsonValueKind.Number)
+            return Fail("missing exp");
+        if (now >= FromNumericDate(exp) + rules.ClockSkew) return Fail($"expired at {FromNumericDate(exp):u}");
+        if (claims.TryGetProperty("nbf", out JsonElement nbf) && nbf.ValueKind == JsonValueKind.Number
+            && now < FromNumericDate(nbf) - rules.ClockSkew)
+            return Fail($"not valid before {FromNumericDate(nbf):u}");
+
+        // 8. Type: stops a different kind of JWT from the same issuer being used here.
+        if (rules.RequiredType is not null)
+        {
+            string? typ = header.TryGetProperty("typ", out JsonElement t) ? t.GetString() : null;
+            if (!string.Equals(typ, rules.RequiredType, StringComparison.OrdinalIgnoreCase))
+                return Fail($"typ '{typ}' is not '{rules.RequiredType}'");
+        }
+
+        // 9. Claims this API cannot work without.
+        foreach (string name in rules.RequiredClaims)
+            if (!claims.TryGetProperty(name, out _)) return Fail($"missing required claim '{name}'");
+
+        return new ValidationResult(true, "valid", claims);
+    }
+
+    static bool AudienceMatches(JsonElement aud, string expected) => aud.ValueKind switch
+    {
+        JsonValueKind.String => aud.GetString() == expected,
+        JsonValueKind.Array => aud.EnumerateArray().Any(a => a.ValueKind == JsonValueKind.String && a.GetString() == expected),
+        _ => false,
+    };
+
+    static DateTimeOffset FromNumericDate(JsonElement value) =>
+        DateTimeOffset.UnixEpoch.AddSeconds(value.GetDouble());
+
+    static ValidationResult Fail(string reason) => new(false, reason);
+}
+```
+
+How it maps onto the list:
+
+- **`ValidationRules`** is everything the server decides in advance: issuer, audience, allowed algorithms, how to find keys, skew, required type and claims. Nothing in it comes from the token.
+- **`FindKey`** receives the `alg` and `kid` and returns an `IJwtAlgorithm` from Part 4, or `null`. Because it returns an algorithm object bound to a key, an `HS256` request can never be answered with an RSA key. In a real API, it would wrap Part 5's `KeyCache`.
+- **`Now`** is injectable so tests can control time; it defaults to the real clock.
+- **Every failure returns immediately with a reason**, and success is only reachable at the very end, after all nine steps.
+- **`FromNumericDate`** uses `GetDouble`, because NumericDate may contain fractions (Part 3).
+
+<Callout label="Watch out">The reasons are for your logs, not for the caller. Telling an attacker "signature does not match" versus "wrong issuer" helps them probe. An API returns a plain 401, perhaps with a short standard error code in the `WWW-Authenticate` header, and logs the detail. Part 12 covers what to log and what to return.</Callout>
+
+### Eleven tokens, good and bad
+
+`ValidateDemo.cs` signs a genuine PhotoDrop access token with the RS256 key from Part 4, then builds ten broken variations, each aimed at one check:
+
+```csharp
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.IdentityModel.JsonWebTokens;
+using Microsoft.IdentityModel.Tokens;
+
+public static class ValidateDemo
+{
+    const string Issuer = "https://login.photodrop.example";
+    const string Api = "https://api.photodrop.example";
+
+    public static async Task RunAsync()
+    {
+        RSA issuerKey = LabKeys.Rsa("photodrop-2026-12");
+        var rs256 = new RsaAlgorithm("RS256", issuerKey);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        long t = now.AddMinutes(-5).ToUnixTimeSeconds();   // issued five minutes ago
+
+        string Make(string header, string payload) => Jwt.Create(header, payload, rs256.Sign);
+        const string H = """{"alg":"RS256","typ":"at+jwt","kid":"photodrop-2026-12"}""";
+        string P(string iss = Issuer, string aud = Api, long? exp = null, long? nbf = null, string sub = "user-1042") =>
+            $$"""{"iss":"{{iss}}","sub":"{{sub}}","aud":"{{aud}}","iat":{{t}},"nbf":{{nbf ?? t}},"exp":{{exp ?? t + 900}},"scope":"albums.read"}""";
+
+        string good = Make(H, P());
+        JwtParts g = Jwt.Split(good);
+        byte[] secret = Encoding.UTF8.GetBytes("photodrop-demo-secret-change-me-0123456789abcdef");
+
+        var cases = new (string Name, string Token)[]
+        {
+            ("genuine token", good),
+            ("payload edited (sub changed)", $"{g.EncodedHeader}.{Base64Url.EncodeText(g.PayloadJson.Replace("user-1042", "user-2077"))}.{g.EncodedSignature}"),
+            ("alg none, no signature", $"{Base64Url.EncodeText("""{"alg":"none","typ":"at+jwt"}""")}.{g.EncodedPayload}."),
+            ("HS256 header", Jwt.Create("""{"alg":"HS256","typ":"at+jwt","kid":"photodrop-2026-12"}""", P(), i => HMACSHA256.HashData(secret, i))),
+            ("unknown kid", Make("""{"alg":"RS256","typ":"at+jwt","kid":"photodrop-1999-01"}""", P())),
+            ("another issuer", Make(H, P(iss: "https://login.evil.example"))),
+            ("token for the thumbnail API", Make(H, P(aud: "https://thumbs.photodrop.example"))),
+            ("expired 1 minute ago (inside skew)", Make(H, P(exp: now.ToUnixTimeSeconds() - 60))),
+            ("expired 10 minutes ago", Make(H, P(nbf: now.ToUnixTimeSeconds() - 1500, exp: now.ToUnixTimeSeconds() - 600))),
+            ("not valid for another hour", Make(H, P(nbf: now.ToUnixTimeSeconds() + 3600, exp: now.ToUnixTimeSeconds() + 4500))),
+            ("typ JWT (e.g. an ID token)", Make("""{"alg":"RS256","typ":"JWT","kid":"photodrop-2026-12"}""", P())),
+        };
+
+        var rules = new ValidationRules
+        {
+            Issuer = Issuer,
+            Audience = Api,
+            AllowedAlgorithms = ["RS256"],
+            FindKey = (alg, kid) => alg == "RS256" && kid == "photodrop-2026-12" ? rs256 : null,
+            RequiredType = "at+jwt",
+            Now = () => now,
+        };
+
+        Console.WriteLine("Hand-written validator:");
+        foreach (var (name, token) in cases)
+        {
+            ValidationResult r = TokenValidator.Validate(token, rules);
+            Console.WriteLine($"  {name,-36} {(r.IsValid ? "ACCEPT" : "reject")}  {r.Reason}");
+        }
+
+        // The same tokens through Microsoft.IdentityModel.JsonWebTokens.
+        var parameters = new TokenValidationParameters
+        {
+            ValidIssuer = Issuer,
+            ValidAudience = Api,
+            IssuerSigningKey = new RsaSecurityKey(issuerKey.ExportParameters(false)) { KeyId = "photodrop-2026-12" },
+            ValidAlgorithms = ["RS256"],
+            ValidTypes = ["at+jwt"],
+            ClockSkew = TimeSpan.FromMinutes(2),
+        };
+        var handler = new JsonWebTokenHandler();
+
+        Console.WriteLine("JsonWebTokenHandler:");
+        foreach (var (name, token) in cases)
+        {
+            TokenValidationResult r = await handler.ValidateTokenAsync(token, parameters);
+            string detail = r.IsValid ? "" : $"{r.Exception.GetType().Name}: {First(r.Exception.Message)}";
+            Console.WriteLine($"  {name,-36} {(r.IsValid ? "ACCEPT" : "reject")}  {detail}");
+        }
+
+        parameters.TryAllIssuerSigningKeys = false;
+        TokenValidationResult strict = await handler.ValidateTokenAsync(cases[4].Token, parameters);
+        Console.WriteLine($"  unknown kid, TryAllIssuerSigningKeys = false: {(strict.IsValid ? "ACCEPT" : "reject")}  {strict.Exception?.GetType().Name}: {First(strict.Exception?.Message ?? "")}");
+    }
+
+    static string First(string message) => message.Length > 110 ? message[..110] + "..." : message;
+}
+```
+
+The `HS256 header` case is the interesting forgery: a token whose header claims HS256, signed with an HMAC, carrying the right `kid`. The `alg none` case keeps the genuine payload but drops the signature entirely. The demo uses the real clock, so the second half can run through the library, which reads the system time.
+
+The second half needs Microsoft's token handler package. Part 5's package already brings it in indirectly; referencing it directly, at the same version, makes the dependency explicit:
+
+```powershell
+dotnet add package Microsoft.IdentityModel.JsonWebTokens --version 8.25.0
+```
+
+Add the case to `Program.cs`:
+
+```csharp
+    case "validate": await ValidateDemo.RunAsync(); break; // Part 6
+```
+
+### The hand-written results
+
+```powershell
+dotnet run -- validate
+```
+
+```text
+Hand-written validator:
+  genuine token                        ACCEPT  valid
+  payload edited (sub changed)         reject  signature does not match
+  alg none, no signature               reject  algorithm 'none' not allowed
+  HS256 header                         reject  algorithm 'HS256' not allowed
+  unknown kid                          reject  no trusted RS256 key with kid 'photodrop-1999-01'
+  another issuer                       reject  wrong or missing issuer
+  token for the thumbnail API          reject  token is not for this audience
+  expired 1 minute ago (inside skew)   ACCEPT  valid
+  expired 10 minutes ago               reject  expired at 2026-12-10 18:47:11Z
+  not valid for another hour           reject  not valid before 2026-12-10 19:57:11Z
+  typ JWT (e.g. an ID token)           reject  typ 'JWT' is not 'at+jwt'
+```
+
+Each broken token is caught by the step aimed at it. Two results deserve a second look:
+
+- **"Another issuer" and "token for the thumbnail API" have valid signatures.** They were signed with PhotoDrop's real key. Only the `iss` and `aud` checks stop them, which is exactly the situation where a shared signing key, or a token issued for a sibling service, would otherwise get through.
+- **"Expired 1 minute ago" is accepted.** That is the two-minute skew working as designed. Whether one minute of grace is acceptable is a choice; zero grace is not a real option, because clocks are never perfectly in sync.
+
+## The same rules with JsonWebTokenHandler
+
+In production, use Microsoft's handler from `Microsoft.IdentityModel.JsonWebTokens`; it is what ASP.NET Core's JWT bearer authentication uses underneath. Its configuration object, `TokenValidationParameters`, is the library's version of `ValidationRules`:
+
+| Hand-written step | `TokenValidationParameters` | Default |
+| --- | --- | --- |
+| Size limit | `JsonWebTokenHandler.MaximumTokenSizeInBytes` (on the handler) | 250 KB |
+| 2. Allowed algorithms | `ValidAlgorithms` | Empty: any algorithm that fits the key |
+| 3. Trusted keys | `IssuerSigningKey`, `IssuerSigningKeys`, or keys from a `ConfigurationManager` (Part 5) | None |
+| 3. Fallback when `kid` does not match | `TryAllIssuerSigningKeys` | `true` |
+| 4. Signature required | `RequireSignedTokens` | `true` |
+| 5. Issuer | `ValidIssuer` or `ValidIssuers`; switch: `ValidateIssuer` | Validated |
+| 6. Audience | `ValidAudience` or `ValidAudiences`; switch: `ValidateAudience` | Validated |
+| 7. Lifetime | `ValidateLifetime`, `RequireExpirationTime`, `ClockSkew` | Validated, `exp` required, 5 minutes |
+| 8. Type | `ValidTypes` | Empty: no type check |
+| 9. Required claims | Not built in; check in authorization policies or code | |
+
+Two defaults deserve attention. `ValidAlgorithms` and `ValidTypes` are **empty by default**, which means "no restriction", so pinning them is your job. And `ValidateIssuerSigningKey`, despite its name, has nothing to do with whether the signature is valid; it controls extra checks on the **key** itself, such as a certificate's validity dates, and defaults to `false`.
+
+The library run, from the same command (messages trimmed to their first line):
+
+```text
+JsonWebTokenHandler:
+  genuine token                        ACCEPT
+  payload edited (sub changed)         reject  SecurityTokenInvalidSignatureException: IDX10511: Signature validation failed. Keys tried: 'Microsoft.IdentityModel.Tokens.RsaSecurityKey, KeyId: 'pho...
+  alg none, no signature               reject  SecurityTokenInvalidSignatureException: IDX10504: Unable to validate signature, token does not have a signature: '[PII of type 'Microsoft.IdentityMode...
+  HS256 header                         reject  SecurityTokenInvalidSignatureException: IDX10511: Signature validation failed. Keys tried: 'Microsoft.IdentityModel.Tokens.RsaSecurityKey, KeyId: 'pho...
+  unknown kid                          ACCEPT
+  another issuer                       reject  SecurityTokenInvalidIssuerException: IDX10205: Issuer validation failed. Issuer: 'https://login.evil.example'. Did not match: validationParameters....
+  token for the thumbnail API          reject  SecurityTokenInvalidAudienceException: IDX10214: Audience validation failed. See https://aka.ms/identitymodel/app-context-switches
+  expired 1 minute ago (inside skew)   ACCEPT
+  expired 10 minutes ago               reject  SecurityTokenExpiredException: IDX10223: Lifetime validation failed. The token is expired. ValidTo (UTC): '2026-12-10 6:47:11 PM', Current ti...
+  not valid for another hour           reject  SecurityTokenNotYetValidException: IDX10222: Lifetime validation failed. The token is not yet valid. ValidFrom (UTC): '2026-12-10 7:57:11 PM', Cu...
+  typ JWT (e.g. an ID token)           reject  SecurityTokenInvalidTypeException: IDX10257: Token type validation failed. Type: 'JWT'. Did not match: validationParameters.TokenTypes: '[PII of ...
+  unknown kid, TryAllIssuerSigningKeys = false: reject  SecurityTokenSignatureKeyNotFoundException: IDX10500: Signature validation failed. No security keys were provided to validate the signature.
+```
+
+Reading it against the hand-written run:
+
+- **Every attack is rejected**, each with a specific exception type. Those types are how an API, or its logs, tell the failures apart. Each message starts with an **IDX code**; Part 12 is a field guide to them, and to the `[PII ... is hidden]` placeholders, which the library inserts so that token contents and user data do not leak into logs by default.
+- **The HS256 forgery fails at the signature step**, not the algorithm step, because no HMAC key exists among the configured keys: the only key is RSA, and the library will not use an RSA key for an HMAC. With `ValidAlgorithms = ["RS256"]`, it would be refused even if an HMAC key were configured.
+- **The unknown `kid` is accepted.** The token was genuinely signed with PhotoDrop's key, only its header names a different `kid`. When no key matches the `kid`, the library by default tries every configured key (`TryAllIssuerSigningKeys = true`), finds that one verifies, and accepts. That is not a vulnerability, since every key tried is trusted, but it differs from the hand-written validator. Setting `TryAllIssuerSigningKeys = false` makes the library strict, as the last line shows.
+
+<NoteToSelf>"`ReadJsonWebToken` validates the token." No. `JsonWebTokenHandler.ReadJsonWebToken` (and the older `JwtSecurityTokenHandler.ReadJwtToken`) only parse the token, exactly like `Jwt.Split`. Code that reads claims from a token it obtained this way, without calling `ValidateTokenAsync`, trusts anything anyone sends. Only a validation call checks anything.</NoteToSelf>
+
+## How validation gets switched off by accident
+
+Most real validation bugs are not missing code; they are settings changed to make an error go away. Each of these appears in real code, usually with a comment such as "fix 401":
+
+| Setting | What it really does | What gets through |
+| --- | --- | --- |
+| `ValidateAudience = false` | Skips step 6 | Tokens for every other API from the same issuer |
+| `ValidateIssuer = false` | Skips step 5 | Tokens from any issuer whose keys you trust, such as any Entra tenant |
+| `ValidateLifetime = false` | Skips step 7 | Expired tokens, forever |
+| `RequireExpirationTime = false` | Accepts tokens with no `exp` | Tokens that never expire |
+| `RequireSignedTokens = false` | Accepts unsigned tokens | `alg: none` |
+| A custom `SignatureValidator` that just parses the token | Replaces step 4 with nothing | Any token anyone writes |
+| `ClockSkew = TimeSpan.FromHours(1)` | Extends every token by an hour | Tokens long after they should have died |
+
+<Callout label="Why it matters">When a token is rejected, the fix is almost always to make the configuration match the token (the right audience value, the right issuer, the right authority), not to stop checking. Part 12 walks through finding which value is wrong.</Callout>
+
+## Common questions
+
+**Is the order of checks a standard?**
+RFC 7519 section 7.2 lists the steps for validating a JWT, and RFC 8725 adds the algorithm, typing and audience rules. Libraries order the cheap checks differently, but they all verify the signature before trusting claims, and they all require every check to pass.
+
+**Why check the algorithm if the key determines it anyway?**
+Because not every library binds keys to algorithms as strictly as JwtLab's classes do, and because a server may hold several kinds of key. The allow-list is a second, independent defence against `none` and algorithm confusion, and RFC 8725 requires it.
+
+**What clock skew is sensible?**
+One or two minutes is common for servers with synchronized clocks. The .NET default of five minutes is safe but generous. Never zero, and never hours.
+
+**Should the API check `iat`?**
+Not required by the standard. It is useful for rejecting tokens issued in the future (beyond the skew), or older than a maximum age, or issued before a user's password change, which Part 9 builds on.
+
+**Does validation check scopes and roles?**
+No. Validation decides whether the token is authentic and meant for this API. Whether the caller may perform this particular action is authorization, done afterwards with the claims the token carries. ASP.NET Core does it with policies, as Part 11 shows.
+
+**Why does the library accept a token with an unknown `kid`?**
+Because `TryAllIssuerSigningKeys` defaults to `true`: when no key matches, it tries all configured keys. All of them are trusted, so this is safe, merely less strict. Set it to `false` if you want `kid` mismatches rejected.
+
+**Is `JwtSecurityTokenHandler` an alternative?**
+It is the older handler from `System.IdentityModel.Tokens.Jwt`. Microsoft's newer libraries and ASP.NET Core use `JsonWebTokenHandler`, which is faster and receives new features; prefer it in new code. Both use `TokenValidationParameters`.
+
+**Should the client validate the access token too?**
+No. Microsoft's guidance is that clients treat access tokens as opaque and leave validation to the API they are meant for. The client cannot do anything useful with the result, and the token's format may change.
+
+## Further reading
+
+- [RFC 7519: JSON Web Token (JWT)](https://datatracker.ietf.org/doc/html/rfc7519), section 7.2, validating a JWT
+- [RFC 8725: JSON Web Token Best Current Practices](https://datatracker.ietf.org/doc/html/rfc8725), algorithm verification, audience, explicit typing
+- [RFC 9068: JWT Profile for OAuth 2.0 Access Tokens](https://datatracker.ietf.org/doc/html/rfc9068), section 4, validating access tokens
+- [Access tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens) (Microsoft Learn), validating issuer, audience and signature
+- [JsonWebTokenHandler class](https://learn.microsoft.com/en-us/dotnet/api/microsoft.identitymodel.jsonwebtokens.jsonwebtokenhandler) (Microsoft Learn)
+- [TokenValidationParameters class](https://learn.microsoft.com/en-us/dotnet/api/microsoft.identitymodel.tokens.tokenvalidationparameters) (Microsoft Learn)
+- [JSON Web Token for Java Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/JSON_Web_Token_for_Java_Cheat_Sheet.html) (OWASP), the attacks behind each check, language aside

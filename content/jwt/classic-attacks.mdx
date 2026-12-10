@@ -1,0 +1,648 @@
+---
+title: "Classic attacks on JWTs, and the defence for each"
+date: 2026-12-10
+status: written
+minutes: 22
+order: 7
+lead: "A JWT's signature cannot be forged, yet forged tokens have been accepted by real systems many times. Each time, the verifier trusted something the attacker controlled: the algorithm in the header, the key id, a key shipped inside the token, a guessable secret, or a missing audience check. This part makes a deliberately weakened copy of Part 6's validator, runs eight classic attacks in JwtLab, and shows which rule, in the hand-written validator and in JsonWebTokenHandler, stops each attack."
+---
+
+[Part 6](/notes/jwt/validating-a-token) listed every check a server must make, in order, and built `TokenValidator`, which makes them. This part asks the opposite question: what happens when a check is missing, or when the verifier takes its instructions from the token itself?
+
+The answer matters because the cryptography of a JWT is rarely what fails. RSA, ECDSA and HMAC-SHA256 are not broken. What has been broken, again and again, is the **code around them**: verifiers that let the token choose its own algorithm, look up keys with whatever string the token supplies, or forget that a perfectly genuine token might have been meant for someone else. RFC 8725, the JWT Best Current Practices document, exists because of these mistakes, and most of its rules map directly onto one of the attacks below.
+
+<Callout label="Watch out">Every attack in this part runs against code you write yourself, on your own machine, with keys you generate. Trying these techniques against a system you do not own or have written permission to test is illegal in most countries. The point here is to recognise the mistakes in your own code and in code reviews, and to know which rule closes each one.</Callout>
+
+## The plan
+
+Everything happens in JwtLab, reusing what Parts 2 to 6 built: `Jwt.Create` and `Jwt.Split` (Part 2), `HmacAlgorithm` and `RsaAlgorithm` with the key `LabKeys.Rsa("photodrop-2026-12")` (Part 4), `Jwk.FromRsa` and `Jwk.ToRsa` (Part 5), and `TokenValidator` (Part 6). Three new pieces join them:
+
+<Diagram title="Part 7's lab">
+  <DiagramRow>
+    <DiagramNode title="LabIssuer" sub="the genuine issuer" items="signs with photodrop-2026-12, publishes public files" />
+    <DiagramArrow label="tokens" />
+    <DiagramNode title="WeakValidator" sub="a weakened copy of Part 6" items="five deliberate weaknesses, marked in the code" />
+    <DiagramNode title="The defences" sub="Part 6, unchanged" items="TokenValidator, and JsonWebTokenHandler" />
+  </DiagramRow>
+</Diagram>
+
+Ben Okafor (`user-2077`) is a normal PhotoDrop member. He signs in and receives a genuine token that says so. His goal in every attack is the same: get a validator to accept a token that says he is **Asha Rahman** (`user-1042`) with the role **admin**. Each attack goes to all three validators, and the output shows which ones fall for it.
+
+## The genuine issuer
+
+Add `LabIssuer.cs`. It plays the part of `login.photodrop.example`, signing with the same RSA key Parts 4 to 6 used, and it is reused by Parts 9 and 10:
+
+```csharp
+using System.Security.Cryptography;
+using System.Text.Json;
+
+// PhotoDrop's sign-in server, as far as Parts 7, 9 and 10 need it.
+// It signs with the same key as Parts 4 to 6: LabKeys.Rsa("photodrop-2026-12").
+public static class LabIssuer
+{
+    public const string Issuer = "https://login.photodrop.example";
+    public const string Audience = "https://api.photodrop.example";
+    public const string Kid = "photodrop-2026-12";
+
+    public static readonly RSA PrivateKey = LabKeys.Rsa(Kid);
+    public static readonly RSA PublicKey = RSA.Create(PrivateKey.ExportParameters(includePrivateParameters: false));
+    static readonly RsaAlgorithm Rs256 = new("RS256", PrivateKey);
+
+    // Public files any visitor can download. The weakened validator reads verification
+    // keys from public-keys/, one PEM file per kid, named exactly like the kid.
+    public static void PublishPublicFiles()
+    {
+        Directory.CreateDirectory("public-keys");
+        File.WriteAllText(Path.Combine("public-keys", Kid), PublicKey.ExportSubjectPublicKeyInfoPem());
+        Directory.CreateDirectory("wwwroot");
+        File.WriteAllText(Path.Combine("wwwroot", "robots.txt"),
+            "User-agent: *\nDisallow: /admin/\nSitemap: https://photodrop.example/sitemap.xml\n");
+    }
+
+    public static string Payload(string sub, string name, string role, string audience = Audience)
+    {
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        return JsonSerializer.Serialize(new
+        {
+            iss = Issuer, sub, aud = audience, name, role,
+            iat = now, exp = now + 600, jti = Guid.NewGuid().ToString("N"),
+        });
+    }
+
+    // What the genuine issuer hands out.
+    public static string IssueGenuine(string sub, string name, string role, string audience = Audience) =>
+        Jwt.Create($$"""{"alg":"RS256","typ":"at+jwt","kid":"{{Kid}}"}""", Payload(sub, name, role, audience), Rs256.Sign);
+}
+```
+
+Two things in it matter for the attacks:
+
+- `PublishPublicFiles` writes the **public** key, in PEM format, to `public-keys/photodrop-2026-12`. It is public on purpose: in real life it would be in the issuer's JWKS (Part 5), and anyone can download it and convert it to PEM.
+- `wwwroot/robots.txt` stands in for any public file on a web server, whose exact bytes anyone can fetch.
+
+Attackers build their tokens with `Jwt.Create` exactly as Part 2 did. A real library refuses to create the malformed tokens below, so an attacker writes them by hand. Nothing here is more than Base64URL and one signing call.
+
+## The weakened validator
+
+Now the victim. Add `WeakValidator.cs`: a copy of Part 6's `TokenValidator` with five weaknesses, each marked, and each seen in real code at some point. It still parses carefully, still verifies a signature with Part 4's algorithm classes, still checks `exp`:
+
+```csharp
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+// DELIBERATELY WEAKENED copy of Part 6's TokenValidator. Never use it.
+// Each WEAKENED comment marks where it departs from Part 6, and which attack that enables.
+public static class WeakValidator
+{
+    // Where verification keys come from: a file named after the kid. Swapped for SQL in attack 4.
+    public static Func<string, byte[]> ReadKey = kid =>
+        File.ReadAllBytes(Path.Combine("public-keys", kid));          // WEAKENED (3): kid becomes a file path
+
+    public static ValidationResult Validate(string token)
+    {
+        JwtParts parts;
+        JsonElement header;
+        try
+        {
+            parts = Jwt.Split(token);
+            header = JsonDocument.Parse(parts.HeaderJson).RootElement;
+        }
+        catch (Exception e) when (e is FormatException or JsonException) { return new(false, $"malformed: {e.Message}"); }
+
+        string alg = header.GetProperty("alg").GetString() ?? "";
+        string kid = header.TryGetProperty("kid", out JsonElement k) ? k.GetString() ?? "" : "";
+
+        // WEAKENED (1): no AllowedAlgorithms list. The header's alg decides, "none" included.
+        IJwtAlgorithm? key = alg switch
+        {
+            "none" => null,
+            "HS256" => new HmacAlgorithm("HS256", ReadKey(kid)),     // WEAKENED (2): any key bytes become an HMAC secret
+            "RS256" => new RsaAlgorithm("RS256", header.TryGetProperty("jwk", out JsonElement jwk)
+                           ? Jwk.ToRsa(System.Text.Json.Nodes.JsonNode.Parse(jwk.GetRawText())!)   // WEAKENED (4): the token brings its own key
+                           : PemKey(ReadKey(kid))),
+            _ => throw new NotSupportedException(alg),
+        };
+        if (key is not null && !key.Verify(parts.SigningInput, parts.Signature))
+            return new(false, "signature does not match");
+
+        JsonElement claims = JsonDocument.Parse(parts.PayloadJson).RootElement;
+        // WEAKENED (5): no issuer check, no audience check. Lifetime is still checked.
+        if (DateTimeOffset.UtcNow >= DateTimeOffset.FromUnixTimeSeconds(claims.GetProperty("exp").GetInt64()))
+            return new(false, "expired");
+        return new(true, "valid", claims);
+    }
+
+    static RSA PemKey(byte[] pem)
+    {
+        RSA rsa = RSA.Create();
+        rsa.ImportFromPem(Encoding.UTF8.GetString(pem));
+        return rsa;
+    }
+}
+```
+
+Compare it with Part 6, step by step. Part 6's step 2 compared `alg` with a list the server chose; here the header's `alg` picks the code path. Part 6's step 3 asked `FindKey(alg, kid)` for a key the server already trusted; here `kid` is a file name and the header may even carry the key. Steps 5 and 6, issuer and audience, are gone.
+
+The pattern behind all five weaknesses is the same: **the header is written by whoever made the token**, and this copy lets the header make decisions. Part 2 introduced `alg`, `kid` and the other header fields as information. To a verifier they are claims by a stranger, and they can only ever be hints for choosing among options the server already trusts.
+
+## The defences
+
+The defences are Part 6's two validators, unchanged, configured once in `StrictValidator.cs` so that Parts 7 and 9 can share them:
+
+```csharp
+using Microsoft.IdentityModel.JsonWebTokens;
+using Microsoft.IdentityModel.Tokens;
+
+// The two defences from Part 6, configured once for Parts 7 and 9.
+public static class StrictValidator
+{
+    static readonly RsaAlgorithm IssuerKey = new("RS256", LabIssuer.PublicKey);
+    static readonly JsonWebTokenHandler Handler = new();
+
+    // Part 6's hand-written validator, unchanged.
+    public static readonly ValidationRules Rules = new()
+    {
+        Issuer = LabIssuer.Issuer,
+        Audience = LabIssuer.Audience,
+        AllowedAlgorithms = ["RS256"],
+        FindKey = (alg, kid) => alg == "RS256" && kid == LabIssuer.Kid ? IssuerKey : null,
+        RequiredType = "at+jwt",
+    };
+
+    // The same rules for JsonWebTokenHandler.
+    public static TokenValidationParameters Parameters(ITokenReplayCache? replayCache = null) => new()
+    {
+        ValidIssuer = LabIssuer.Issuer,
+        ValidAudience = LabIssuer.Audience,
+        IssuerSigningKey = new RsaSecurityKey(LabIssuer.PublicKey) { KeyId = LabIssuer.Kid },
+        ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
+        ValidTypes = ["at+jwt"],
+        TokenReplayCache = replayCache,
+        ValidateTokenReplay = replayCache is not null,
+    };
+
+    public static async Task<string> LibraryCheckAsync(string token, ITokenReplayCache? replayCache = null)
+    {
+        TokenValidationResult result = await Handler.ValidateTokenAsync(token, Parameters(replayCache));
+        return result.IsValid
+            ? $"ACCEPT as {result.Claims["sub"]}, role {result.Claims["role"]}"
+            : $"reject  {Short(result.Exception.Message)}";
+    }
+
+    static string Short(string message) => message.Length > 90 ? message[..90] + "..." : message;
+}
+```
+
+Every value that matters is fixed in code: the one algorithm, the one key, the issuer, the audience, the type. The replay cache is optional and only appears in the last attack. The SQL attack needs SQLite, so add one package:
+
+```powershell
+dotnet add package Microsoft.Data.Sqlite --version 10.0.16
+```
+
+The attacks live in `Attacks.cs`. It has a helper that sends one token to all three validators, a `RunAsync` method whose blocks are shown one per attack below, a separate `BruteForce` method, and a replay cache at the end:
+
+```csharp
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Data.Sqlite;
+using Microsoft.IdentityModel.Tokens;
+
+public static class Attacks
+{
+    static async Task ShowAsync(string title, string token)
+    {
+        ValidationResult weak = WeakValidator.Validate(token);
+        ValidationResult part6 = TokenValidator.Validate(token, StrictValidator.Rules);
+        Console.WriteLine($"== {title}");
+        Console.WriteLine($"   weakened copy : {Verdict(weak)}");
+        Console.WriteLine($"   Part 6        : {Verdict(part6)}");
+        Console.WriteLine($"   library       : {await StrictValidator.LibraryCheckAsync(token)}");
+    }
+
+    static string Verdict(ValidationResult r) => r.IsValid
+        ? $"ACCEPT as {r.Claims.GetProperty("sub")}, role {r.Claims.GetProperty("role")}"
+        : $"reject  {r.Reason}";
+
+    public static async Task RunAsync()
+    {
+        LabIssuer.PublishPublicFiles();
+
+        // 0. Ben signs in normally and gets a genuine token.
+        string bens = LabIssuer.IssueGenuine("user-2077", "Ben Okafor", "member");
+        await ShowAsync("0. Ben's genuine token", bens);
+
+        // What Ben wants to be: Asha, with an admin role.
+        string wanted = LabIssuer.Payload("user-1042", "Asha Rahman", "admin");
+
+        // ...the blocks for attacks 1 to 5, 7 and 8 go here, in order...
+    }
+
+    // BruteForce() and InMemoryReplayCache: see attacks 6 and 8.
+}
+```
+
+Add two cases to the `switch` in `Program.cs`:
+
+```csharp
+    case "attacks": await Attacks.RunAsync(); break;       // Part 7
+    case "brute-force": Attacks.BruteForce(); break;       // Part 7
+```
+
+and run `dotnet run -- attacks` after adding each block. The baseline comes first:
+
+```text
+== 0. Ben's genuine token
+   weakened copy : ACCEPT as user-2077, role member
+   Part 6        : ACCEPT as user-2077, role member
+   library       : ACCEPT as user-2077, role member
+```
+
+All three accept Ben's real token and read his real claims. So far, so good.
+
+## Attack 1: `alg: none`
+
+Part 4 introduced `none`, the "algorithm that is not one": RFC 7518 defines it for an **unsecured JWS**, a token with an empty signature, meant for situations where the content is already protected some other way. A `none` token ends in a dot followed by nothing.
+
+```csharp
+        // 1. alg none: no signature at all.
+        string none = $"{Base64Url.EncodeText("""{"alg":"none","typ":"at+jwt"}""")}.{Base64Url.EncodeText(wanted)}.";
+        await ShowAsync("1. alg none", none);
+```
+
+```text
+== 1. alg none
+   weakened copy : ACCEPT as user-1042, role admin
+   Part 6        : reject  algorithm 'none' not allowed
+   library       : reject  IDX10504: Unable to validate signature, token does not have a signature: '[PII of type 'Mi...
+```
+
+Ben is an admin as far as the weakened copy is concerned, without touching any key. The validator asked the token "how should I check you?", and the token answered "don't".
+
+This is not a theoretical mistake. In 2015, a widely read write-up showed that several popular JWT libraries accepted `none` tokens whenever the application called a generic "verify" function, because the libraries took the algorithm from the header. Libraries were fixed, but the same mistake keeps reappearing in hand-written verifiers.
+
+**The defence:** the server decides which algorithms it accepts, and `none` is never one of them for a token that must be signed. Part 6's step 2 does it with `AllowedAlgorithms`. `JsonWebTokenHandler` refuses unsigned tokens by default (`RequireSignedTokens` is `true`), and `ValidAlgorithms` narrows the list further. RFC 8725 section 3.1 states the rule: a library must let the caller specify the allowed algorithms and must not use any other.
+
+<NoteToSelf>"My library would never accept alg none" is probably true for the library's validation function, and false for the line of code that decodes the payload "just to read the user id" before validation, or for the shortcut someone wrote in a test helper that ended up in production. The check that matters is whether any code path trusts claims that have not been through validation.</NoteToSelf>
+
+## Attack 2: RS256 to HS256 key confusion
+
+This one is more elegant. PhotoDrop signs with RS256: a private key signs, a public key verifies (Part 4). The weakened copy also supports HS256, because "the library supports both". For HS256 it takes "the key" for the `kid` and uses its bytes as an HMAC secret. And what is the key file for `photodrop-2026-12`? The **public** key.
+
+So Ben downloads the public key, which is public, writes `HS256` in the header, and signs his forged payload with HMAC-SHA256, using the public key's bytes as the secret:
+
+```csharp
+        // 2. RS256 -> HS256 key confusion: the PUBLIC key file used as an HMAC secret.
+        byte[] publicKeyFile = File.ReadAllBytes(Path.Combine("public-keys", LabIssuer.Kid));   // anyone can get this
+        string confused = Jwt.Create("""{"alg":"HS256","typ":"at+jwt","kid":"photodrop-2026-12"}""", wanted,
+            input => HMACSHA256.HashData(publicKeyFile, input));
+        await ShowAsync("2. RS256 to HS256 key confusion", confused);
+```
+
+```text
+== 2. RS256 to HS256 key confusion
+   weakened copy : ACCEPT as user-1042, role admin
+   Part 6        : reject  algorithm 'HS256' not allowed
+   library       : reject  IDX10511: Signature validation failed. Keys tried: 'Microsoft.IdentityModel.Tokens.RsaSecu...
+```
+
+The weakened copy computes HMAC-SHA256 over the token with the public key bytes, gets exactly Ben's signature, and accepts. The asymmetric design, where only the issuer can sign, collapsed into a symmetric one where the "secret" is published. Notice that Part 4's `HmacAlgorithm` length check (at least 32 bytes for HS256) did not help: a PEM public key is several hundred bytes long. A key can be long and still not be secret.
+
+In the lab, Ben reads the exact file the validator reads. Against a real system the attacker must reproduce the key bytes exactly as the verifier holds them (PEM or DER, line endings, trailing newline), which takes some guessing, but the number of plausible formats is small. Treat the attack as practical.
+
+**The defence:** two independent layers stop it, and both are worth having.
+
+- **Pin the algorithm.** Part 6's `AllowedAlgorithms = ["RS256"]`, or `ValidAlgorithms` in the library, means an HS256 token is never even attempted.
+- **Bind each key to one kind of algorithm.** Part 6's `FindKey` returns an `RsaAlgorithm` for this `kid`, which can only verify RSA signatures; in the library, an `RsaSecurityKey` cannot be turned into an HMAC secret. RFC 8725 section 3.1 asks for exactly this: each key used with exactly one algorithm, checked when the key is used.
+
+## Attack 3: `kid` path traversal
+
+`kid` is a hint: "the key that signed me is called this". The weakened copy turns the hint into a file path with `Path.Combine("public-keys", kid)`. A **path traversal** attack uses `..` segments to climb out of the intended folder and point at some other file.
+
+Which file? One whose exact bytes Ben knows. Any public file on the server works: a `robots.txt`, a stylesheet, an image. Combined with the HS256 confusion from attack 2, the content of that file becomes the HMAC secret:
+
+```csharp
+        // 3. kid path traversal: point the key lookup at a public file.
+        byte[] robots = Encoding.UTF8.GetBytes(
+            "User-agent: *\nDisallow: /admin/\nSitemap: https://photodrop.example/sitemap.xml\n");   // downloaded from the site
+        string traversal = Jwt.Create("""{"alg":"HS256","typ":"at+jwt","kid":"../wwwroot/robots.txt"}""", wanted,
+            input => HMACSHA256.HashData(robots, input));
+        await ShowAsync("3. kid path traversal", traversal);
+```
+
+```text
+== 3. kid path traversal
+   weakened copy : ACCEPT as user-1042, role admin
+   Part 6        : reject  algorithm 'HS256' not allowed
+   library       : reject  IDX10503: Signature validation failed. The token's kid is: '../wwwroot/robots.txt', but di...
+```
+
+The well-known variant points `kid` at a file that is empty or always has the same content, such as `/dev/null` on Linux, which gives an HMAC key of zero bytes.
+
+**The defence:** `kid` selects from keys the server already holds; it never builds a path, a URL or a query. Part 6 rejected the token at the algorithm step before even looking at `kid`, and its `FindKey` compares `kid` with a known string. The library's message (the full text lists the keys tried) shows the same thing: the `kid` matched no trusted key, so nothing was opened. If keys genuinely live in files, map `kid` through a dictionary of allowed names, or validate it against a strict pattern such as letters, digits and hyphens, before it reaches the file system.
+
+## Attack 4: `kid` SQL injection
+
+Same hint, different destination. Some systems keep signing secrets in a database table and look them up by `kid`. When the query is built by gluing strings together, `kid` becomes SQL. The demo swaps the weakened copy's key lookup for one that queries an in-memory SQLite database:
+
+```csharp
+        // 4. kid SQL injection: the key lookup builds SQL from the kid.
+        using var db = new SqliteConnection("Data Source=:memory:");
+        db.Open();
+        using (SqliteCommand setup = db.CreateCommand())
+        {
+            setup.CommandText = "CREATE TABLE signing_keys (kid TEXT, secret TEXT);" +
+                                "INSERT INTO signing_keys VALUES ('internal-1', 'a-long-random-secret-ben-never-sees-0123');";
+            setup.ExecuteNonQuery();
+        }
+        Func<string, byte[]> fileLookup = WeakValidator.ReadKey;
+        WeakValidator.ReadKey = kid =>
+        {
+            using SqliteCommand cmd = db.CreateCommand();
+            cmd.CommandText = $"SELECT secret FROM signing_keys WHERE kid = '{kid}'";   // WEAKENED: string-built SQL
+            return Encoding.UTF8.GetBytes((string)cmd.ExecuteScalar()!);
+        };
+        const string bensSecret = "ben-chose-this-secret-0123456789ab";
+        string sqlToken = Jwt.Create(
+            """{"alg":"HS256","typ":"at+jwt","kid":"nope' UNION SELECT 'ben-chose-this-secret-0123456789ab' --"}""",
+            wanted, input => HMACSHA256.HashData(Encoding.UTF8.GetBytes(bensSecret), input));
+        await ShowAsync("4. kid SQL injection", sqlToken);
+        WeakValidator.ReadKey = fileLookup;
+```
+
+With Ben's `kid`, the query the database receives is:
+
+```text
+SELECT secret FROM signing_keys WHERE kid = 'nope' UNION SELECT 'ben-chose-this-secret-0123456789ab' --'
+```
+
+No row has the `kid` `nope`, so the first half returns nothing; `UNION` adds a row containing a literal value Ben wrote; and `--` turns the leftover quote into a comment. The "secret" the validator uses is a value Ben picked (34 bytes, so the length check passes again), and his signature matches:
+
+```text
+== 4. kid SQL injection
+   weakened copy : ACCEPT as user-1042, role admin
+   Part 6        : reject  algorithm 'HS256' not allowed
+   library       : reject  IDX10503: Signature validation failed. The token's kid is: 'nope' UNION SELECT 'ben-chose-...
+```
+
+**The defence:** the same as for any SQL injection, plus the `kid` rule above. Use parameterised queries (`WHERE kid = $kid` with `cmd.Parameters.AddWithValue("$kid", kid)`), so input is always treated as a value and never as SQL; and treat `kid` as untrusted input, as RFC 8725 section 3.10 says of every received claim used in a lookup. The architectural fix is better still: keys for a token issuer belong in a key store (Key Vault, [Cryptography Part 11](/notes/cryptography/keys-in-real-life)), with verifiers holding a small, known set of public keys.
+
+## Attack 5: keys the token brings with it: `jwk`, `jku`, `x5u`, `x5c`
+
+RFC 7515 defines several header parameters that describe the key used to sign:
+
+| Header | What it carries |
+| --- | --- |
+| `jwk` | The public key itself, as a JWK (Part 5) |
+| `jku` | A URL where a JWK Set containing the key can be downloaded |
+| `x5c` | The signing certificate, with its chain, embedded in the header |
+| `x5u` | A URL where that certificate chain can be downloaded |
+
+They exist for protocols where the receiver has already established trust in some other way and needs help finding the right key. A validator that uses them **to decide trust** has handed the decision to the attacker. The weakened copy does exactly that with `jwk`. So Ben generates his own key pair, signs with his private key, and puts his public key in the header, using Part 5's `Jwk.FromRsa`:
+
+```csharp
+        // 5. Embedded jwk: Ben signs with his own key and ships the public half in the header.
+        using RSA bensKey = RSA.Create(2048);
+        string bensJwk = Jwk.FromRsa(bensKey, LabIssuer.Kid).ToJsonString();
+        string embedded = Jwt.Create($$"""{"alg":"RS256","typ":"at+jwt","kid":"photodrop-2026-12","jwk":{{bensJwk}}}""",
+            wanted, new RsaAlgorithm("RS256", bensKey).Sign);
+        await ShowAsync("5. embedded jwk", embedded);
+```
+
+```text
+== 5. embedded jwk
+   weakened copy : ACCEPT as user-1042, role admin
+   Part 6        : reject  signature does not match
+   library       : reject  IDX10511: Signature validation failed. Keys tried: 'Microsoft.IdentityModel.Tokens.RsaSecu...
+```
+
+The signature is mathematically perfect: it was made by Ben's private key and checks out with Ben's public key. That proves only that Ben signed it, which nobody doubted. Both defences ignored the embedded key, found PhotoDrop's real key by `kid`, and the signature failed with it.
+
+`jku` and `x5u` are the same mistake over the network, with an extra problem: a server that fetches a URL taken from a token can be made to send requests wherever the attacker likes, including internal addresses that are not reachable from outside. That class of attack is called **server-side request forgery (SSRF)**. RFC 8725 section 3.10 says such URLs must be checked against an allowlist and fetched without cookies.
+
+**The defence:** keys come from configuration, never from the token. `JsonWebTokenHandler` takes signing keys only from `TokenValidationParameters` or from the configuration fetched from the issuer's discovery document (Part 5); it does not download `jku` or `x5u` URLs. The `kid` header is still useful as a lookup hint among those trusted keys, and nothing more.
+
+## Attack 6: guessing a weak HS256 secret
+
+The first five attacks needed a broken validator. This one does not. Suppose a correct validator uses HS256 with a secret a person chose, such as a word plus a year. Every token it has ever issued carries, in plain sight, both the signing input (`header.payload`) and the HMAC of it. An attacker with one token can test candidate secrets **offline**, on their own machine, as fast as their hardware allows, without sending a single request to the server.
+
+`BruteForce` in `Attacks.cs` does exactly that with a small dictionary:
+
+```csharp
+    public static void BruteForce()
+    {
+        // A token signed with a secret a person chose. Part 4's HmacAlgorithm would refuse a
+        // 13-byte key, so this careless issuer calls HMACSHA256 directly.
+        byte[] weakKey = Encoding.UTF8.GetBytes("sunshine2019!");
+        string token = Jwt.Create("""{"alg":"HS256","typ":"at+jwt"}""",
+            LabIssuer.Payload("user-2077", "Ben Okafor", "member"), input => HMACSHA256.HashData(weakKey, input));
+
+        // Everything the attacker needs is in the token: the signing input and the signature.
+        JwtParts parts = Jwt.Split(token);
+
+        string[] words = ["password", "secret", "photodrop", "admin", "letmein", "welcome", "dragon",
+                          "monkey", "qwerty", "sunshine", "princess", "football", "jwt", "token", "changeme"];
+        string[] suffixes = ["", "!", "1", "123", "123!", "#"];
+
+        var stopwatch = Stopwatch.StartNew();
+        long tries = 0;
+        string? found = null;
+        foreach (string word in words)
+            for (int year = 1980; year <= 2030 && found is null; year++)
+                foreach (string suffix in suffixes)
+                {
+                    string guess = $"{word}{year}{suffix}";
+                    tries++;
+                    if (HMACSHA256.HashData(Encoding.UTF8.GetBytes(guess), parts.SigningInput).AsSpan().SequenceEqual(parts.Signature))
+                    {
+                        found = guess;
+                        break;
+                    }
+                }
+        stopwatch.Stop();
+        Console.WriteLine($"Found '{found}' after {tries:N0} guesses in {stopwatch.ElapsedMilliseconds} ms");
+
+        // How fast is one core at guessing?
+        long guesses = 0;
+        stopwatch.Restart();
+        while (stopwatch.ElapsedMilliseconds < 2000)
+        {
+            HMACSHA256.HashData(Encoding.UTF8.GetBytes($"guess{guesses}"), parts.SigningInput);
+            guesses++;
+        }
+        Console.WriteLine($"One core: about {guesses / stopwatch.Elapsed.TotalSeconds:N0} guesses per second");
+
+        // The fix: 32 random bytes from a cryptographic random number generator.
+        Console.WriteLine($"A proper secret: {Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))}");
+    }
+```
+
+On a laptop, `dotnet run -- brute-force` printed:
+
+```text
+Found 'sunshine2019!' after 2,990 guesses in 3 ms
+One core: about 1,198,677 guesses per second
+A proper secret: GSx8009MTodsZ+VgTBOfCxbm5LMaq9kL5uvGnYcjitg=
+```
+
+(Your numbers will differ; other runs on the same machine gave between 1.2 and 1.4 million.) The comparison uses `SequenceEqual` rather than a constant-time comparison on purpose: timing attacks matter when an attacker measures a **server**, and here the attacker owns the machine doing the comparing.
+
+The arithmetic is what matters. About a million guesses per second on **one** core of an ordinary laptop means a dictionary of a billion human-style passwords takes around twenty minutes; many cores or dedicated hardware are far faster still. Once the secret is found, Ben can mint any token he likes, and every check in Part 6 will pass, because the tokens are genuinely signed with the real secret.
+
+Now compare a secret of 32 bytes from a cryptographic random number generator ([Cryptography Part 4](/notes/cryptography/randomness)). That is 2 to the power 256 possibilities. At a billion billion guesses per second, searching even a tiny fraction of that space would take vastly longer than the age of the universe. The attack does not get harder; it stops being an attack.
+
+Where does the demo HS256 secret, `photodrop-demo-secret-change-me-0123456789abcdef`, sit? It is long enough to pass every length check, but it is made of words and a predictable sequence, and it is **published**: it is the first thing anyone would try. That is fine for a demo, and the reason it is labelled demo only.
+
+**The defence:** RFC 8725 section 3.5 says human-memorisable passwords must not be used directly as HMAC keys. For HS256, use at least 256 bits of random key material, stored as a secret (Key Vault, or user-secrets in development), never in source code. Better still, once more than one service is involved, use an asymmetric algorithm (Part 4), where verifiers hold nothing worth guessing.
+
+<Callout label="Tip">Length checks catch the worst keys, and that is all. Part 4's `HmacAlgorithm` refuses HS256 keys under 32 bytes, and so does `JsonWebTokenHandler`: signing with a 31-byte key fails with IDX10720 ("the key size must be greater than: '256' bits"), and a 6-byte key such as `"secret"` fails even earlier with IDX10653. But a 32-character human phrase passes both checks while still being guessable. Length is necessary; randomness is what counts.</Callout>
+
+## Attack 7: a genuine token, used at the wrong service
+
+Every token so far was forged. This one is completely genuine. PhotoDrop runs a second service, PhotoDrop Labs (`https://labs.photodrop.example`), where Ben is a beta tester with the role `admin`. The same sign-in server issues tokens for both, with the same key. Ben signs in to Labs, receives a real token addressed to Labs, and presents it to the main API:
+
+```csharp
+        // 7. Cross-service reuse: a genuine token, but for another API, where Ben is an admin.
+        string labsToken = LabIssuer.IssueGenuine("user-2077", "Ben Okafor", "admin", audience: "https://labs.photodrop.example");
+        await ShowAsync("7. token for another audience", labsToken);
+```
+
+```text
+== 7. token for another audience
+   weakened copy : ACCEPT as user-2077, role admin
+   Part 6        : reject  token is not for this audience
+   library       : reject  IDX10214: Audience validation failed. See https://aka.ms/identitymodel/app-context-switche...
+```
+
+The signature is real, the issuer is real, the token has not expired. Only `aud` shows that it was addressed to someone else, and the weakened copy never looks. Ben is an admin on the main API because he is an admin somewhere else. (The library's message deliberately leaves out the audience values; Part 12 shows how to see them while debugging.)
+
+RFC 8725 calls this a **substitution attack** (section 2.7), and a close cousin **cross-JWT confusion** (section 2.8): a token issued for one purpose accepted for another. The classic example is an **ID token**, which tells a client app who signed in, being accepted by an API as if it were an access token. The OAuth topic explains ID tokens; for now, it is enough that they are signed by the same issuer and often look similar.
+
+**The defence:** always validate `aud` against this API's own identifier (Part 3 covered the claim, Part 6 the check), and when one issuer produces several kinds of token, tell them apart explicitly. RFC 8725 section 3.11 recommends the `typ` header for this, and RFC 9068 gives access tokens the type `at+jwt`, which both defences here require (Part 6's step 8).
+
+The MCP series met the same idea from the other side in [Inside a token](/notes/mcp/inside-a-token): a server that receives a token must never forward it to another service, because the token's audience is the receiving server and nobody else.
+
+## Attack 8: theft and replay
+
+The last attack needs no cryptography at all. A bearer token works for whoever holds it ([Cryptography Part 15](/notes/cryptography/the-jwt-flow-and-its-limits)). If Ben gets a copy of Asha's genuine, unexpired token, every validator in the world will accept it, because it is exactly what it claims to be. That is **replay**: presenting a valid token again, by someone who should not have it.
+
+The question is how tokens leak, and the list is long:
+
+| Leak | How it happens |
+| --- | --- |
+| Logs | A request logger writes the `Authorization` header; an error handler dumps the request |
+| URLs | A token in a query string lands in browser history, proxy logs and the `Referer` header sent to other sites |
+| Scripts | An XSS bug lets an injected script read a token from browser storage (Part 8) |
+| Devices | Malware reads tokens from disk or memory on the user's machine |
+| Support channels | A developer pastes a token into a ticket, a chat or an online decoder |
+
+**The defences**, none of which is a single setting:
+
+- **Short lifetimes.** A stolen access token that expires in ten minutes is worth far less than one that lasts a week. Part 9 is about doing this without signing users out constantly.
+- **HTTPS everywhere**, the `Authorization` header and never the URL, and no tokens in logs.
+- **Careful storage on the client** (Part 8).
+- **Sender-constrained tokens**, which bind a token to a key the legitimate client holds, so a copied token is useless without that key. DPoP (RFC 9449) and mutual TLS do this; the OAuth topic covers both.
+- **One-time tokens, enforced.** Some tokens, such as a password-reset link or an email confirmation, should work exactly once. For those, the validator remembers every token it has accepted until it expires.
+
+The last point is what `TokenReplayCache` is for. Add the cache class at the end of `Attacks.cs`:
+
+```csharp
+// Remembers tokens until they expire. A real one lives in a shared cache such as Redis.
+public sealed class InMemoryReplayCache : ITokenReplayCache
+{
+    readonly ConcurrentDictionary<string, DateTime> _seen = new();
+
+    public bool TryAdd(string securityToken, DateTime expiresOn) => _seen.TryAdd(securityToken, expiresOn);
+
+    public bool TryFind(string securityToken) =>
+        _seen.TryGetValue(securityToken, out DateTime expires) && expires > DateTime.UtcNow;
+}
+```
+
+and the last block of `RunAsync`:
+
+```csharp
+        // 8. Replay: the same genuine token, presented twice. Fine for access tokens,
+        //    wrong for a one-time token. A replay cache makes the second use fail.
+        var cache = new InMemoryReplayCache();
+        Console.WriteLine("== 8. replay of a one-time token (library with a replay cache)");
+        Console.WriteLine($"   first : {await StrictValidator.LibraryCheckAsync(bens, cache)}");
+        Console.WriteLine($"   second: {await StrictValidator.LibraryCheckAsync(bens, cache)}");
+```
+
+```text
+== 8. replay of a one-time token (library with a replay cache)
+   first : ACCEPT as user-2077, role member
+   second: reject  IDX10228: The securityToken has previously been validated, securityToken: '[PII of type 'S...
+```
+
+This is not a fix for stolen **access** tokens: a legitimate client sends the same access token many times, so a replay cache would break every second request. It is the right tool for tokens that are meant to be single-use. The cache must be shared by every instance of the service (in memory works only for a single instance), and it only needs to remember each token until its `exp`, after which the lifetime check rejects it anyway.
+
+## All the results at a glance
+
+| # | Attack | Weakened copy | Part 6 `TokenValidator` | `JsonWebTokenHandler` | Rule that stops it | RFC 8725 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | `alg: none` | Ben is admin | algorithm not allowed | IDX10504 | Server-chosen algorithms; signed tokens required | 3.1 |
+| 2 | RS256 to HS256 | Ben is admin | algorithm not allowed | IDX10511 | Pinned algorithm; each key bound to one algorithm | 3.1 |
+| 3 | `kid` path traversal | Ben is admin | algorithm not allowed | IDX10503 | `kid` only selects among trusted keys | 3.10 |
+| 4 | `kid` SQL injection | Ben is admin | algorithm not allowed | IDX10503 | Same, plus parameterised queries | 3.10 |
+| 5 | Embedded `jwk` | Ben is admin | signature does not match | IDX10511 | Keys come from configuration, never the token | 3.10 |
+| 6 | Weak HS256 secret | offline attack | offline attack | offline attack | 256 random bits, or asymmetric keys | 3.5 |
+| 7 | Token for another service | Ben is admin there | not for this audience | IDX10214 | Validate `aud`; type tokens explicitly | 3.9, 3.11 |
+| 8 | Replay of a one-time token | accepted twice | accepted twice | IDX10228 with a replay cache | Replay cache for single-use tokens; short lifetimes | n/a |
+
+Two observations. First, every attack against the weakened copy exploited a decision it let the token make. Second, neither defence needed special code for any of them: Part 6's nine steps, and the library's ordinary settings (`IssuerSigningKey`, `ValidAlgorithms`, `ValidIssuer`, `ValidAudience`, `ValidTypes`) plus defaults that are already on, rejected every forged token. That is the case for using a well-maintained library configured explicitly, rather than writing a verifier and hoping to remember every rule.
+
+## A review checklist for this part
+
+When reading token-handling code, in your own project or someone else's, look for:
+
+1. Any read of `alg` from the header that is not followed by a comparison with a fixed list.
+2. Any HMAC verification whose key could be an RSA or EC public key.
+3. `kid` flowing into a file path, a URL, a SQL string, a cache key built by concatenation, or a log line without encoding.
+4. Use of `jwk`, `jku`, `x5u` or `x5c` from the header to obtain a verification key.
+5. HS256 secrets that a person typed, that sit in `appsettings.json`, or that are shorter than 32 random bytes.
+6. A validator without an audience, or with `ValidateAudience = false` (Part 6 lists the other ways validation gets switched off by accident).
+7. Any code that reads claims before validation has succeeded, for example to "log the user id early".
+8. Tokens in query strings, in logs, or in error messages.
+
+## Common questions
+
+**If libraries fixed `alg: none` years ago, why learn about it?**
+Because the mistake is in the pattern, not the library. Every new hand-written verifier, every "quick decode" helper, every test shortcut can reintroduce it. Recognising the pattern (the token decides how it is checked) catches the whole family, including attacks that have not been named yet.
+
+**Is RS256 to HS256 confusion possible with Microsoft's JWT bearer handler?**
+Not with sensible configuration. The handler only uses keys from `TokenValidationParameters` or from the issuer's published key set, an RSA key cannot be used as an HMAC secret, and setting `ValidAlgorithms` excludes HS256 entirely. The risk appears when a project mixes symmetric and asymmetric keys in one validator, or writes its own verification.
+
+**Is the `kid` header dangerous? Should it be removed?**
+No. `kid` is essential for key rotation (Part 5): it tells the verifier which of several trusted keys to try. It is only dangerous when it is used for anything other than a lookup among those trusted keys.
+
+**What is a good HS256 secret, concretely?**
+At least 32 bytes from `RandomNumberGenerator.GetBytes`, stored Base64-encoded as a secret, read from configuration at startup, and rotated if it is ever exposed. If you can read it aloud and remember it, it is a password, not a key.
+
+**Why did the library say "did not match any keys" for the path traversal, instead of opening the file?**
+Because it never treats `kid` as anything but a name to compare with the `KeyId` of the keys it was given. There is no code path from `kid` to the file system. When no key matches, it can try every trusted key in turn ([Part 6](/notes/jwt/validating-a-token) explains `TryAllIssuerSigningKeys`), but the candidates are still only the trusted keys.
+
+**Would checking the issuer have stopped the cross-service attack?**
+No. The Labs token came from the same issuer as genuine main-API tokens, so `iss` was correct. Only the audience differs. That is exactly why the audience check is not optional whenever one issuer serves more than one API, which is almost always.
+
+**Can a replay cache stop stolen access tokens?**
+Not without breaking normal use, because a client legitimately sends the same access token on every request until it expires. Against stolen access tokens, the defences are short lifetimes, careful storage and, where available, sender-constrained tokens. Replay caches are for tokens designed to be used once.
+
+**Does encrypting the token stop these attacks?**
+Encryption (Part 10) hides the payload from readers; it does not stop a verifier from trusting the wrong things. A verifier that decrypts and then accepts `alg: none` for the inner token, or skips the inner signature, is just as broken. RFC 8725 section 3.3 warns about exactly that.
+
+## Further reading
+
+- [RFC 8725: JSON Web Token Best Current Practices](https://datatracker.ietf.org/doc/html/rfc8725): the threats (section 2) and the rules (section 3) used throughout this part
+- [RFC 7515: JSON Web Signature](https://datatracker.ietf.org/doc/html/rfc7515): the `jwk`, `jku`, `x5u`, `x5c` and `kid` header parameters
+- [RFC 7518: JSON Web Algorithms](https://datatracker.ietf.org/doc/html/rfc7518): the `none` algorithm and the HMAC key size rule
+- [RFC 9068: JWT profile for OAuth 2.0 access tokens](https://datatracker.ietf.org/doc/html/rfc9068): the `at+jwt` type
+- [Critical vulnerabilities in JSON Web Token libraries](https://auth0.com/blog/critical-vulnerabilities-in-json-web-token-libraries/) (Auth0 blog, 2015): the original write-up of `alg: none` and RS256 to HS256 confusion
+- [JSON Web Token cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/JSON_Web_Token_for_Java_Cheat_Sheet.html) (OWASP): written for Java, but the threats and defences are language-independent
+- [SQL Injection Prevention cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html) (OWASP)
+- [Path traversal](https://owasp.org/www-community/attacks/Path_Traversal) (OWASP)
+- [TokenValidationParameters.ValidAlgorithms](https://learn.microsoft.com/en-us/dotnet/api/microsoft.identitymodel.tokens.tokenvalidationparameters.validalgorithms) and [ITokenReplayCache](https://learn.microsoft.com/en-us/dotnet/api/microsoft.identitymodel.tokens.itokenreplaycache) (Microsoft Learn)
+- [RFC 9449: OAuth 2.0 Demonstrating Proof of Possession (DPoP)](https://datatracker.ietf.org/doc/html/rfc9449)

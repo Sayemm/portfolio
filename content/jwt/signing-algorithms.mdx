@@ -1,0 +1,382 @@
+---
+title: "Signing algorithms: HS256, RS256, PS256, ES256 and EdDSA"
+date: 2026-12-10
+status: written
+minutes: 15
+order: 4
+lead: "The alg header names one of a dozen signing algorithms, and the choice decides who can create tokens, who can check them, how big they are and how fast. This part explains every common JWS algorithm, the key size each one needs, and how to choose, then signs and verifies the same token with HS256, HS384, RS256, PS256 and ES256 in JwtLab, measuring size and speed."
+---
+
+Every token so far has been HS256, because that is what Cryptography Part 14 built. Real tokens use a handful of other algorithms too, most often RS256. The `alg` header names the algorithm; the **JSON Web Algorithms** standard (JWA, RFC 7518) defines what each name means, exactly enough that two independent libraries produce and accept the same bytes.
+
+This part covers each algorithm once, properly, then implements them all behind one small interface in JwtLab. The cryptography underneath was built in [Cryptography Part 7 (HMAC)](/notes/cryptography/hmac), [Part 9 (key pairs)](/notes/cryptography/key-pairs) and [Part 10 (digital signatures)](/notes/cryptography/digital-signatures); this part is about how JWTs use it.
+
+## Reading an alg name
+
+JWA names are compact codes: a family prefix and a hash size.
+
+| Prefix | Family | Key | Standard |
+| --- | --- | --- | --- |
+| `HS` | HMAC with SHA-2 | One shared secret | RFC 7518 |
+| `RS` | RSA signature, PKCS#1 v1.5 padding, with SHA-2 | RSA key pair | RFC 7518 |
+| `PS` | RSA signature, PSS padding, with SHA-2 | RSA key pair | RFC 7518 |
+| `ES` | ECDSA on a NIST curve, with SHA-2 | Elliptic curve key pair | RFC 7518 |
+| `EdDSA` (now `Ed25519`) | Edwards-curve signatures | Ed25519 or Ed448 key pair | RFC 8037, RFC 9864 |
+| `none` | No signature at all | None | RFC 7518 |
+
+The number is the SHA-2 hash size in bits: `256`, `384` or `512`. So `RS256` reads "RSA, PKCS#1 v1.5 padding, SHA-256", and `ES384` reads "ECDSA with SHA-384".
+
+## Two families: one key or two
+
+The algorithms split into two families, and that split matters more than any detail inside them.
+
+| | Symmetric: `HS*` | Asymmetric: `RS*`, `PS*`, `ES*`, `EdDSA` |
+| --- | --- | --- |
+| What produces the "signature" | An HMAC: a keyed hash | A digital signature |
+| Keys | One secret, held by signer **and** verifiers | A private key (signer only) and a public key (anyone) |
+| A verifier can also create tokens | **Yes**: same key | No: the public key cannot sign |
+| Distributing the verification key | Secretly, to every verifier | Publicly, at a URL (Part 5) |
+| Speed | Very fast | Slower, especially RSA signing |
+| Typical use | A service that issues and checks its own tokens | An identity provider issuing tokens for many APIs |
+
+Strictly speaking an HMAC is a **message authentication code**, not a signature, but JWS calls the third segment "the signature" whichever family produced it. [Cryptography Part 15](/notes/cryptography/the-jwt-flow-and-its-limits) explained why the symmetric family stops working once several services must verify: every verifier holds a key that can mint tokens for all the others.
+
+## HS256, HS384, HS512: HMAC with SHA-2
+
+Computing an `HS256` signature is exactly what Cryptography Part 14 did: HMAC-SHA256 over the signing input, with the shared secret as the key. `HS384` and `HS512` use SHA-384 and SHA-512 and produce 48- and 64-byte signatures.
+
+### The key size rule
+
+RFC 7518 is explicit: an HMAC key **must** be at least as long as the hash output. That is 32 bytes for HS256, 48 for HS384 and 64 for HS512. The demo secret, `photodrop-demo-secret-change-me-0123456789abcdef`, is 48 bytes: long enough for HS256 and HS384, too short for HS512. .NET's token library enforces this rule and refuses short keys.
+
+Length alone is not strength, though. A 48-character phrase a human chose is far easier to guess than 48 random bytes, and an attacker with one captured token can test guesses offline at enormous speed, with nobody watching. Part 7 runs such an attack against a weak secret. A real HS256 secret comes from a cryptographic random number generator ([Cryptography Part 4](/notes/cryptography/randomness)):
+
+```powershell
+$bytes = New-Object byte[] 32
+[System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+[Convert]::ToBase64String($bytes)
+```
+
+and is stored as Cryptography Part 11 described: user-secrets in development, Key Vault in production.
+
+## RS256, RS384, RS512: RSA with PKCS#1 v1.5
+
+The `RS` algorithms are RSA signatures using the oldest and most widely supported padding scheme, called **RSASSA-PKCS1-v1_5**. Padding here means the fixed structure wrapped around the hash before the RSA operation; it is what makes a signature scheme out of raw RSA ([Cryptography Part 10](/notes/cryptography/digital-signatures) explained the idea).
+
+Properties that matter for tokens:
+
+- **Key size at least 2048 bits.** RFC 7518 requires it. 2048 is the common choice for token signing (Entra's keys are 2048-bit); many guidelines recommend 3072 bits for keys expected to stay in use for many years.
+- **Signature size equals key size.** A 2048-bit key gives a 256-byte signature, which is 342 Base64URL characters. RS256 tokens are noticeably longer than HS256 ones.
+- **Deterministic.** Signing the same input with the same key always gives the same signature.
+- **Signing is slow, verifying is fast.** RSA verification uses the small public exponent 65537 and is many times faster than signing. That asymmetry suits tokens perfectly: an issuer signs each token once, and APIs verify it on every request.
+- **Universal support.** Every JWT library supports RS256. OpenID Connect requires providers to support it, which is why Entra and most identity providers sign with it.
+
+## PS256, PS384, PS512: RSA with PSS
+
+The `PS` algorithms use the same RSA keys with a newer padding scheme, **RSASSA-PSS** (Probabilistic Signature Scheme). PSS mixes a random **salt** into every signature, so signing the same token twice gives two different signatures, both valid. It has a stronger mathematical security proof than PKCS#1 v1.5, and RFC 7518 fixes its parameters: the same SHA-2 function for the hash and for the mask, and a salt as long as the hash output.
+
+In .NET, the difference between RS256 and PS256 is one argument: `RSASignaturePadding.Pkcs1` versus `RSASignaturePadding.Pss`. Same key, same speed, same signature size.
+
+Why is RS256 still more common? Support. Older libraries and some platforms lack PSS, and nobody has found a practical attack on PKCS#1 v1.5 **signatures** (its **encryption** padding is the one with a long history of attacks). If both your issuer and every verifier support PS256, it is a sound choice; if you cannot control the verifiers, RS256 is the safe default.
+
+## ES256, ES384, ES512: ECDSA
+
+The `ES` algorithms are **ECDSA** signatures, using the elliptic curve keys of [Cryptography Part 9](/notes/cryptography/key-pairs):
+
+| alg | Curve | Hash | Signature size |
+| --- | --- | --- | --- |
+| `ES256` | P-256 | SHA-256 | 64 bytes |
+| `ES384` | P-384 | SHA-384 | 96 bytes |
+| `ES512` | **P-521** (not a typo) | SHA-512 | 132 bytes |
+
+The curve is fixed by the algorithm name: an `ES256` key must be on P-256, and a verifier should reject an ES256 token whose key is on any other curve.
+
+Properties:
+
+- **Small keys, small signatures.** A P-256 key offers security comparable to a 3072-bit RSA key, with a 64-byte signature instead of 384 bytes. ES256 tokens are much shorter than RS256 ones.
+- **Randomized.** Each signature uses a fresh random number internally, so signing twice gives two different signatures. As Cryptography Part 10 warned, a reused or predictable random number reveals the private key; this is a reason to use a well-maintained library and never implement ECDSA yourself.
+- **A fixed signature layout.** An ECDSA signature is two numbers, `r` and `s`. JWS requires them as fixed-size big-endian byte arrays, concatenated: 32 + 32 bytes for P-256. That is exactly .NET's default output from `ECDsa.SignData`. Some other tools produce a DER-encoded structure instead; a JWS verifier must reject that form, and mixing the two up is a classic cause of "signatures from library X never verify in library Y".
+
+## EdDSA (Ed25519)
+
+**EdDSA** is a newer signature scheme on Edwards curves, almost always the curve **Ed25519**. It was designed to be fast and hard to misuse: signatures are deterministic, so no random number can go wrong, and the algorithm has few parameters to get wrong. Keys are 32 bytes, signatures 64 bytes.
+
+RFC 8037 added it to JOSE under the name `EdDSA`, with the curve given in the key (`"crv": "Ed25519"`). In October 2025, RFC 9864 deprecated that name, because "EdDSA" alone does not say which curve, and registered the fully specified names `Ed25519` and `Ed448` instead. New systems should use `Ed25519`; verifiers will still meet `EdDSA` in existing tokens for years.
+
+The practical catch for .NET developers: as of .NET 10, `System.Security.Cryptography` has no Ed25519 class. Using it in .NET means a third-party cryptography library, and you must also check that every token library in your system, on every platform, accepts it. That is why RS256 and ES256 remain the everyday choices in the .NET world.
+
+## none: the algorithm that is not one
+
+`"alg": "none"` declares an **unsecured JWT**: an empty signature segment, no integrity at all. It is in the standard for cases where something else already guarantees integrity, and it has no place in tokens an API receives over a network. A verifier must reject it unless it was explicitly, deliberately configured to accept it, which an API never should be. Part 7 demonstrates the attack.
+
+## Hands-on: every algorithm in JwtLab
+
+The plan: one small interface, `IJwtAlgorithm`, with three implementations (HMAC, RSA, ECDSA), then a demo that signs the same payload with each and measures the result. `Jwt.Create` from Part 2 already takes the signing step as a function, so it needs no changes.
+
+### Algorithms.cs
+
+```csharp
+using System.Security.Cryptography;
+
+// One JWS algorithm (a JWA "alg" value) bound to a key.
+public interface IJwtAlgorithm
+{
+    string Name { get; }
+    byte[] Sign(byte[] signingInput);
+    bool Verify(byte[] signingInput, byte[] signature);
+}
+
+public sealed class HmacAlgorithm : IJwtAlgorithm
+{
+    readonly byte[] _key;
+    public string Name { get; }
+
+    public HmacAlgorithm(string name, byte[] key)
+    {
+        int minimumBytes = name switch { "HS256" => 32, "HS384" => 48, "HS512" => 64,
+            _ => throw new NotSupportedException(name) };
+        if (key.Length < minimumBytes)   // RFC 7518 section 3.2: key at least as long as the hash
+            throw new ArgumentException($"{name} needs a key of at least {minimumBytes} bytes; got {key.Length}.");
+        Name = name;
+        _key = key;
+    }
+
+    public byte[] Sign(byte[] signingInput) => Name switch
+    {
+        "HS256" => HMACSHA256.HashData(_key, signingInput),
+        "HS384" => HMACSHA384.HashData(_key, signingInput),
+        _ => HMACSHA512.HashData(_key, signingInput),
+    };
+
+    public bool Verify(byte[] signingInput, byte[] signature) =>
+        CryptographicOperations.FixedTimeEquals(Sign(signingInput), signature);
+}
+
+// RS256/384/512 (PKCS#1 v1.5 padding) and PS256/384/512 (PSS padding).
+public sealed class RsaAlgorithm(string name, RSA key) : IJwtAlgorithm
+{
+    public string Name => name;
+    HashAlgorithmName Hash => Algorithms.HashFor(name);
+    RSASignaturePadding Padding => name.StartsWith("PS") ? RSASignaturePadding.Pss : RSASignaturePadding.Pkcs1;
+
+    public byte[] Sign(byte[] signingInput) => key.SignData(signingInput, Hash, Padding);
+    public bool Verify(byte[] signingInput, byte[] signature) =>
+        key.VerifyData(signingInput, signature, Hash, Padding);
+}
+
+// ES256 (P-256), ES384 (P-384), ES512 (P-521). .NET's default signature format is
+// r and s concatenated at fixed size, which is exactly what JWS requires.
+public sealed class EcdsaAlgorithm(string name, ECDsa key) : IJwtAlgorithm
+{
+    public string Name => name;
+    public byte[] Sign(byte[] signingInput) => key.SignData(signingInput, Algorithms.HashFor(name));
+    public bool Verify(byte[] signingInput, byte[] signature) =>
+        key.VerifyData(signingInput, signature, Algorithms.HashFor(name));
+}
+
+public static class Algorithms
+{
+    public static HashAlgorithmName HashFor(string alg) => alg[^3..] switch
+    {
+        "256" => HashAlgorithmName.SHA256,
+        "384" => HashAlgorithmName.SHA384,
+        "512" => HashAlgorithmName.SHA512,
+        _ => throw new NotSupportedException(alg),
+    };
+}
+```
+
+Notice what each class **binds**: an algorithm name **and** a key of the right type. An `RsaAlgorithm` can only ever verify with an RSA key; an `HmacAlgorithm` only with a secret. Part 6's validator will choose among these objects, never among loose keys, which is the design that defeats the algorithm confusion attack in Part 7.
+
+`HmacAlgorithm.Verify` recomputes and compares in constant time. The RSA and ECDSA classes call `VerifyData`, which performs the public-key check; there is nothing to "recompute" with a public key.
+
+### LabKeys.cs
+
+Key pairs generated on every run would make tokens unverifiable after a restart, so the lab saves its demo keys in a `keys` folder the first time and loads them afterwards:
+
+```csharp
+using System.Security.Cryptography;
+
+// Demo keys, created once and kept in the lab's keys folder so tokens survive a restart.
+// Real private keys belong in Key Vault (Cryptography Part 11), never in a project folder.
+public static class LabKeys
+{
+    public static RSA Rsa(string kid)
+    {
+        RSA rsa = RSA.Create();
+        string path = Path.Combine("keys", $"{kid}.rsa.pem");
+        if (File.Exists(path)) { rsa.ImportFromPem(File.ReadAllText(path)); return rsa; }
+
+        rsa.KeySize = 2048;   // generates a new 2048-bit key pair
+        Directory.CreateDirectory("keys");
+        File.WriteAllText(path, rsa.ExportPkcs8PrivateKeyPem());
+        return rsa;
+    }
+
+    public static ECDsa Ec(string kid)
+    {
+        string path = Path.Combine("keys", $"{kid}.ec.pem");
+        ECDsa ec = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        if (File.Exists(path)) { ec.ImportFromPem(File.ReadAllText(path)); return ec; }
+
+        Directory.CreateDirectory("keys");
+        File.WriteAllText(path, ec.ExportPkcs8PrivateKeyPem());
+        return ec;
+    }
+}
+```
+
+The file names use key ids: `photodrop-2026-12` for the RSA key the rest of the topic uses. Run the lab from the `jwt-lab` folder so the relative `keys` path resolves there.
+
+<Callout label="Watch out">These PEM files are unencrypted private keys sitting in a project folder: acceptable for a throwaway lab, never for anything real. Add `keys/` to `.gitignore` if the lab is in a Git repository.</Callout>
+
+### SigningDemo.cs
+
+```csharp
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+
+public static class SigningDemo
+{
+    public static void Run()
+    {
+        byte[] secret = Encoding.UTF8.GetBytes("photodrop-demo-secret-change-me-0123456789abcdef");
+        RSA rsa = LabKeys.Rsa("photodrop-2026-12");
+        ECDsa ec = LabKeys.Ec("photodrop-ec-2026-12");
+
+        IJwtAlgorithm[] algorithms =
+        [
+            new HmacAlgorithm("HS256", secret),
+            new HmacAlgorithm("HS384", secret),
+            new RsaAlgorithm("RS256", rsa),
+            new RsaAlgorithm("PS256", rsa),
+            new EcdsaAlgorithm("ES256", ec),
+        ];
+
+        const string payload = """{"iss":"https://login.photodrop.example","sub":"user-1042","aud":"https://api.photodrop.example","exp":1796890500}""";
+
+        Console.WriteLine("alg    sig bytes  token chars  same twice  verifies  tampered  sign/s    verify/s");
+        foreach (IJwtAlgorithm alg in algorithms)
+        {
+            string header = $$"""{"alg":"{{alg.Name}}","typ":"JWT","kid":"demo"}""";
+            string token = Jwt.Create(header, payload, alg.Sign);
+            string again = Jwt.Create(header, payload, alg.Sign);
+            JwtParts parts = Jwt.Split(token);
+
+            bool verifies = alg.Verify(parts.SigningInput, parts.Signature);
+            string forged = $"{parts.EncodedHeader}.{Base64Url.EncodeText(parts.PayloadJson.Replace("user-1042", "user-2077"))}.{parts.EncodedSignature}";
+            JwtParts forgedParts = Jwt.Split(forged);
+            bool tamperedVerifies = alg.Verify(forgedParts.SigningInput, forgedParts.Signature);
+
+            Console.WriteLine($"{alg.Name,-6} {parts.Signature.Length,9}  {token.Length,11}  {token == again,10}  {verifies,8}  {tamperedVerifies,8}  {PerSecond(() => alg.Sign(parts.SigningInput)),8:N0}  {PerSecond(() => alg.Verify(parts.SigningInput, parts.Signature)),8:N0}");
+        }
+
+        try { new HmacAlgorithm("HS512", secret); }
+        catch (ArgumentException e) { Console.WriteLine(e.Message); }
+    }
+
+    static double PerSecond(Action action)
+    {
+        for (int i = 0; i < 50; i++) action();          // warm up
+        var watch = Stopwatch.StartNew();
+        int count = 0;
+        while (watch.ElapsedMilliseconds < 300) { action(); count++; }
+        return count / watch.Elapsed.TotalSeconds;
+    }
+}
+```
+
+For each algorithm it signs the payload twice, verifies the genuine token, swaps Asha's `sub` for Ben's (`user-2077`) while keeping the signature, and times signing and verifying for 300 milliseconds each. The `$$"""..."""` syntax is a C# raw string literal with two dollar signs, so that `{{alg.Name}}` is an interpolation while single curly braces stay literal JSON.
+
+Add the case to `Program.cs` and run:
+
+```csharp
+    case "sign": SigningDemo.Run(); break;        // Part 4
+```
+
+```powershell
+dotnet run -- sign
+```
+
+```text
+alg    sig bytes  token chars  same twice  verifies  tampered  sign/s    verify/s
+HS256         32          251        True      True     False  1,396,873  1,153,361
+HS384         48          272        True      True     False   546,438   516,805
+RS256        256          550        True      True     False     2,039    63,952
+PS256        256          550       False      True     False     1,982    61,626
+ES256         64          294       False      True     False     6,469     5,067
+HS512 needs a key of at least 64 bytes; got 48.
+```
+
+The speed columns depend on your machine; the shape of the results does not. Reading the table:
+
+- **Signature and token size.** HS256 adds 32 bytes, ES256 64, RS256 and PS256 256. The RS256 token is more than twice the length of the HS256 one for the same claims.
+- **Same twice.** HS256, HS384 and RS256 are deterministic. PS256 and ES256 are randomized, so the second token differs from the first, and both verify.
+- **Tampered.** Every algorithm rejects the token with Ben's `sub` and Asha's signature. Integrity does not depend on which algorithm you pick.
+- **RSA's asymmetry.** RS256 signs about two thousand tokens a second but verifies tens of thousands: right for one issuer and many APIs.
+- **HMAC's speed.** Hundreds of thousands of operations a second. Speed is not the reason to avoid HS256; key distribution is.
+- **ECDSA's balance.** Signing and verifying cost about the same. Verification is slower than RSA's, signing faster.
+- **The key size rule.** The 48-byte demo secret is refused for HS512, exactly as RFC 7518 requires.
+
+## Comparing them
+
+| alg | Key | Minimum key | Signature | Deterministic | Verify speed | Support |
+| --- | --- | --- | --- | --- | --- | --- |
+| HS256 | Shared secret | 32 random bytes | 32 bytes | Yes | Fastest | Universal |
+| RS256 | RSA | 2048 bits | 256 bytes (2048-bit key) | Yes | Fast | Universal; required by OpenID Connect |
+| PS256 | RSA | 2048 bits | 256 bytes | No | Fast | Wide, not universal |
+| ES256 | P-256 | Fixed by curve | 64 bytes | No | Moderate | Wide |
+| Ed25519 (`EdDSA`) | Ed25519 | Fixed by curve | 64 bytes | Yes | Fast | Growing; not built into .NET 10 |
+
+## Choosing
+
+| Situation | Choose | Why |
+| --- | --- | --- |
+| One service issues and verifies its own tokens, nothing else verifies | HS256 with a random 32-byte secret | Simple and fast; only one holder of the key |
+| An issuer whose tokens many services, or other organizations, verify | RS256 | Public verification key, universally supported |
+| The same, and you control every verifier's library | PS256 or ES256 | Stronger padding (PS256) or much smaller tokens (ES256) |
+| Token size matters: mobile, cookies, headers near limits | ES256 | 64-byte signatures |
+| Using an identity provider such as Entra | Whatever it uses (RS256 for Entra) | The issuer chooses; the API accepts exactly that |
+| Anything over a network | Never `none` | No integrity at all |
+
+Two rules apply whatever the choice, both from the JWT Best Current Practices (RFC 8725):
+
+- **The verifier fixes the allowed algorithms.** An API configured for RS256 accepts only RS256, whatever the header says. Part 6 builds this in.
+- **One algorithm per key.** A key should be used with exactly one algorithm. An RSA key used for both RS256 and PS256, or a secret used for HS256 and HS512, widens what an attacker can try. Part 5 shows the `alg` field that records this in a published key.
+
+## Common questions
+
+**Is HS256 insecure?**
+No. With a random 256-bit secret, HMAC-SHA256 is as strong as anything here. Its weakness is organizational: every verifier holds a key that can create tokens. It is the right tool when the issuer and the only verifier are the same service.
+
+**Is RS256 "broken" because it uses old padding?**
+No practical attack against PKCS#1 v1.5 **signatures** is known; the famous attacks target PKCS#1 v1.5 **encryption**. RS256 remains the default of most identity providers. PS256 is the more modern choice where every verifier supports it.
+
+**Why is ES512 based on a 521-bit curve?**
+The name follows the hash, SHA-512. The curve that pairs with it in the NIST family is P-521. There is no P-512 curve.
+
+**Are 4096-bit RSA keys safer?**
+They work, but signatures double to 512 bytes and signing becomes several times slower, which every token pays for on every request. 2048 bits is the minimum JWA allows and what major providers use today; 3072 is a reasonable choice for long-lived keys. Rotation (Part 5) matters more than going beyond that.
+
+**Can the same RSA key sign RS256 and PS256 tokens?**
+Technically yes, since both use an RSA key pair, but you should not. RFC 8725 recommends each key be used with exactly one algorithm, and a published key should say which one in its `alg` field.
+
+**Why do ES256 signatures from another tool fail to verify in .NET?**
+Usually the signature format. JWS requires `r` and `s` concatenated at fixed length, which is .NET's default; some tools output DER-encoded signatures of about 70 to 72 bytes. A 64-byte signature for ES256 is the JWS format; anything else needs converting, or is a bug in the producer.
+
+**How is Ed25519 used in .NET?**
+As of .NET 10 there is no built-in implementation in `System.Security.Cryptography`, so it needs a third-party cryptography library, and every library that will verify your tokens must support it too. Until that is true across your systems, ES256 gives similar size benefits with built-in support.
+
+**Does a longer hash (HS512, RS512) make tokens more secure?**
+Marginally in theory, not meaningfully in practice: SHA-256 is not the weak point of any of these schemes. Key strength, key storage and validation rules matter far more. The 256 variants are the common, well-supported choice.
+
+## Further reading
+
+- [RFC 7518: JSON Web Algorithms (JWA)](https://datatracker.ietf.org/doc/html/rfc7518), section 3 defines every JWS algorithm and its key rules
+- [RFC 8037: CFRG Elliptic Curve Diffie-Hellman and Signatures in JOSE](https://datatracker.ietf.org/doc/html/rfc8037), which added EdDSA
+- [RFC 9864: Fully-Specified Algorithms for JOSE and COSE](https://datatracker.ietf.org/doc/html/rfc9864), which deprecates `EdDSA` in favour of `Ed25519` and `Ed448`
+- [RFC 8725: JSON Web Token Best Current Practices](https://datatracker.ietf.org/doc/html/rfc8725)
+- [IANA JSON Web Signature and Encryption Algorithms registry](https://www.iana.org/assignments/jose/jose.xhtml)
+- [RSA class](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.rsa), [RSASignaturePadding](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.rsasignaturepadding) and [ECDsa class](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.ecdsa) (Microsoft Learn)
+- [.NET cryptography model](https://learn.microsoft.com/en-us/dotnet/standard/security/cryptography-model) (Microsoft Learn)

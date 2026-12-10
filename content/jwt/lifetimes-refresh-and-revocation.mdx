@@ -1,0 +1,463 @@
+---
+title: "Lifetimes, refresh tokens and revocation"
+date: 2026-12-10
+status: written
+minutes: 21
+order: 9
+lead: "A JWT cannot be called back once issued, so how long it lives is a security decision. This part explains short access tokens paired with refresh tokens, builds an issuer in JwtLab that rotates refresh tokens and detects a stolen one being reused, separates sliding from absolute lifetimes, and implements the two practical ways to revoke access before expiry, a deny list by jti and a per-user token version, with an honest account of what each costs and why sign-out is hard."
+---
+
+[Cryptography Part 15](/notes/cryptography/the-jwt-flow-and-its-limits) named the problem in one sentence: because a server that validates a JWT looks nothing up, it has no place to record "this token is no longer valid". It listed three answers, short lifetimes, refresh tokens and a deny list, and left the details for later. Part 7 then showed that a stolen token is accepted as long as it is valid. This part puts the three answers together, in code, and measures what each one buys.
+
+## Lifetime is a trade-off
+
+An access token's lifetime is the distance between `iat` and `exp` (Part 3). Making it longer or shorter moves three things at once:
+
+| Lifetime | A stolen token is useful for | A disabled user or removed role keeps working for | Requests to the issuer |
+| --- | --- | --- | --- |
+| 5 minutes | at most 5 minutes | at most 5 minutes | very many |
+| 1 hour | up to an hour | up to an hour | a few per user per day |
+| 1 week | up to a week | up to a week | almost none |
+
+Neither end is right on its own. Very short tokens with no other mechanism would force the user to type a password every few minutes; very long tokens turn every leak into a long-lasting breach. Real systems pick a short access token (minutes to an hour) and add a second credential whose only job is to get new access tokens quietly. Microsoft Entra, for example, issues access tokens that live between 60 and 90 minutes by default, and refresh tokens that live 24 hours for browser apps and 90 days for most others.
+
+## Refresh tokens
+
+A **refresh token** is a credential that the client sends **only to the issuer**, never to an API, in exchange for a new access token. Its properties follow from that one rule:
+
+| | Access token | Refresh token |
+| --- | --- | --- |
+| Sent to | Every API call | Only the issuer's token endpoint |
+| Lifetime | Minutes to an hour | Hours to months |
+| Format | Usually a JWT, so APIs can validate it alone | Usually **opaque**: random bytes the issuer looks up |
+| Checked by | Signature and claims, no lookup | A database lookup at the issuer, every time |
+| Revocable | Not directly | Yes: delete or mark the row |
+
+The last two rows are the point. Refresh tokens are not stateless on purpose. Each refresh is a moment when the issuer consults its own records: is the account still active, has the user signed out, has an administrator revoked this session? If the answer is no, the refresh fails, and the client's access stops within one access-token lifetime.
+
+<Diagram title="Access and refresh tokens">
+  <DiagramRow>
+    <DiagramNode title="Client" sub="photodrop.example or its BFF" items="keeps both tokens" />
+    <DiagramArrow label="access token, every call" />
+    <DiagramNode title="API" sub="api.photodrop.example" items="validates the JWT, no lookup" />
+  </DiagramRow>
+  <DiagramRow>
+    <DiagramNode title="Client" sub="when the access token expires" items="sends the refresh token" />
+    <DiagramArrow label="refresh token, rarely" />
+    <DiagramNode title="Issuer" sub="login.photodrop.example" items="looks it up, checks the account, issues a new pair" />
+  </DiagramRow>
+</Diagram>
+
+The exact request a client sends to refresh (a `grant_type=refresh_token` form post) is part of OAuth, and the OAuth topic covers it. This part is about what the issuer does when the request arrives.
+
+### Why refresh tokens are opaque and stored hashed
+
+A refresh token never needs to be read by anyone but the issuer that created it, so there is no reason to make it a JWT. Thirty-two random bytes (Cryptography Part 4), Base64URL-encoded, are ideal: unguessable, short, and meaningless to anyone who steals them from a log.
+
+The issuer stores a **hash** of each refresh token rather than the token itself, so that a leaked copy of its database does not contain working credentials. Unlike passwords (Cryptography Part 6), the token is 256 random bits, so nobody can guess candidates and a single fast SHA-256 is enough; a slow password hash would only cost time on every refresh.
+
+## The lab: an issuer with sessions
+
+Add `Lifetimes.cs` to JwtLab. It reuses `LabIssuer` and `StrictValidator` from Part 7. One class, `TokenService`, plays both the issuer and the part of the API that checks revocation, so that the whole story fits in one file; in a real system the issuer writes the records and the API reads some of them from shared storage.
+
+First, a clock the lab can move forward, the record kept for each refresh token, and the pair handed to the client:
+
+```csharp
+using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.IdentityModel.JsonWebTokens;
+using Microsoft.IdentityModel.Tokens;
+
+// A clock the lab can move forward, so 30 days pass in a second.
+public sealed class LabClock : TimeProvider
+{
+    DateTimeOffset _now = DateTimeOffset.UtcNow;
+    public override DateTimeOffset GetUtcNow() => _now;
+    public void Advance(TimeSpan by) => _now += by;
+}
+
+// One row per refresh token the issuer has handed out. Only the hash is stored.
+public sealed class RefreshTokenRecord
+{
+    public required string UserId { get; init; }
+    public required string FamilyId { get; init; }
+    public required DateTimeOffset FamilyStartedAt { get; init; }
+    public required DateTimeOffset ExpiresAt { get; init; }
+    public bool Used { get; set; }
+    public bool Revoked { get; set; }
+}
+
+public sealed record TokenPair(string AccessToken, string RefreshToken);
+```
+
+`TimeProvider` is .NET's abstraction for "the current time", added in .NET 8 so that code depending on time can be tested. The record has two fields worth explaining before the code that uses them:
+
+- **`FamilyId`**: every refresh token descends from one sign-in. The sign-in starts a **family**; each refresh adds a token to the same family. Revoking a family revokes the whole session at once.
+- **`FamilyStartedAt`**: when the sign-in happened, which the absolute lifetime is measured from.
+
+Then the service. Issuing a pair creates a short access token (a JWT, signed as in Part 7) and a random refresh token whose hash goes into the issuer's table:
+
+```csharp
+public sealed class TokenService(LabClock clock)
+{
+    static readonly TimeSpan AccessLifetime = TimeSpan.FromMinutes(10);
+    static readonly TimeSpan RefreshIdleLifetime = TimeSpan.FromDays(14);     // sliding
+    static readonly TimeSpan RefreshAbsoluteLifetime = TimeSpan.FromDays(30); // absolute
+
+    readonly JsonWebTokenHandler _handler = new();
+    readonly SigningCredentials _signing =
+        new(new RsaSecurityKey(LabIssuer.PrivateKey) { KeyId = LabIssuer.Kid }, SecurityAlgorithms.RsaSha256);
+
+    readonly Dictionary<string, RefreshTokenRecord> _refreshTokens = new();   // key: SHA-256 of the token
+    readonly Dictionary<string, int> _tokenVersions = new();                    // per user
+    readonly Dictionary<string, DateTimeOffset> _deniedJtis = new();            // jti -> when it expires anyway
+
+    public TokenPair SignIn(string userId) =>
+        Issue(userId, familyId: Guid.NewGuid().ToString("N"), familyStartedAt: clock.GetUtcNow());
+
+    // Refresh, SignOut, SignOutEverywhere and CheckAccessTokenAsync: see the sections below.
+
+    TokenPair Issue(string userId, string familyId, DateTimeOffset familyStartedAt)
+    {
+        var now = clock.GetUtcNow();
+        var access = _handler.CreateToken(new SecurityTokenDescriptor
+        {
+            Issuer = LabIssuer.Issuer,
+            Audience = LabIssuer.Audience,
+            Subject = new ClaimsIdentity([
+                new Claim("sub", userId),
+                new Claim("role", "member"),
+                new Claim("jti", Guid.NewGuid().ToString("N")),
+                new Claim("token_version", CurrentVersion(userId).ToString(), ClaimValueTypes.Integer32),
+            ]),
+            TokenType = "at+jwt",
+            IssuedAt = now.UtcDateTime,
+            NotBefore = now.UtcDateTime,
+            Expires = (now + AccessLifetime).UtcDateTime,
+            SigningCredentials = _signing,
+        });
+
+        var refresh = Base64Url.Encode(RandomNumberGenerator.GetBytes(32));   // opaque, random, not a JWT
+        _refreshTokens[Hash(refresh)] = new RefreshTokenRecord
+        {
+            UserId = userId,
+            FamilyId = familyId,
+            FamilyStartedAt = familyStartedAt,
+            ExpiresAt = now + RefreshIdleLifetime,
+        };
+        return new TokenPair(access, refresh);
+    }
+
+    int CurrentVersion(string userId) => _tokenVersions.GetValueOrDefault(userId, 1);
+
+    static string Hash(string token) => Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(token)));
+}
+```
+
+Two claims in the access token exist only for revocation, and come back later: `jti`, a unique id per token (Part 3), and `token_version`, a private claim holding the user's current version number. `TokenType = "at+jwt"` writes the `typ` header that `StrictValidator` from Part 7 requires.
+
+## Rotation and reuse detection
+
+The simplest refresh token is reusable: the client sends the same one every time until it expires. If it leaks, the thief can refresh in parallel with the real user for weeks, and nothing looks wrong.
+
+**Rotation** changes that: each refresh token works **exactly once**. Every refresh returns a new refresh token along with the new access token, and marks the old one as used. That alone does not stop a thief who refreshes first. But it creates a signal: if a refresh token that has **already been used** arrives again, two parties hold copies of it. The issuer cannot tell which one is the legitimate client, so it does the only safe thing and revokes the whole family. Both parties are signed out; the real user signs in again, and the thief has nothing.
+
+The OAuth security best current practice (RFC 9700, section 4.14) requires exactly this choice for public clients such as browser and mobile apps: refresh tokens must either be sender-constrained (bound to a key the client holds, covered in the OAuth topic) or rotated, and when an invalidated refresh token is reused, the active one is revoked. It also recommends that refresh tokens expire after a period of inactivity.
+
+Here is `Refresh`, which goes into `TokenService`:
+
+```csharp
+    public TokenPair Refresh(string refreshToken)
+    {
+        if (!_refreshTokens.TryGetValue(Hash(refreshToken), out var record))
+            throw new SecurityTokenException("unknown refresh token");
+
+        if (record.Used)
+        {
+            // Someone presented a refresh token that was already exchanged: theft. Kill the whole family.
+            foreach (var r in _refreshTokens.Values.Where(r => r.FamilyId == record.FamilyId)) r.Revoked = true;
+            throw new SecurityTokenException("refresh token reuse detected, family revoked");
+        }
+        if (record.Revoked) throw new SecurityTokenException("refresh token revoked");
+
+        var now = clock.GetUtcNow();
+        if (now >= record.ExpiresAt) throw new SecurityTokenException("refresh token expired (idle too long)");
+        if (now >= record.FamilyStartedAt + RefreshAbsoluteLifetime)
+            throw new SecurityTokenException("session reached its absolute lifetime, sign in again");
+
+        record.Used = true;   // rotation: every refresh token works exactly once
+        return Issue(record.UserId, record.FamilyId, record.FamilyStartedAt);
+    }
+```
+
+The order of the checks matters. Reuse is tested **before** revocation and expiry, so that presenting an old token always raises the alarm, even if the family was later revoked for another reason.
+
+The demo lives in a `Lifetimes` class in the same file, with a helper that prints the outcome of a refresh:
+
+```csharp
+public static class Lifetimes
+{
+    // Tries a refresh, prints the outcome, and returns the new pair (or null).
+    static TokenPair? TryRefresh(TokenService issuer, string label, string refreshToken)
+    {
+        try
+        {
+            var pair = issuer.Refresh(refreshToken);
+            Console.WriteLine($"{label}: new pair");
+            return pair;
+        }
+        catch (SecurityTokenException ex)
+        {
+            Console.WriteLine($"{label}: FAILED, {ex.Message}");
+            return null;
+        }
+    }
+
+    public static async Task RunAsync()
+    {
+        var clock = new LabClock();
+        var issuer = new TokenService(clock);
+
+        Console.WriteLine("-- rotation and reuse detection");
+        var first = issuer.SignIn("user-1042");
+        var stolen = first.RefreshToken;                  // Ben copies it from Asha's laptop
+        var second = TryRefresh(issuer, "Asha refreshes", first.RefreshToken)!;
+        TryRefresh(issuer, "Ben replays the old refresh token", stolen);
+        TryRefresh(issuer, "Asha refreshes again", second.RefreshToken);
+
+        // ...the other three scenarios follow, below...
+    }
+}
+```
+
+Add the case to `Program.cs` and run it:
+
+```csharp
+    case "lifetimes": await Lifetimes.RunAsync(); break;             // Part 9
+```
+
+```text
+-- rotation and reuse detection
+Asha refreshes: new pair
+Ben replays the old refresh token: FAILED, refresh token reuse detected, family revoked
+Asha refreshes again: FAILED, refresh token revoked
+```
+
+Ben's copy is worthless, and so, deliberately, is Asha's newer token: she signs in again, and that new sign-in starts a family Ben has no part of. Had Ben refreshed **first**, the roles would be reversed: his refresh would succeed, and Asha's next refresh, with the now-used token, would trigger the alarm and revoke Ben's session. Either way, the theft is detected the first time both parties try to use the family.
+
+### Two practical wrinkles
+
+- **Races.** A web app with two tabs, or a mobile app that wakes up and fires two requests, can send the same refresh token twice within milliseconds, both legitimately. Strict reuse detection signs the user out. Real issuers allow a short grace window (a few seconds) during which the previous token may be repeated and returns the same new pair. A BFF (Part 8) avoids the problem by refreshing in one place.
+- **Not every issuer rotates the same way.** Microsoft's documentation for Entra says refresh tokens replace themselves with a fresh token on every use, but that the platform does **not** revoke the old refresh token when it is used, and tells apps to delete the old one themselves. Read your provider's documentation rather than assuming reuse detection.
+
+## Sliding and absolute lifetimes
+
+A refresh token needs two different limits, and mixing them up is a common source of "why was I signed out?" bugs:
+
+- A **sliding** (or idle) lifetime is measured from the **last** refresh. Each successful refresh moves the deadline forward. It ends sessions nobody is using: a laptop left in a drawer for two weeks.
+- An **absolute** lifetime is measured from the **sign-in**. No amount of activity extends it. It bounds how long any single sign-in can last, so that a session hijacked once cannot be kept alive forever by refreshing diligently.
+
+In the lab, each new refresh token gets `ExpiresAt = now + 14 days` (sliding), and the family carries `FamilyStartedAt`, checked against 30 days (absolute). The rest of the demo, appended to `RunAsync`:
+
+```csharp
+        Console.WriteLine("-- sliding and absolute lifetimes");
+        var current = issuer.SignIn("user-1042");
+        clock.Advance(TimeSpan.FromDays(10));
+        current = TryRefresh(issuer, "day 10, refresh", current.RefreshToken)!;
+        clock.Advance(TimeSpan.FromDays(10));
+        current = TryRefresh(issuer, "day 20, refresh", current.RefreshToken)!;
+        clock.Advance(TimeSpan.FromDays(11));
+        TryRefresh(issuer, "day 31, refresh", current.RefreshToken);
+
+        var idle = issuer.SignIn("user-2077");
+        clock.Advance(TimeSpan.FromDays(15));
+        TryRefresh(issuer, "Ben back after 15 idle days", idle.RefreshToken);
+```
+
+```text
+-- sliding and absolute lifetimes
+day 10, refresh: new pair
+day 20, refresh: new pair
+day 31, refresh: FAILED, session reached its absolute lifetime, sign in again
+Ben back after 15 idle days: FAILED, refresh token expired (idle too long)
+```
+
+Asha refreshed every ten days, always inside the 14-day sliding window, and was still stopped on day 31 by the absolute limit. Ben did nothing for 15 days and was stopped by the sliding limit, long before the absolute one.
+
+| Limit | Measured from | Ends | Typical value |
+| --- | --- | --- | --- |
+| Access token | Its own `iat` | Every token, quickly | 5 to 60 minutes |
+| Refresh, sliding | The last refresh | Idle sessions | Days to weeks |
+| Refresh, absolute | The sign-in | Every session, eventually | Weeks to months; a work day for sensitive apps |
+
+## Revoking access before it expires
+
+Refresh tokens make revocation possible **at the issuer**: once the family is revoked, no new access tokens are issued. They do nothing about the access token already in the client's hands, which stays valid until its `exp`, because the API never asks anyone. With a 10-minute access token, that gap is up to 10 minutes. Often that is acceptable. When it is not (a fired employee, a stolen phone, a compromised admin account), the API itself must learn about revocation, which means giving up some of the "no lookup" property. There are two common ways.
+
+### A deny list by jti
+
+Every access token carries a unique `jti`. On sign-out, the issuer adds the current access token's `jti` to a **deny list**, and the API rejects any token whose `jti` is on it. In `TokenService`:
+
+```csharp
+    public void SignOut(string refreshToken, string accessToken)
+    {
+        if (_refreshTokens.TryGetValue(Hash(refreshToken), out var record))
+            foreach (var r in _refreshTokens.Values.Where(r => r.FamilyId == record.FamilyId)) r.Revoked = true;
+
+        // The access token stays valid until exp unless the API checks a deny list.
+        var jwt = new JsonWebToken(accessToken);
+        _deniedJtis[jwt.Id] = jwt.ValidTo;
+    }
+```
+
+The deny list stores each `jti` with the token's own expiry, because an entry is only needed until then: after `exp`, the lifetime check rejects the token anyway, and the entry can be deleted. That bounds the list's size to the tokens revoked within one access-token lifetime, which is small.
+
+### A token version per user
+
+A deny list revokes specific tokens. Often the need is broader: "sign this user out **everywhere**", after a password change, a lost phone, or a role being removed. Listing every token the user holds is impractical. Instead, keep a **version number per user**. Every access token carries the version that was current when it was issued; the API compares it with the current one; bumping the number invalidates every token issued before, on every device, in one write:
+
+```csharp
+    public void SignOutEverywhere(string userId) =>
+        _tokenVersions[userId] = CurrentVersion(userId) + 1;
+```
+
+A complete implementation would also revoke the user's refresh token families. ASP.NET Core Identity has the same idea built in for cookies: the **security stamp**, a random value per user that changes when the password changes and invalidates existing sign-in cookies.
+
+### The API side
+
+Both checks run **after** normal validation, because only a genuine token's `jti` and version mean anything:
+
+```csharp
+    // What the API runs on every request, after the normal checks.
+    public async Task<string> CheckAccessTokenAsync(string accessToken)
+    {
+        var result = await _handler.ValidateTokenAsync(accessToken, StrictValidator.Parameters());
+        if (!result.IsValid) return $"REJECTED: {result.Exception.Message}";
+
+        var jti = (string)result.Claims["jti"];
+        var sub = (string)result.Claims["sub"];
+        var version = Convert.ToInt32(result.Claims["token_version"]);
+
+        if (_deniedJtis.ContainsKey(jti)) return "REJECTED: jti is on the deny list";
+        if (version != CurrentVersion(sub)) return $"REJECTED: token_version {version}, user is now at {CurrentVersion(sub)}";
+        return $"ACCEPTED as {sub}";
+    }
+```
+
+and the two scenarios, placed in `RunAsync` between the rotation demo and the lifetime demo:
+
+```csharp
+        Console.WriteLine("-- sign out and the deny list");
+        var session = issuer.SignIn("user-1042");
+        Console.WriteLine($"before sign-out: {await issuer.CheckAccessTokenAsync(session.AccessToken)}");
+        issuer.SignOut(session.RefreshToken, session.AccessToken);
+        Console.WriteLine($"after sign-out : {await issuer.CheckAccessTokenAsync(session.AccessToken)}");
+        TryRefresh(issuer, "refresh after sign-out", session.RefreshToken);
+
+        Console.WriteLine("-- sign out everywhere with a token version");
+        var laptop = issuer.SignIn("user-1042");
+        var phone = issuer.SignIn("user-1042");
+        issuer.SignOutEverywhere("user-1042");
+        Console.WriteLine($"laptop: {await issuer.CheckAccessTokenAsync(laptop.AccessToken)}");
+        Console.WriteLine($"phone : {await issuer.CheckAccessTokenAsync(phone.AccessToken)}");
+        var fresh = issuer.SignIn("user-1042");
+        Console.WriteLine($"fresh sign-in: {await issuer.CheckAccessTokenAsync(fresh.AccessToken)}");
+```
+
+```text
+-- sign out and the deny list
+before sign-out: ACCEPTED as user-1042
+after sign-out : REJECTED: jti is on the deny list
+refresh after sign-out: FAILED, refresh token revoked
+-- sign out everywhere with a token version
+laptop: REJECTED: token_version 1, user is now at 2
+phone : REJECTED: token_version 1, user is now at 2
+fresh sign-in: ACCEPTED as user-1042
+```
+
+The token that was perfectly valid a moment earlier is refused immediately after sign-out, and so is the refresh token. Bumping the version cut off two devices at once, while a fresh sign-in, carrying version 2, works.
+
+### What these checks cost
+
+Both checks are lookups, on every request, which is precisely what JWTs were chosen to avoid. The cost can be kept small, but it is not zero:
+
+| | Deny list by `jti` | Version per user |
+| --- | --- | --- |
+| Revokes | One token | Every token of one user |
+| Data | Revoked `jti` values, each kept until its `exp` | One number per user who was ever revoked |
+| Where it lives | A shared cache (for example Redis) every API instance reads | Same, or the user table with a short cache |
+| Failure mode | Cache down: fail closed (reject) or fail open (accept)? A decision to make deliberately | Same |
+| Typical use | "Sign out this device now" | Password change, account disabled, role removed |
+
+A useful middle ground is to check these lists only on **sensitive** endpoints (changing an email address, deleting albums, payments) and rely on short lifetimes everywhere else.
+
+### Other approaches, briefly
+
+- **Introspection.** The API asks the issuer about every token (or every token it has not seen recently). That is RFC 7662, and with it the token can be opaque. It is the deny list taken to its conclusion. The OAuth topic covers it.
+- **Events from the issuer.** Microsoft Entra's **continuous access evaluation** lets the issuer notify services such as Exchange and SharePoint about critical events (account disabled, password reset, refresh tokens revoked by an administrator, high user risk) so that they reject tokens in near real time. Because revocation then no longer depends on expiry, tokens in those sessions can live up to 28 hours. It requires the API and the client to support the protocol, so it is not something a custom API gets for free.
+
+## Why sign-out is hard with JWTs
+
+Putting it all together, here is what can actually happen when Asha clicks **Sign out** in PhotoDrop:
+
+| Step | Effect | Who does it |
+| --- | --- | --- |
+| The client deletes its copies of both tokens | This device stops sending them | Client |
+| The client asks the issuer to revoke the refresh token (RFC 7009) | No new access tokens for this session | Client, then issuer |
+| The issuer adds the access token's `jti` to a deny list | The current access token stops working immediately, at APIs that check | Issuer, then API |
+| Nothing else | Any copy of the access token keeps working until `exp` at APIs that do not check | Nobody |
+
+Without the deny list, "signed out" means "signed out on this device, and everywhere else within one access-token lifetime". That is the honest promise of a JWT system, and it is usually fine **if** access tokens are short. It is the main reason the answer to "how long should my access tokens live?" is "as short as your issuer can handle".
+
+<Callout label="Why it matters">If your product promises that "sign out of all devices" or "disable account" takes effect immediately, write down which mechanism makes that true. With plain JWTs and no lookup, it is not true, and the gap equals the access token lifetime.</Callout>
+
+## Choosing numbers for PhotoDrop
+
+| Setting | PhotoDrop web (through a BFF) | PhotoDrop mobile app | Why |
+| --- | --- | --- | --- |
+| Access token | 10 minutes | 10 minutes | Small theft window; issuer load is fine |
+| Refresh rotation | Yes, with a few seconds' grace | Yes | Detects stolen refresh tokens |
+| Refresh sliding lifetime | 1 day | 14 days | Phones are personal; browsers are often shared |
+| Refresh absolute lifetime | 7 days | 90 days | Bounds a hijacked session |
+| Deny list | On sign-out, for sensitive endpoints | Same | Immediate effect where it matters |
+| Token version | On password change and account disable | Same | Sign out everywhere |
+
+These are a reasonable starting point for a consumer app with personal data, not a standard; a banking app would choose much shorter values, an internal tool longer ones.
+
+## Common questions
+
+**Why not just make the access token live for a day and skip refresh tokens?**
+Because every leaked token would then be useful for a day, and a disabled user would keep access for a day. Refresh tokens let access tokens stay short without asking for the password again, and give the issuer a regular chance to say no.
+
+**Is a refresh token a JWT?**
+It can be, but it does not need to be, and opaque random values are simpler and safer: nothing to decode, nothing to validate without the issuer, and the issuer has to look it up anyway. Entra's documentation describes its refresh tokens as encrypted so that only the platform can read them; to the client they are opaque strings.
+
+**Where should the client keep the refresh token?**
+Wherever Part 8 says the most sensitive credential goes: in a BFF on the server side for browser apps, in the operating system's protected storage for native apps, and never in `localStorage`. A refresh token is worth far more to a thief than an access token, because it keeps producing new ones.
+
+**Does rotating refresh tokens mean the old access token stops working?**
+No. Rotation applies to refresh tokens. Each access token keeps working until its own `exp`, unless a deny list or version check is in place.
+
+**Can the deny list be kept in memory on each API instance?**
+Only with one instance. With several, a sign-out recorded on one instance would be unknown to the others. The deny list and version table need a shared store, usually a cache, and a deliberate decision about what happens when that store is unreachable.
+
+**What is the difference between a token version and ASP.NET Core Identity's security stamp?**
+Same idea, different carrier. The security stamp is stored in the user record and embedded in the sign-in cookie; ASP.NET Core periodically compares the two and signs the user out when they differ. A token version does the same for JWTs, compared on each request or on sensitive ones.
+
+**Why does reuse detection revoke the legitimate user's session too?**
+Because the issuer cannot know which of the two parties is legitimate. Both hold a copy of the same family. Revoking everything is the only response that guarantees the thief loses access; the real user pays with one extra sign-in.
+
+**How long should the grace window for concurrent refreshes be?**
+Seconds, not minutes: long enough for two requests fired at the same moment, short enough that a thief cannot exploit it. Within the window, the issuer should return the same new pair rather than a second one, so the family does not fork.
+
+## Further reading
+
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://datatracker.ietf.org/doc/html/rfc9700), section 4.14: refresh token protection, rotation, reuse and inactivity expiry
+- [RFC 6749: The OAuth 2.0 Authorization Framework](https://datatracker.ietf.org/doc/html/rfc6749), sections 1.5 and 6: refresh tokens
+- [RFC 7009: OAuth 2.0 Token Revocation](https://datatracker.ietf.org/doc/html/rfc7009)
+- [RFC 7519: JSON Web Token](https://datatracker.ietf.org/doc/html/rfc7519), section 4.1.7: the `jti` claim
+- [Refresh tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens) (Microsoft Learn): lifetimes, replacement on use, revocation events
+- [Configurable token lifetimes in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/configurable-token-lifetimes) (Microsoft Learn)
+- [Continuous access evaluation](https://learn.microsoft.com/en-us/entra/identity/conditional-access/concept-continuous-access-evaluation) (Microsoft Learn)
+- [Session Management cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) (OWASP): idle and absolute timeouts

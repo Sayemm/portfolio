@@ -1,0 +1,361 @@
+---
+title: "Why tokens exist: sessions, self-contained tokens and what stateless costs"
+date: 2026-12-10
+status: written
+minutes: 13
+order: 1
+lead: "Before taking a JWT apart, it is worth asking why it exists at all. This part traces the same PhotoDrop sign-in twice, once with a server-side session and once with a self-contained token, simulates both in PowerShell, and then counts what being stateless really costs. It ends with when a plain session cookie is the better choice, and the difference between opaque and structured tokens."
+---
+
+HTTP forgets every request as soon as it has answered it ([HTTP Part 8](/notes/http/cookies-and-sessions) showed this with raw requests). Yet Asha signs in to PhotoDrop once and stays signed in for the rest of the day. Something carries "this is still Asha" from one request to the next.
+
+There are two fundamentally different ways to do that:
+
+1. **The server remembers.** It keeps a record of who signed in, and hands the browser a meaningless ticket number that points to that record. This is a **server-side session**.
+2. **The client carries the proof.** The server writes "this is Asha, a member, until 09:15" on a slip, signs it, and hands the slip over. On every request, the client shows the slip, and the server checks the signature. This is a **self-contained token**, and a JWT is the most common format for one.
+
+Both work. Both are used by large, well-run systems. They fail in different ways, and the choice between them is a trade-off, not a matter of old versus modern. This part traces both, then looks at the trade-off honestly.
+
+## Trace 1: PhotoDrop with server-side sessions
+
+In the first design, PhotoDrop's web app and its data live on one site, `https://photodrop.example`.
+
+### Sign in
+
+Asha submits her email and password once:
+
+```http
+POST /signin HTTP/1.1
+Host: photodrop.example
+Content-Type: application/x-www-form-urlencoded
+
+email=asha%40example.com&password=correct+horse+battery+staple
+```
+
+The server checks the password against its stored hash ([Cryptography Part 6](/notes/cryptography/hashing-passwords)), then does two things:
+
+1. Generates a **session id**: 32 random bytes from a cryptographic random number generator ([Cryptography Part 4](/notes/cryptography/randomness)), encoded as text.
+2. Stores a row in a **session store** (server memory, a database table, or a cache such as Redis): session id maps to user `user-1042`, role `member`, signed in at 08:00.
+
+It answers with a cookie that holds only the id:
+
+```http
+HTTP/1.1 302 Found
+Location: /albums
+Set-Cookie: __Host-session=Tq3v9Ck2pWm0xR7aLs4dYh8uJ1eNb6Gz-KfQo5iVtUc; Path=/; Secure; HttpOnly; SameSite=Lax
+```
+
+### Every later request
+
+The browser sends the cookie back automatically:
+
+```http
+GET /albums HTTP/1.1
+Host: photodrop.example
+Cookie: __Host-session=Tq3v9Ck2pWm0xR7aLs4dYh8uJ1eNb6Gz-KfQo5iVtUc
+```
+
+The server looks the id up in the session store, finds Asha's row, and serves her albums. The cookie value itself means nothing. All the meaning is on the server.
+
+<Diagram title="Server-side session: the meaning lives on the server">
+  <DiagramRow>
+    <DiagramNode title="Browser" sub="holds a random id" items="cookie: session id" />
+    <DiagramArrow label="id on every request" />
+    <DiagramNode title="Web server" sub="photodrop.example" items="looks up the id on every request" />
+    <DiagramArrow label="lookup" />
+    <DiagramNode title="Session store" sub="memory, SQL or Redis" items="id: user-1042, member, 08:00" />
+  </DiagramRow>
+</Diagram>
+
+## Trace 2: PhotoDrop with self-contained tokens
+
+In the second design, PhotoDrop has grown. A sign-in server at `https://login.photodrop.example` checks passwords; the API at `https://api.photodrop.example` serves albums to the web app, to a mobile app, and to a thumbnail service.
+
+### Sign in
+
+The password goes to the sign-in server, once:
+
+```http
+POST /token HTTP/1.1
+Host: login.photodrop.example
+Content-Type: application/x-www-form-urlencoded
+
+username=asha%40example.com&password=correct+horse+battery+staple
+```
+
+The sign-in server checks the password, then writes the facts it wants the API to know into a JSON payload, signs it, and returns it:
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"access_token":"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InBob3RvZHJvcC0yMDI2LTEyIn0.eyJpc3MiOi...","token_type":"Bearer","expires_in":900}
+```
+
+Inside the token, readable by anyone who decodes it, are claims such as:
+
+```json
+{
+  "iss": "https://login.photodrop.example",
+  "sub": "user-1042",
+  "aud": "https://api.photodrop.example",
+  "role": "member",
+  "exp": 1796890500
+}
+```
+
+The sign-in server does **not** need to store anything about this token. (A real sign-in server sends the password in a different way, as the OAuth topic shows; the point here is only what comes back.)
+
+### Every later request
+
+The client attaches the token itself, in the `Authorization` header:
+
+```http
+GET /albums HTTP/1.1
+Host: api.photodrop.example
+Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InBob3RvZHJvcC0yMDI2LTEyIn0.eyJpc3MiOi...
+```
+
+The API verifies the signature with the sign-in server's public key, checks that the token is for it and not expired, and reads `sub` and `role` straight from the payload. It never calls the sign-in server and never queries a session table. All the meaning travels with the request.
+
+<Diagram title="Self-contained token: the meaning travels with the request">
+  <DiagramRow>
+    <DiagramNode title="Sign-in server" sub="login.photodrop.example" items="checks the password, signs a token" />
+    <DiagramArrow label="token, once" />
+    <DiagramNode title="Client" sub="web, mobile, service" items="sends the token on every request" />
+    <DiagramArrow label="token" />
+    <DiagramNode title="API" sub="api.photodrop.example" items="checks the signature with a public key, no lookup" />
+  </DiagramRow>
+</Diagram>
+
+## Side by side
+
+| | Server-side session | Self-contained token (JWT) |
+| --- | --- | --- |
+| What the client holds | A random id, meaningless on its own | Signed claims, readable by the holder |
+| Where the truth lives | In the session store | In the token, until it expires |
+| Work per request | A lookup in the store | A signature check, using a cached key |
+| Shared infrastructure | Every server needs the same store | Every API needs the issuer's public key |
+| Sign out | Delete the row: the id is dead instantly | The token stays valid until `exp` |
+| Change Asha's role | Update the row: next request sees it | Old tokens keep the old role until they expire |
+| Other APIs and domains | Hard: the cookie belongs to one site, the store to one app | Easy: any API that trusts the issuer can verify |
+| Mobile apps, scripts, services | Possible, but cookies are a browser feature | Natural: a header any client can set |
+| Size on each request | About 40 characters | Hundreds of characters, growing with claims |
+| If the store or issuer is down | Every request fails | Existing tokens keep working until they expire |
+
+Neither column wins every row. The rest of this part explains the rows that matter most.
+
+## Hands-on: both designs in PowerShell
+
+The quickest way to feel the difference is to simulate both and then do the two things that hurt: suspend a user, and sign out. This uses Windows PowerShell 5.1 (or PowerShell 7) and the helper functions from [Cryptography Part 14](/notes/cryptography/a-jwt-built-from-these-pieces), plus a short HS256 token maker.
+
+```powershell
+function ConvertTo-Base64Url([byte[]] $bytes) {
+    [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+function ConvertFrom-Base64Url([string] $text) {
+    $text = $text.Replace('-', '+').Replace('_', '/')
+    switch ($text.Length % 4) { 2 { $text += '==' } 3 { $text += '=' } }
+    [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($text))
+}
+
+$secret = 'photodrop-demo-secret-change-me-0123456789abcdef'   # demo only
+
+# Design 2: a self-contained HS256 token
+function New-Hs256Token([string] $payloadJson) {
+    $h = ConvertTo-Base64Url ([Text.Encoding]::UTF8.GetBytes('{"alg":"HS256","typ":"JWT"}'))
+    $p = ConvertTo-Base64Url ([Text.Encoding]::UTF8.GetBytes($payloadJson))
+    $hmac = [System.Security.Cryptography.HMACSHA256]::new([Text.Encoding]::UTF8.GetBytes($secret))
+    $s = ConvertTo-Base64Url ($hmac.ComputeHash([Text.Encoding]::ASCII.GetBytes("$h.$p")))
+    "$h.$p.$s"
+}
+function Get-TokenUser([string] $token) {
+    $parts = $token.Split('.')
+    $hmac = [System.Security.Cryptography.HMACSHA256]::new([Text.Encoding]::UTF8.GetBytes($secret))
+    $expected = ConvertTo-Base64Url ($hmac.ComputeHash([Text.Encoding]::ASCII.GetBytes("$($parts[0]).$($parts[1])")))
+    if ($expected -ne $parts[2]) { return 'rejected: bad signature' }
+    $claims = ConvertFrom-Base64Url $parts[1] | ConvertFrom-Json
+    if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge $claims.exp) { return 'rejected: expired' }
+    "$($claims.sub) ($($claims.role))"
+}
+
+# Design 1: a session store, here just a hashtable in memory
+$sessions = @{}
+function New-Session([string] $userId, [string] $role) {
+    $bytes = New-Object byte[] 32
+    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $id = ConvertTo-Base64Url $bytes
+    $sessions[$id] = @{ sub = $userId; role = $role }
+    $id
+}
+function Get-SessionUser([string] $id) {
+    $entry = $sessions[$id]
+    if ($null -eq $entry) { return 'rejected: unknown session' }
+    "$($entry.sub) ($($entry.role))"
+}
+```
+
+Now sign Asha in both ways and use both credentials:
+
+```powershell
+$sessionId = New-Session 'user-1042' 'member'
+$exp = [DateTimeOffset]::UtcNow.AddMinutes(15).ToUnixTimeSeconds()
+$token = New-Hs256Token "{`"sub`":`"user-1042`",`"role`":`"member`",`"exp`":$exp}"
+
+"Session id: $($sessionId.Length) chars   Token: $($token.Length) chars"
+"Session says: $(Get-SessionUser $sessionId)"
+"Token says:   $(Get-TokenUser $token)"
+```
+
+```text
+Session id: 43 chars   Token: 151 chars
+Session says: user-1042 (member)
+Token says:   user-1042 (member)
+```
+
+Both work. Now an administrator suspends Asha's account, which in a real system means updating her record:
+
+```powershell
+$sessions[$sessionId].role = 'suspended'
+"Session says: $(Get-SessionUser $sessionId)"
+"Token says:   $(Get-TokenUser $token)"
+```
+
+```text
+Session says: user-1042 (suspended)
+Token says:   user-1042 (member)
+```
+
+The session reflects the change on the very next request. The token still says `member`, because it is a signed statement about the past, and nothing on the server can edit it. Finally, Asha signs out:
+
+```powershell
+$sessions.Remove($sessionId)
+"Session says: $(Get-SessionUser $sessionId)"
+"Token says:   $(Get-TokenUser $token)"
+```
+
+```text
+Session says: rejected: unknown session
+Token says:   user-1042 (member)
+```
+
+The session id is dead. The token, if anyone copied it, keeps working for the rest of its fifteen minutes. That single output is the core of the trade-off.
+
+## What "stateless" really costs
+
+[Cryptography Part 15](/notes/cryptography/the-jwt-flow-and-its-limits) explained why JWTs are called **stateless**: the API keeps nothing about the signed-in user between requests. That is true, and it is valuable. It is also easy to over-sell. Here is the full bill.
+
+### 1. Revocation is slow
+
+As the hands-on showed, a token cannot be "deleted". Sign-out, password changes, account suspension and stolen-token response all have to wait for `exp`, unless the API adds a check against some stored list, which is state again. Part 9 covers the options: short lifetimes, refresh tokens, deny lists and per-user token versions.
+
+### 2. The claims go stale
+
+A token is a snapshot. If Asha is promoted to `admin`, her current token still says `member`; if she is demoted, it still says `admin`. The more an API relies on claims that change (roles, group memberships, subscription tier), the more stale data it acts on. A common answer is to keep slowly changing facts, such as the user id, in the token, and look up fast-changing ones, such as account status, in the API's own data.
+
+### 3. Every request carries the weight
+
+A session id is about 40 characters. A modest JWT is a few hundred; one with many roles or groups can be many kilobytes, and it travels on every single request, including image loads. Part 3 measures this and shows what Microsoft Entra does when a user is in too many groups to fit.
+
+### 4. Keys replace the session store as the critical thing
+
+With sessions, the store is the thing to protect and keep available. With JWTs, it is the signing key: whoever holds it can mint a token for any user. Key storage, rotation and publication ([Cryptography Part 11](/notes/cryptography/keys-in-real-life), and Part 5 here) become operational work that sessions never needed.
+
+### 5. Clocks matter
+
+A token's validity is decided by comparing `exp` and `nbf` with the API server's clock. A server whose clock drifts by ten minutes rejects valid tokens or accepts expired ones. Part 6 covers clock skew.
+
+### 6. The holder can read it
+
+The payload is encoded, not encrypted. Anything in it is visible to the user, to browser extensions, and to any log the token lands in. A session id reveals nothing.
+
+### 7. Somebody is still stateful
+
+"Stateless" describes the **API**. The sign-in server usually keeps plenty of state: the user's sign-in session, refresh tokens, consent records. JWTs move state to where it is cheap to keep, rather than abolishing it.
+
+<NoteToSelf>"JWTs are stateless, so they scale and sessions do not." Not quite. A session store in Redis serves enormous sites without trouble. What JWTs really buy is that **separate services** can verify the same credential without sharing a store or calling the issuer. If there is only one app on one site, that benefit mostly disappears, and the costs above remain.</NoteToSelf>
+
+## When a session cookie is the better choice
+
+Given that bill, a server-side session (or an encrypted session cookie) is often the better tool:
+
+| Situation | Better fit | Why |
+| --- | --- | --- |
+| One web app, server-rendered pages, same site | Session cookie | The browser handles it, `HttpOnly` keeps scripts away from it, and sign-out is instant |
+| Must cut access instantly (banking, admin consoles) | Session, or very short tokens plus checks | A token cannot be recalled |
+| A single-page app talking to its own backend on the same site | Session cookie, often with the backend-for-frontend pattern (Part 8) | Keeps tokens out of JavaScript entirely |
+| Several APIs, owned by different teams, trusting one sign-in server | JWT | Each API verifies independently with a public key |
+| Mobile apps, desktop apps, scripts, service-to-service calls | JWT (or another bearer token) | No browser, so no cookie machinery |
+| Third-party apps acting for a user | Token issued through OAuth | The OAuth topic covers this |
+
+The OWASP Session Management Cheat Sheet covers server-side sessions in depth as a standard, well-understood way to keep web users signed in, and ASP.NET Core's cookie authentication ([HTTP Part 8](/notes/http/cookies-and-sessions)) works well for a single site.
+
+<Callout label="Why it matters">A JWT stored in browser JavaScript and sent to an API on the same site as the page often has all of the costs above and none of the benefits. Many security incidents start with "we used JWTs because that is what modern apps do".</Callout>
+
+## Opaque tokens and structured tokens
+
+There is a second, separate question hiding in "sessions versus tokens": can the holder read the credential?
+
+- An **opaque token** is a random string with no meaning to anyone except the server that issued it, which looks it up. A session id is an opaque token. So are many API tokens, often with a recognizable prefix ([Cryptography Part 4](/notes/cryptography/randomness) built one).
+- A **structured token** carries its meaning inside, in a format others can parse. A JWT is a structured token.
+
+Combining this with where the truth lives gives four possibilities, and all four exist:
+
+| | Truth on the server | Truth inside the credential |
+| --- | --- | --- |
+| **Holder cannot read it** | Classic session id; opaque OAuth access token | ASP.NET Core's encrypted authentication cookie; an encrypted JWT (Part 10) |
+| **Holder can read it** | Rare | A signed JWT |
+
+The bottom-right cell is the one this topic is about. The top-right cell surprises people: ASP.NET Core's cookie authentication stores the user's claims **inside** the cookie, encrypted with the Data Protection system, so it is self-contained like a JWT (no store, hard to revoke) yet opaque to the browser.
+
+### How an API checks an opaque access token
+
+An API that receives an opaque token cannot verify it alone. It asks the issuer, through a standard called **token introspection** (RFC 7662): it posts the token to the issuer's introspection endpoint and gets back JSON saying whether the token is active, who it belongs to, and its scopes. Revoking is instant, at the price of a network call per request (usually cached briefly). The OAuth topic covers introspection in detail.
+
+### Opaque to whom?
+
+A structured token can still be opaque **by contract**. Microsoft's documentation tells client applications to treat Entra access tokens as opaque strings: the token is meant for the API, its format may change, and tokens for some Microsoft APIs are not JWTs you can decode at all. Clients should use the token response's own fields, such as `expires_in`. So "can it be decoded" and "should this party decode it" are different questions. The API decodes; the client usually should not.
+
+## Choosing, in one table
+
+| Question | If yes, lean towards |
+| --- | --- |
+| Is the client a browser, and is the API on the same site? | A session cookie |
+| Must access be revocable instantly? | A session, an opaque token with introspection, or very short JWTs |
+| Will several independent APIs or services verify the credential? | JWTs signed with a key pair |
+| Are there non-browser clients? | Bearer tokens, usually JWTs |
+| Is a third-party app acting for the user? | OAuth access tokens (opaque or JWT) |
+
+Most real systems mix them: a session cookie between the browser and its own backend, JWTs between services, and refresh tokens kept on the server. The rest of this topic gives you the depth to make the JWT part of that mix safe.
+
+## Common questions
+
+**Is a JWT more secure than a session cookie?**
+Neither is inherently more secure. A session id reveals nothing and can be revoked instantly; a JWT can be verified anywhere without a lookup. The security depends far more on how each is stored, transported and checked. Parts 7 and 8 cover the ways tokens go wrong.
+
+**Can a JWT be put in a cookie?**
+Yes. A cookie is only a transport, and a JWT is only a format. Putting a JWT in an `HttpOnly` cookie gives the browser-side protections of cookies with a self-contained credential. Part 8 compares this with the other storage options.
+
+**If the API does not look anything up, how does it know the user still exists?**
+It does not, unless it checks. That is the stale-claims cost. APIs that must know, for example before a payment, check their own records for the user in `sub`. Short token lifetimes keep the gap small for everything else.
+
+**Does "stateless" mean the API stores nothing at all?**
+It means the API stores nothing per signed-in user to authenticate a request. It still holds the issuer's public keys (cached), its own business data, and often a small deny list. The sign-in server stays stateful.
+
+**Why do big identity providers use JWTs if revocation is hard?**
+Because they issue tokens to thousands of independent APIs, and asking the provider on every request would not scale. They limit the risk with short access token lifetimes (Entra's default is a random value between 60 and 90 minutes) and long-lived refresh tokens that they can revoke centrally.
+
+**What is a reference token?**
+Another name for an opaque token: a random handle that refers to data stored by the issuer, checked by looking it up or through introspection.
+
+**Is a session id a kind of token?**
+In the broad sense, yes: it is a bearer credential that whoever holds it can use. Everything said about not leaking tokens in URLs and logs applies to session ids too.
+
+## Further reading
+
+- [Session Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) (OWASP)
+- [Session and state management in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/app-state) (Microsoft Learn)
+- [Use cookie authentication without ASP.NET Core Identity](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/cookie) (Microsoft Learn)
+- [Access tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens) (Microsoft Learn), including why clients treat access tokens as opaque
+- [RFC 7662: OAuth 2.0 Token Introspection](https://datatracker.ietf.org/doc/html/rfc7662)
+- [RFC 6750: Bearer Token Usage](https://datatracker.ietf.org/doc/html/rfc6750)
