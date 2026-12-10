@@ -1,0 +1,335 @@
+---
+title: "Opening a TCP connection"
+date: 2026-12-05
+status: written
+minutes: 22
+order: 16
+lead: "Before a single byte of a web page moves, two machines run a three-message ritual called the TCP handshake. This part walks through it number by number, explains what 'connection refused' and 'timed out' really mean, and then watches a real handshake in Wireshark."
+---
+
+## Where this part picks up
+
+The [Layer 4 part](/notes/networking/layer-four-and-ports) introduced TCP in one paragraph: it is connection-oriented, it opens with a three-way handshake, and it delivers bytes reliably and in order. It promised that the inner mechanics would come later. This part and the next are that "later".
+
+This part covers the opening: why TCP bothers with a connection at all, the exact three messages of the handshake, what the numbers inside them mean, and what you see when the opening fails. The next part, [How TCP keeps data in order](/notes/networking/how-tcp-keeps-data-in-order), covers what happens once the connection is open.
+
+The running example is a laptop on a home Wi-Fi network reaching the PhotoDrop API. The laptop has the private address `192.168.1.20`. The API, `api.photodrop.example`, answers on the public address `203.0.113.10`, port `443` (HTTPS). How the name turns into the address is the subject of a later DNS part; for now, assume the laptop already knows `203.0.113.10`.
+
+## The problem: IP makes no promises
+
+Recall what the layers below TCP actually offer. IP (Layer 3) moves a packet from one host toward another, hop by hop, through routers. That is all it does. IP makes no promise that a packet arrives, no promise that packets arrive in the order they were sent, and no promise that a packet arrives only once. A router with a full queue simply drops packets. Two packets can take different paths and overtake each other. A confused device can deliver a duplicate. This style of delivery is called **best effort**.
+
+For many uses that is not good enough. If the laptop uploads a photo to PhotoDrop and one chunk in the middle goes missing, the photo is corrupt. If two chunks swap places, the photo is corrupt. Something has to notice gaps, ask for missing pieces again, put pieces back in order and throw away duplicates. That something is TCP.
+
+To do that job, both ends need to keep notes. The sender needs to remember what it has sent and what has been confirmed. The receiver needs to remember what it has received so far and what it is waiting for. These notes are per conversation, and they have to start from an agreed point. That agreement is what a **connection** is: two hosts that have each set aside a small block of memory describing the same conversation, and have agreed on where counting starts.
+
+<Callout label="A connection is not a wire">
+A TCP connection is not a circuit or a reserved path through the network. Routers in the middle know nothing about it; they forward each packet independently, exactly as before. The connection exists only as state (memory) on the two end hosts. If both hosts forgot about it, nothing in between would notice.
+</Callout>
+
+## Segments: what TCP actually sends
+
+TCP takes the bytes an application wants to send and cuts them into pieces. Each piece, with a TCP header in front, is called a **segment**. The segment goes inside an IP packet (the encapsulation from the earlier part), and the packet goes inside a frame for the local link.
+
+The TCP header carries, among other things:
+
+- **Source port and destination port**: which program on each end (from the Layer 4 part).
+- **Sequence number**: a 32-bit number saying where this segment's data sits in the byte stream.
+- **Acknowledgement number**: a 32-bit number saying which byte the sender expects next from the other side.
+- **Flags**: single on/off bits that mark what kind of segment this is. The ones that matter now are `SYN` (synchronise: "let's start, here is my starting number"), `ACK` (the acknowledgement number field is valid), `FIN` (finished sending), and `RST` (reset: "abort, this conversation is not valid").
+- **Window**: how much more data the sender of this segment is willing to receive right now (the next part explains it).
+
+## Sequence numbers in one paragraph
+
+TCP numbers **bytes**, not segments. Every byte one side sends gets a position number. If a side starts counting at 1000 and sends 500 bytes, those bytes are numbered 1000 to 1499, and the next byte it sends will be 1500. A segment's sequence number is the position of its first byte.
+
+Each direction has its own independent counter. The laptop numbers the bytes it sends; the server numbers the bytes it sends. Neither side starts at zero. Each picks a starting value, called the **initial sequence number** (ISN). The TCP standard, RFC 9293, requires that the ISN be based on a clock and recommends mixing in a secret, unguessable value per connection. The reason is safety: an old, delayed segment from a previous connection between the same two ports should not be mistaken for part of a new one, and an attacker who cannot see the traffic should not be able to guess the numbers and inject fake segments.
+
+Because both sides pick their own random starting points, they have to tell each other what those points are before any data can be numbered. That exchange is the handshake.
+
+## The three-way handshake, step by step
+
+Here is the full opening between the laptop and the PhotoDrop API. The laptop's operating system picked source port `52144` for this connection (more on that choice below). The laptop chose ISN `1000` and the server chose ISN `5000`. Real ISNs are large random-looking numbers; small ones are used here so the arithmetic is easy to follow.
+
+```text
+ Laptop 192.168.1.20:52144                         Server 203.0.113.10:443
+ (state: CLOSED)                                   (state: LISTEN)
+
+   1.  SYN       seq=1000                    ---->
+       "I want to talk. My bytes start after 1000."
+ (state: SYN-SENT)
+
+   2.                                         <----  SYN, ACK   seq=5000  ack=1001
+       "Fine. My bytes start after 5000.          (state: SYN-RECEIVED)
+        I got your SYN; next I expect 1001."
+
+   3.  ACK       seq=1001  ack=5001          ---->
+       "Got your SYN; next I expect 5001."
+ (state: ESTABLISHED)                              (state: ESTABLISHED)
+```
+
+Walk through it slowly.
+
+**Step 1, SYN.** The laptop sends a segment with only the `SYN` flag set and sequence number `1000`. It carries no application data. It says: "I would like to open a connection to port 443, and my counting starts at 1000." The laptop's side of the connection is now in the state `SYN-SENT`: it has asked and is waiting.
+
+**Step 2, SYN-ACK.** The server has a program listening on port 443, so it agrees. It sends one segment with two flags set. `SYN` with sequence number `5000` announces the server's own starting point. `ACK` with acknowledgement number `1001` confirms the laptop's SYN. Why 1001 and not 1000? A SYN counts as if it occupied one byte of sequence space, even though it carries no data. Acknowledging "1001" means "I have everything up to and including 1000; the next thing I expect from you is 1001." The server is now in `SYN-RECEIVED`.
+
+**Step 3, ACK.** The laptop confirms the server's SYN the same way: acknowledgement number `5001`. Its own sequence number is now `1001`, because its SYN used up 1000. When the server receives this, both sides are `ESTABLISHED`. Each knows where the other's numbering starts, and each knows the other knows. Data can flow.
+
+Why three messages and not two? Each side has to announce its own starting number **and** hear confirmation that the other side received it. That is four pieces of information: laptop's SYN, server's ACK of it, server's SYN, laptop's ACK of it. The server combines the middle two into one segment, which gives three. With only two messages, the server would never learn whether its own starting number arrived.
+
+<NoteToSelf>
+The SYN and the final ACK are tiny: a TCP header (usually 20 to 40 bytes, more when options are present) inside an IP header, and no data. The handshake also carries options that tune the connection, which Wireshark shows in the Info column: `MSS` (the largest chunk of data each side wants in one segment, commonly 1460 bytes on Ethernet and Wi-Fi), `WS` (window scale, which lets the window grow beyond 64 KB), and `SACK_PERM` (permission to use selective acknowledgements, explained in the next part). These are agreed once, during the handshake, and apply for the life of the connection.
+</NoteToSelf>
+
+## The cost of the handshake
+
+The handshake takes one full round trip before the client can send its first byte of real data: SYN goes out, SYN-ACK comes back, and only then can the client send its ACK followed immediately by data. A **round trip time** (RTT) is how long it takes a message to reach the other side and a reply to come back. From a laptop in Europe to a server in the same country, an RTT might be 10 to 30 milliseconds. To a server on another continent it can be 100 to 200 milliseconds.
+
+For HTTPS there is a second handshake on top of this one, for TLS (encryption), which adds at least one more round trip. That is a cryptography topic of its own. The point here is simpler: opening a connection is not free. This is why HTTP clients keep connections open and reuse them for many requests, and why .NET's `HttpClient` should be created once and reused rather than created per request. The HTTP topic returns to this.
+
+## Two ports, chosen very differently
+
+The handshake drawing shows two ports: `52144` on the laptop and `443` on the server. They were chosen in opposite ways.
+
+The **server port** is fixed and known in advance. The PhotoDrop API runs a program that asked the operating system, at startup, to accept connections on port 443. Clients know to use 443 because it is the standard port for HTTPS. If the API ran on a non-standard port, the URL would have to say so, as in `https://api.photodrop.example:8443/`.
+
+The **client port** is picked by the laptop's operating system at the moment the connection opens. The application normally does not choose it and does not care. The operating system takes a free number from a range set aside for this purpose, called the **ephemeral port range** ("ephemeral" means short-lived). On current Windows versions that range is `49152` to `65535` by default. When the connection closes, the number goes back into the pool (after a short delay explained in the next part).
+
+The two ports together with the two IP addresses identify this one connection uniquely:
+
+```text
+ 192.168.1.20 : 52144   <---->   203.0.113.10 : 443
+ (client IP)  (client port)      (server IP) (server port)
+```
+
+If the laptop opens a second connection to the same API, for example from another browser tab, it gets a different ephemeral port, say `52145`. Same addresses, same server port, different client port: a different connection. The part on [ports and sockets on your own machine](/notes/networking/ports-and-sockets-on-your-machine) looks at this from the operating system's side.
+
+## When the handshake fails: refused versus timed out
+
+Most connection failures happen right here, at step 1, and they come in two shapes. Telling them apart is one of the most useful diagnostic skills a developer can have, because they point to completely different causes.
+
+### Connection refused: someone answered "no"
+
+```text
+ Laptop 192.168.1.20:52150                          Server 203.0.113.10:8080
+
+   1.  SYN       seq=2000                    ---->
+                                                    nothing is listening on 8080
+
+   2.                                         <----  RST, ACK   seq=0  ack=2001
+       "There is no such conversation here."
+```
+
+The SYN reached the server machine, but no program on it is listening on that port. The server's operating system (not any application) replies with a segment that has the `RST` flag set. RST means "reset": this connection does not exist, stop. The client gives up quickly and the application sees an error such as "connection refused" or "actively refused".
+
+What it tells you: the network path works. Your packet reached a machine at that address, and that machine answered. The problem is on the machine: the service is not running, it crashed, it is listening on a different port than you think, or it is listening only on a different address (for example only on `127.0.0.1`, which the part on ports and sockets explains). Some firewalls are also configured to answer with RST instead of staying silent, so "refused" occasionally comes from a firewall, but the usual meaning is "nobody home on that port".
+
+### Timed out: nobody answered at all
+
+```text
+ Laptop 192.168.1.20:52151                          203.0.113.10:443
+
+   1.  SYN       seq=3000                    ---->   (dropped somewhere)
+       ... wait ...
+   1'. SYN       seq=3000   (retry)          ---->   (dropped)
+       ... wait longer ...
+   1''. SYN      seq=3000   (retry)          ---->   (dropped)
+       ... give up: "timed out"
+```
+
+The SYN went out and nothing came back. Not a SYN-ACK, not an RST, nothing. TCP assumes the SYN might have been lost and sends it again, waiting longer each time. After a few attempts it gives up. On a default Windows setup this takes roughly twenty seconds, which is why a timeout feels like a hang while a refusal is almost instant.
+
+What it tells you: something between you and the server, or the server itself, is silently discarding your SYN. The usual causes:
+
+- A **firewall** drops the packet. Firewalls that "drop" rather than "reject" send nothing back, on purpose, so that scanners learn less. Network security groups in Azure behave this way: a blocked connection simply times out.
+- The **address is wrong** or no machine has it, so the packet is routed somewhere that never replies.
+- There is **no route**: a missing route or default gateway means the packet never leaves the right way. (Often the operating system reports this differently, as "network unreachable", but not always.)
+- The **server is overloaded** and its queue of half-open connections is full.
+
+<Callout label="Watch out">
+"Refused" and "timed out" are not two flavours of the same problem. Refused means the network worked and the port is closed. Timed out means something is swallowing packets, usually a firewall or a wrong address. When asking for help, say which one you saw; it halves the search.
+</Callout>
+
+### How the two look in .NET
+
+In C#, both failures surface as a `SocketException` (often wrapped inside an `HttpRequestException` when using `HttpClient`). The `SocketErrorCode` property tells them apart:
+
+```csharp
+using System.Net.Sockets;
+
+using var client = new TcpClient();
+try
+{
+    await client.ConnectAsync("203.0.113.10", 8080);
+    Console.WriteLine("Handshake completed: connection established.");
+}
+catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionRefused)
+{
+    Console.WriteLine("Refused: the host answered with RST. Nothing is listening on that port.");
+}
+catch (SocketException ex) when (ex.SocketErrorCode == SocketError.TimedOut)
+{
+    Console.WriteLine("Timed out: no reply to the SYN. Check firewalls and the address.");
+}
+```
+
+`ConnectAsync` returns successfully exactly when the three-way handshake completes. It sends the SYN, waits for the SYN-ACK, sends the ACK, and then hands control back. No application data has moved yet.
+
+## See it for real: Test-NetConnection
+
+`Test-NetConnection` is a PowerShell cmdlet built into Windows. Given a host and a port, it attempts a TCP handshake and reports whether it completed. It sends no application data; it only opens the connection and closes it again. That makes it the quickest way to answer "can this machine reach that port at all?" before blaming code, certificates or authentication.
+
+Try a well-known site on port 443:
+
+```powershell
+Test-NetConnection -ComputerName example.com -Port 443
+```
+
+```text
+ComputerName     : example.com
+RemoteAddress    : 198.51.100.7
+RemotePort       : 443
+InterfaceAlias   : Wi-Fi
+SourceAddress    : 192.168.1.20
+TcpTestSucceeded : True
+```
+
+Read it line by line. `RemoteAddress` is the IP address the name resolved to (this sample uses a documentation address; yours will be a real one, and large sites have many). `InterfaceAlias` is the network adapter the packet left through. `SourceAddress` is the laptop's own address on that adapter. `TcpTestSucceeded : True` means a SYN went out, a SYN-ACK came back and the handshake completed. The ephemeral port is not shown, because the operating system picked and released it behind the scenes.
+
+Now try a port where nothing listens. On your own machine, port 5999 is almost certainly free:
+
+```powershell
+Test-NetConnection -ComputerName localhost -Port 5999
+```
+
+```text
+WARNING: TCP connect to (::1 : 5999) failed
+WARNING: TCP connect to (127.0.0.1 : 5999) failed
+
+ComputerName           : localhost
+RemoteAddress          : ::1
+RemotePort             : 5999
+InterfaceAlias         : Loopback Pseudo-Interface 1
+SourceAddress          : ::1
+PingSucceeded          : True
+PingReplyDetails (RTT) : 0 ms
+TcpTestSucceeded       : False
+```
+
+This is a refusal: the failure arrives within a second or two. When the TCP test fails, the cmdlet also tries a ping to help you, which is why `PingSucceeded` appears. A successful ping plus a failed TCP test is the classic "the machine is up, the port is closed" pattern. (`::1` is the IPv6 form of the loopback address; the ports and sockets part explains why `localhost` is tried twice.)
+
+A timeout looks the same in the output but takes much longer to appear, and on a remote host `PingSucceeded` may also be `False`, since many servers and firewalls drop pings. Do not read too much into a failed ping alone; plenty of healthy servers ignore it.
+
+For scripts, `-InformationLevel Quiet` returns only `True` or `False`:
+
+```powershell
+if (Test-NetConnection api.photodrop.example -Port 443 -InformationLevel Quiet) { "port open" }
+```
+
+## See it for real: Wireshark
+
+**Wireshark** is a free, open-source **packet analyser**: it records every packet that passes through a network adapter on your machine and shows each one decoded, layer by layer. Network engineers, security people and developers use it everywhere, because it shows what actually went over the wire rather than what a program claims it sent. When an API call fails in a puzzling way, Wireshark settles arguments.
+
+### Installing and capturing
+
+Download it from the official site, wireshark.org, and install it. The installer offers to install **Npcap**, the Windows driver that lets Wireshark see packets; accept it, because without it Wireshark cannot capture.
+
+Start Wireshark. The welcome screen lists your network adapters, each with a small live graph of traffic. Double-click **Wi-Fi** (or **Ethernet** if you are on a cable). Packets start scrolling immediately: your machine is always chatting with something.
+
+<Callout label="Watch out">
+A capture records everything on that adapter, including other applications' traffic. Most of it is encrypted (HTTPS), but names and addresses are visible. Only capture on networks and machines you own or are allowed to inspect, and don't share capture files without looking at what is in them.
+</Callout>
+
+### Filtering to the handshake
+
+The flood of packets is unreadable until you filter it. In the **display filter** bar at the top (it says "Apply a display filter"), type:
+
+```text
+tcp.port == 443
+```
+
+and press Enter. Now only TCP segments to or from port 443 are shown. To catch a fresh handshake, open a new browser tab and go to a site you have not visited in the last few minutes, or run `Test-NetConnection example.com -Port 443` again. Then stop the capture with the red square button so the list stops moving.
+
+To show only connection openings, narrow further with a filter on the SYN flag:
+
+```text
+tcp.port == 443 && tcp.flags.syn == 1
+```
+
+That shows the SYN and SYN-ACK of every new connection. Click one, then right-click and choose **Conversation Filter > TCP** to see every segment of that single connection.
+
+### Reading the three packets
+
+The first three lines of a connection look like this (columns trimmed):
+
+```text
+No.  Source          Destination     Protocol  Info
+ 1   192.168.1.20    198.51.100.7   TCP       52144 → 443 [SYN] Seq=0 Win=64240 Len=0 MSS=1460 WS=256 SACK_PERM
+ 2   198.51.100.7   192.168.1.20    TCP       443 → 52144 [SYN, ACK] Seq=0 Ack=1 Win=65535 Len=0 MSS=1400 SACK_PERM WS=512
+ 3   192.168.1.20    198.51.100.7   TCP       52144 → 443 [ACK] Seq=1 Ack=1 Win=131328 Len=0
+ 4   192.168.1.20    198.51.100.7   TLSv1.3   Client Hello
+```
+
+Match it against the drawing:
+
+- **Line 1** goes from the laptop to the server, from ephemeral port `52144` to `443`, with flag `[SYN]`.
+- **Line 2** comes back from `443` to `52144` with `[SYN, ACK]`.
+- **Line 3** goes out again with `[ACK]`. The handshake is done.
+- **Line 4** is the first real data on the connection: the start of the TLS handshake.
+
+Notice that Wireshark shows `Seq=0` and `Ack=1`, not the large random numbers the hosts actually used. By default it displays **relative sequence numbers**: it subtracts each side's ISN so the numbers start at zero and are easy to follow. `Len=0` confirms these three segments carry no data. The real values are visible if you click a packet and expand the **Transmission Control Protocol** section in the middle pane, which shows both "Sequence Number (raw)" and the relative value. While there, expand **Flags** to see each flag bit individually.
+
+The middle pane is worth a minute of exploring, because it is the encapsulation from earlier parts made visible: a frame (Wi-Fi or Ethernet, with MAC addresses), inside it an IPv4 packet (with the IP addresses), inside that a TCP segment (with ports, sequence numbers and flags).
+
+### Seeing a refusal
+
+Capture on the loopback adapter to see a refusal locally. Npcap provides an adapter called **Adapter for loopback traffic capture**; start a capture on it with the filter `tcp.port == 5999`, then run `Test-NetConnection localhost -Port 5999` again:
+
+```text
+No.  Source     Destination  Info
+ 1   ::1        ::1          50311 → 5999 [SYN] Seq=0 Win=65535 Len=0 MSS=65475 WS=256 SACK_PERM
+ 2   ::1        ::1          5999 → 50311 [RST, ACK] Seq=1 Ack=1 Win=0 Len=0
+```
+
+A SYN, and an immediate `[RST, ACK]` back. You may see the pair repeated a couple of times, because Windows retries a refused connection briefly before reporting failure. A timeout, by contrast, would show only SYNs, spaced further and further apart, and nothing coming back.
+
+## Azure in one paragraph
+
+Everything above applies unchanged in Azure; a VM or App Service instance is just another host. Two Azure tools mirror what this part did by hand. **Network Watcher** has a **Connection troubleshoot** feature that attempts a TCP connection from a VM to a destination and port, and reports whether it succeeded and where it was blocked, much like `Test-NetConnection` but from inside the cloud network. And when a connection to an Azure VM times out rather than being refused, the first suspect is a **network security group** rule silently dropping the SYN. The part on firewalls and network security groups covers that.
+
+## Further reading
+
+- [RFC 9293: Transmission Control Protocol](https://www.rfc-editor.org/rfc/rfc9293), the current TCP standard, including the handshake and ISN selection.
+- [Test-NetConnection (Microsoft Learn)](https://learn.microsoft.com/en-us/powershell/module/nettcpip/test-netconnection), every parameter and sample output.
+- [Wireshark User's Guide](https://www.wireshark.org/docs/wsug_html_chunked/), especially the chapters on capturing and on working with captured packets.
+- [Building display filter expressions (Wireshark User's Guide)](https://www.wireshark.org/docs/wsug_html_chunked/ChWorkBuildDisplayFilterSection.html), for filters like `tcp.flags.syn == 1`.
+
+## Common questions
+
+**Does every HTTP request do a new handshake?**
+No, not usually. A handshake opens a connection, and a connection can carry many requests one after another. Browsers and `HttpClient` keep connections open for a while after a request finishes, so the next request to the same host reuses the existing connection and skips the handshake. That reuse is a big part of why creating a new `HttpClient` per request is discouraged in .NET: each new client tends to open new connections and pay the handshake again, and old connections pile up in the operating system.
+
+**Why does a SYN use up one sequence number when it carries no data?**
+So that it can be acknowledged unambiguously. TCP acknowledges by saying "the next byte I expect is N". If the SYN occupied no sequence space, an acknowledgement of the SYN would look identical to an acknowledgement of nothing. Giving the SYN one position means "ack = ISN + 1" clearly confirms it. The `FIN` flag that closes a connection is treated the same way, for the same reason.
+
+**What happens if the final ACK of the handshake gets lost?**
+The client already considers the connection established and may start sending data. The server, still in SYN-RECEIVED, will either receive that data (which also carries the acknowledgement, so the server becomes established anyway) or, after a while, resend its SYN-ACK, prompting the client to send the ACK again. TCP's retry rules cover every lost message in the handshake, which is why you rarely see a half-opened connection get stuck.
+
+**What is a SYN flood?**
+An attack that sends huge numbers of SYNs, often from fake source addresses, and never completes the handshake. Each SYN makes the server set aside a little memory in SYN-RECEIVED while it waits for the final ACK, and enough of them can fill the queue so real clients get timeouts. Operating systems defend against it with techniques such as SYN cookies, and cloud providers filter floods before they reach your server. It is a good illustration of the fact that the handshake creates state on the server before the client has proven anything.
+
+**Is the TCP handshake the same as the TLS handshake?**
+No. The TCP handshake is three small segments that open the connection and agree on sequence numbers. The TLS handshake runs afterwards, inside the open TCP connection, and agrees on encryption keys and checks the server's certificate. In Wireshark, the TCP handshake is the `[SYN]`, `[SYN, ACK]`, `[ACK]` lines; the TLS handshake starts with the `Client Hello` line after them. The cryptography topic covers TLS in its own part.
+
+**Test-NetConnection says True, but the app still fails. How can that be?**
+`TcpTestSucceeded : True` only proves the handshake worked: the address is right, the route works, no firewall blocks the port and something is listening. Everything above TCP can still fail: the TLS certificate might be wrong, the HTTP path might not exist, authentication might be rejected, or the listener might be a different service than you expect. A successful TCP test moves the investigation up the layers; it does not end it.
+
+**Why does ping fail when the TCP port test succeeds?**
+Ping uses ICMP, a different protocol from TCP, and many servers and firewalls block ICMP while allowing web traffic. Azure load balancers and many corporate firewalls do exactly that. For a web server, a TCP test on port 443 is a far better health check than ping, because it tests the thing you actually care about.
+
+**Can a client choose its own source port?**
+Yes, in code you can bind a socket to a specific local port before connecting, but there is rarely a good reason to. If two connections tried to use the same local port to the same destination at the same time, they would collide. Letting the operating system pick from the ephemeral range avoids that, which is why almost every client leaves the choice to the operating system.
+
+**Why does Wireshark show Seq=0 when the RFC says sequence numbers are random?**
+Wireshark is being helpful. It remembers each side's initial sequence number and displays every later number relative to it, so the first segment shows 0. The real, random-looking values are still in the packet; click the packet and look for "Sequence Number (raw)" in the TCP section. You can switch relative numbers off in Wireshark's TCP protocol preferences if you want to see raw values in the list.

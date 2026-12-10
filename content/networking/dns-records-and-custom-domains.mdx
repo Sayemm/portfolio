@@ -1,0 +1,342 @@
+---
+title: "DNS records and custom domains"
+date: 2026-12-05
+status: written
+minutes: 19
+order: 22
+lead: "A DNS zone is a small table of typed records: A, AAAA, CNAME, TXT, MX, NS and SOA. This part reads each one, explains who you buy a domain from versus who answers for it, and walks through pointing photodrop.example at an Azure App Service with a verified custom domain and a managed certificate."
+---
+
+## From "how a lookup works" to "what the answer contains"
+
+Part 21 followed a lookup down the tree, from the root to PhotoDrop's authoritative name server. It treated the final answer as "an address". In reality, an authoritative server holds a small table of **resource records**, each with a type, and the question always asks for a particular type. "What is the IPv4 address of `api.photodrop.example`?" is a question for an **A** record. "Where should mail for `photodrop.example` go?" is a question for an **MX** record.
+
+As a developer you will meet DNS records mostly at two moments: when you put an app on a custom domain, and when some service asks you to "prove you own this domain". Both come down to adding the right records in the right place. This part builds the vocabulary, then does exactly that for PhotoDrop.
+
+## Anatomy of a record
+
+Every record has the same five parts. Written in the traditional text format used by DNS servers (a **zone file**), a record for the PhotoDrop API looks like this:
+
+```text
+name                      TTL    class  type   data
+api.photodrop.example.    300    IN     A      203.0.113.25
+```
+
+- **Name**: what the record is about. Inside a zone, names are usually written relative to the zone: `api` means `api.photodrop.example`, and the special name `@` means the zone itself, `photodrop.example`.
+- **TTL**: how many seconds caches may keep this record (Part 21).
+- **Class**: almost always `IN`, for "internet". You can ignore it.
+- **Type**: A, AAAA, CNAME, TXT, MX, NS, SOA and so on.
+- **Data**: the value, whose format depends on the type.
+
+Several records with the same name and type form a **record set**. For example, two A records for `api` with different addresses form one record set, and resolvers return both. Azure DNS manages records in record sets, which is why its CLI commands are called `az network dns record-set`.
+
+## The record types you will actually use
+
+### A and AAAA: name to address
+
+An **A** record maps a name to an IPv4 address. An **AAAA** record (four As, because IPv6 addresses are four times as long) maps a name to an IPv6 address.
+
+```text
+api     300   IN  A      203.0.113.25
+api     300   IN  AAAA   2001:db8:40::25
+```
+
+These are the records that actually end a lookup. Every other way of pointing a name somewhere eventually leads to an A or AAAA record.
+
+### CNAME: this name is an alias for another name
+
+A **CNAME** ("canonical name") record says "this name is just another name for that name; go and look that one up instead".
+
+```text
+www     3600  IN  CNAME  photodrop-web.azurewebsites.net.
+```
+
+When a resolver is asked for `www.photodrop.example` and finds a CNAME, it restarts the lookup for `photodrop-web.azurewebsites.net`, which Microsoft's name servers answer with an A record. The client gets back the whole chain: the CNAME and then the address.
+
+Why bother? Because the target's owner can change its address without telling you. Azure can move the app to different front-end addresses and update `photodrop-web.azurewebsites.net`; PhotoDrop's CNAME keeps working without any change. That is why Microsoft recommends a CNAME for subdomains such as `www` and `api`.
+
+Note the trailing dot on the target in the zone-file format. Without it, many DNS servers would treat the target as relative and append the zone name, producing `photodrop-web.azurewebsites.net.photodrop.example`. Web portals usually add the dot for you, but this mistake is behind many broken records.
+
+### Why a CNAME cannot sit at the apex
+
+The **apex** (also called the root domain or naked domain) is the zone's own name: `photodrop.example` with nothing in front. Many people want the apex to point at their app too, and the obvious idea is a CNAME at `@`. DNS forbids it.
+
+The rule is that a name with a CNAME may have no other records, because the CNAME says "everything about this name lives elsewhere". But the apex must always have other records: the **NS** records that say which servers run the zone and the **SOA** record that describes the zone (both covered below). A CNAME at the apex would contradict them, so the standard (RFC 1912, section 2.4, among others) does not allow it.
+
+There are two ways around this:
+
+1. **Use an A record at the apex** pointing at a fixed IP address. App Service shows an inbound IP address for exactly this purpose. The downside is that if that address changes, you must update the record yourself.
+2. **Use an alias record**, a provider-specific feature that behaves like a CNAME internally but answers clients with plain A or AAAA records. Different providers call it ALIAS, ANAME or "CNAME flattening".
+
+In **Azure DNS**, this is an **alias record set**: an A, AAAA or CNAME record set that points at an Azure resource instead of holding a fixed value. Supported targets include an Azure public IP address, a Traffic Manager profile, an Azure CDN endpoint and an Azure Front Door endpoint. Because Azure DNS tracks the resource, the record updates itself when the resource's address changes, and it becomes empty if the resource is deleted, which avoids "dangling" records that point at addresses someone else may later receive.
+
+### TXT: free text, mostly for proofs
+
+A **TXT** record holds arbitrary text. DNS itself does nothing with it, which made it the place where other systems put small facts about a domain. The two uses you will see constantly:
+
+- **Domain verification.** A service (Azure App Service, Microsoft 365, a certificate authority, a search console) gives you a random token and asks you to publish it in a TXT record. Only someone who controls the domain's DNS can do that, so seeing the token proves ownership.
+- **Email policy.** **SPF** (Sender Policy Framework) is a TXT record at the apex listing which servers may send mail for the domain, so receivers can reject forgeries. One line is enough to recognise it:
+
+```text
+@       3600  IN  TXT    "v=spf1 include:_spf.mailprovider.example -all"
+```
+
+That reads as "mail from this domain may come from the servers listed by the mail provider; reject (`-all`) everything else."
+
+### MX: where to deliver mail
+
+An **MX** ("mail exchanger") record names the mail server for a domain, with a priority number. Lower numbers are tried first:
+
+```text
+@       3600  IN  MX     10 mail1.mailprovider.example.
+@       3600  IN  MX     20 mail2.mailprovider.example.
+```
+
+A sending mail server looking up `photodrop.example` tries `mail1` first and falls back to `mail2`. MX targets must be names with A or AAAA records, not IP addresses and not CNAMEs. If PhotoDrop's mail is hosted by a provider, that provider tells you exactly which MX (and TXT) records to add.
+
+### NS: who is authoritative
+
+**NS** ("name server") records list the authoritative servers for a zone. They appear in two places, and both must agree:
+
+- In the **parent zone** (the `.example` TLD servers), where they form the referral that Part 21's step 3 returned: "for `photodrop.example`, ask these servers." This is the **delegation**.
+- In the **zone itself**, at the apex, where the authoritative servers list themselves.
+
+```text
+@       172800 IN NS     ns1-01.azure-dns.com.
+@       172800 IN NS     ns2-01.azure-dns.net.
+@       172800 IN NS     ns3-01.azure-dns.org.
+@       172800 IN NS     ns4-01.azure-dns.info.
+```
+
+You can also create NS records for a name inside your zone to hand a subdomain to someone else, for example delegating `dev.photodrop.example` to a separate zone run by another team.
+
+### SOA: facts about the zone itself
+
+Every zone has exactly one **SOA** ("start of authority") record at the apex. It names the primary name server, an administrator mailbox (written with a dot instead of `@`), a serial number that increases with changes, timers used when servers copy the zone between themselves, and the TTL used for negative caching (how long resolvers may remember "this name does not exist", from Part 21). You rarely edit it; Azure DNS creates and maintains it for you. You mostly query it to confirm which servers are really answering for a zone.
+
+### A short table to keep
+
+| Type | Maps a name to | Typical use |
+| --- | --- | --- |
+| A | IPv4 address | Final answer for most lookups; apex records |
+| AAAA | IPv6 address | Same as A, for IPv6 |
+| CNAME | another name | Subdomains pointing at a cloud service's hostname |
+| Alias (Azure DNS) | an Azure resource | Apex pointing at Front Door, CDN, Traffic Manager, public IP |
+| TXT | text | Domain verification tokens, SPF |
+| MX | mail server name + priority | Email delivery |
+| NS | name server names | Delegation of a zone or subdomain |
+| SOA | zone metadata | Created by the DNS host; negative-caching TTL |
+
+## Registrar versus DNS host
+
+Two different jobs are often bundled together, and confusing them causes a lot of lost afternoons.
+
+- The **registrar** is the company you **buy** (really, rent yearly) the domain from. It records you as the holder and tells the TLD's registry which name servers are authoritative for your domain. The registrar's key job, for DNS purposes, is to set the **NS records in the parent zone**.
+- The **DNS host** runs the **authoritative name servers** that hold your zone's records: your A, CNAME, TXT and MX records.
+
+Often the registrar is also the DNS host, and it gives you a "manage DNS" page. But you can move hosting elsewhere, for example to Azure DNS, while keeping the domain registered where it is. That move is called **delegating** the domain to new name servers.
+
+<Diagram title="Who holds what for photodrop.example">
+  <DiagramRow>
+    <DiagramNode title="Registrar" sub="where the domain was bought" items="holder details, renewal, NS records sent to the TLD" />
+    <DiagramArrow label="delegates to" />
+    <DiagramNode title="TLD servers" sub=".example" items="NS: ns1-01.azure-dns.com and three more" />
+    <DiagramArrow label="refers to" />
+    <DiagramNode title="DNS host" sub="Azure DNS zone" items="A, AAAA, CNAME, TXT, MX, SOA" />
+  </DiagramRow>
+</Diagram>
+
+### Delegating photodrop.example to Azure DNS
+
+**Azure DNS** is Azure's DNS hosting service: you create a **DNS zone** resource named after your domain, add records to it, and Microsoft's globally distributed name servers answer for it. To move PhotoDrop's DNS there:
+
+1. In the Azure portal, search for **DNS zones**, select **Create**, and name the zone `photodrop.example`.
+2. Open the zone's **Overview** page. Azure lists four name servers assigned to it, in a form like `ns1-01.azure-dns.com.`, `ns2-01.azure-dns.net.`, `ns3-01.azure-dns.org.` and `ns4-01.azure-dns.info.` Azure creates the matching NS and SOA records inside the zone automatically.
+3. **Recreate your existing records** in the new zone first (website, mail, verification TXT records). If you skip this, the domain goes dark the moment delegation switches.
+4. At the **registrar**, replace the name servers with all four Azure ones.
+5. Wait, then verify. The old NS records were cached by resolvers with their own (often long) TTL, so the switch takes time to reach everyone.
+
+Verify by asking for the SOA record; if delegation worked, the primary server is an Azure one:
+
+```powershell
+Resolve-DnsName photodrop.example -Type SOA
+```
+
+```text
+Name                        Type TTL   Section    PrimaryServer              NameAdministrator                 SerialNumber
+----                        ---- ---   -------    -------------              -----------------                 ------------
+photodrop.example           SOA  300   Answer     ns1-01.azure-dns.com       azuredns-hostmaster.microsoft.com 1
+```
+
+### Public and private zones in one paragraph
+
+Everything above is a **public DNS zone**: anyone on the internet can query it. Azure also offers **private DNS zones**, which answer only for virtual networks you explicitly **link** to them. They let resources inside Azure find each other by name, such as `db.internal.photodrop.example` pointing at a private `10.x` address, without publishing those names to the world. With **autoregistration** turned on for a link, Azure adds and removes A records for virtual machines automatically. A private zone may even share a name with a public one ("split-horizon"), so the same name gives one answer inside the virtual network and another outside. Custom domains for App Service must live in a public zone.
+
+## Pointing photodrop.example at an Azure App Service
+
+**Azure App Service** hosts web apps and APIs without you managing servers. Every app gets a default hostname under `azurewebsites.net`, shown on the app's **Overview** page. Suppose PhotoDrop's API app has the default hostname `photodrop-api.azurewebsites.net` and its web app has `photodrop-web.azurewebsites.net`. The goal is for `api.photodrop.example`, `www.photodrop.example` and the apex `photodrop.example` to reach them.
+
+One prerequisite: custom domains need a paid App Service plan tier, not Free (F1).
+
+### Step 1: start the custom domain in the portal
+
+On the API app, go to **Settings**, then **Custom domains**, then **Add custom domain**. Choose **All other domain services** as the domain provider (the domain was not bought through Azure), and enter `api.photodrop.example`. The portal recommends a record type based on the name (CNAME for a subdomain, A for the apex) and shows, under **Domain validation**, the two records you need to create. Do not select **Validate** yet.
+
+### Step 2: create the two records
+
+For every custom domain, App Service asks for two records: one that **routes** traffic, and one that **proves ownership**.
+
+For the subdomain `api.photodrop.example`:
+
+| Type | Host (name) | Value | Purpose |
+| --- | --- | --- | --- |
+| CNAME | `api` | `photodrop-api.azurewebsites.net` | Routes the name to the app |
+| TXT | `asuid.api` | the domain verification ID from the dialog | Proves you control the domain |
+
+For the apex `photodrop.example` (on the web app):
+
+| Type | Host (name) | Value | Purpose |
+| --- | --- | --- | --- |
+| A | `@` | the app's IP address shown in the dialog | Routes the apex to the app |
+| TXT | `asuid` | the domain verification ID | Proves you control the domain |
+
+**Why the `asuid` TXT record?** It is App Service's ownership check. The verification ID is tied to your subscription. Without it, a dangerous situation can arise: if you delete an app but leave the CNAME behind, an attacker could create a new app, claim your name, and serve their content on your domain. This is called **subdomain takeover**. Requiring the TXT record means only someone with your verification ID can attach the name. Microsoft strongly recommends always adding it.
+
+In Azure DNS, the same records can be created from the command line with the **Azure CLI** (`az`), Microsoft's cross-platform command-line tool for managing Azure. Each command creates the record set if it does not exist yet:
+
+```powershell
+# Route api.photodrop.example to the App Service default hostname
+az network dns record-set cname set-record `
+    --resource-group rg-photodrop --zone-name photodrop.example `
+    --record-set-name api --cname photodrop-api.azurewebsites.net
+
+# Ownership proof for api.photodrop.example
+az network dns record-set txt add-record `
+    --resource-group rg-photodrop --zone-name photodrop.example `
+    --record-set-name asuid.api --value "<verification-id-from-portal>"
+
+# Apex A record pointing at the app's inbound IP address
+az network dns record-set a add-record `
+    --resource-group rg-photodrop --zone-name photodrop.example `
+    --record-set-name "@" --ipv4-address 203.0.113.30
+
+# Ownership proof for the apex
+az network dns record-set txt add-record `
+    --resource-group rg-photodrop --zone-name photodrop.example `
+    --record-set-name asuid --value "<verification-id-from-portal>"
+
+# Check what is in the zone
+az network dns record-set list --resource-group rg-photodrop --zone-name photodrop.example --output table
+```
+
+The backtick at the end of a line continues a PowerShell command on the next line. New record sets get a default TTL of 3600 seconds; add `--ttl 300` to the commands above while you are still experimenting, so mistakes expire from caches quickly.
+
+### Step 3: check the records before validating
+
+Confirm that the records are visible from outside before you ask Azure to check them:
+
+```powershell
+Resolve-DnsName api.photodrop.example -Type CNAME
+Resolve-DnsName asuid.api.photodrop.example -Type TXT
+```
+
+```text
+Name                         Type   TTL   Section    NameHost
+----                         ----   ---   -------    --------
+api.photodrop.example        CNAME  3600  Answer     photodrop-api.azurewebsites.net
+
+Name                         Type   TTL   Section    Strings
+----                         ----   ---   -------    -------
+asuid.api.photodrop.example  TXT    3600  Answer     {6F2A...E91C}
+```
+
+If the records were created only seconds ago and do not show up, ask the authoritative server directly with `-Server ns1-01.azure-dns.com`; if they appear there but not through your normal resolver, an old negative answer is cached and will expire.
+
+### Step 4: validate and add
+
+Back in the **Add custom domain** dialog, select **Validate**. Green check marks next to both records mean App Service found them; select **Add**. The domain appears in the list, at first with a red "No binding" marker: the name now routes to the app, but HTTPS is not set up for it yet.
+
+### Step 5: a managed certificate for HTTPS
+
+Browsers connect to `https://api.photodrop.example`, and for that the app must present a certificate issued for `api.photodrop.example`. The `azurewebsites.net` certificate does not cover your name. App Service can issue and renew a free **App Service Managed Certificate** for a custom domain (Basic tier or higher). You can choose it directly in the Add custom domain dialog, or add it afterwards under **Certificates**, then bind it to the domain. After a few minutes the marker turns green and reads **Secured**.
+
+What a certificate is, why the browser trusts it, and what happens in the TLS handshake are covered properly later: HTTPS from the browser's side in the HTTP and the Web topic ("HTTPS from the outside"), and certificates and the TLS handshake in the Cryptography for Developers topic. For DNS purposes, the only point is that the certificate authority checks that the name really points at the app, so the DNS records from steps 2 and 3 must be correct first.
+
+### When it does not work
+
+- **Browser reaches an old site or a 404.** Your machine cached the old address. Flush with `ipconfig /flushdns` (Part 21) and check with `Resolve-DnsName -Server 1.1.1.1`.
+- **Validation fails on the TXT record.** Check the name: many DNS hosts want only `asuid.api`, not `asuid.api.photodrop.example`, because they append the zone name themselves. Typing the full name produces `asuid.api.photodrop.example.photodrop.example`.
+- **"Page not secure" warning.** The domain is added but has no certificate binding yet (step 5).
+- **The apex stopped working after weeks.** The app's inbound IP address changed (for example after certain plan or binding changes) and the A record still holds the old one. CNAME and alias records avoid this; A records need updating.
+
+## Hands-on: read a domain's records
+
+Pick a real domain you use, or your own if you have one, and query each record type. `Resolve-DnsName` names its output columns after the record type, which makes the differences easy to see.
+
+```powershell
+Resolve-DnsName photodrop.example -Type NS
+Resolve-DnsName photodrop.example -Type MX
+Resolve-DnsName photodrop.example -Type TXT
+Resolve-DnsName www.photodrop.example -Type CNAME
+```
+
+```text
+Name                   Type   TTL     Section    NameHost
+----                   ----   ---     -------    --------
+photodrop.example      NS     172800  Answer     ns1-01.azure-dns.com
+photodrop.example      NS     172800  Answer     ns2-01.azure-dns.net
+photodrop.example      NS     172800  Answer     ns3-01.azure-dns.org
+photodrop.example      NS     172800  Answer     ns4-01.azure-dns.info
+
+Name                   Type   TTL     Section    NameExchange                   Preference
+----                   ----   ---     -------    ------------                   ----------
+photodrop.example      MX     3600    Answer     mail1.mailprovider.example     10
+photodrop.example      MX     3600    Answer     mail2.mailprovider.example     20
+
+Name                   Type   TTL     Section    Strings
+----                   ----   ---     -------    -------
+photodrop.example      TXT    3600    Answer     {v=spf1 include:_spf.mailprovider.example -all}
+```
+
+Things to notice:
+
+- The **NS** records tell you who hosts DNS for the domain. Names ending in `azure-dns.com`, `.net`, `.org` and `.info` mean Azure DNS.
+- The **MX** output shows the preference numbers; the lowest is tried first.
+- A domain usually has several **TXT** records: SPF plus verification tokens for various services.
+- When you ask for an A record of a name that has a CNAME, `Resolve-DnsName` shows both the CNAME step and the final A record, so you can see the whole chain.
+
+In the Azure portal, open the DNS zone resource to see the same data as a table of record sets, with **+ Record set** to add one. For an alias record, choose **Yes** under **Alias record set** and pick the Azure resource.
+
+## Further reading
+
+- [Set up an existing custom domain name for your app (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/app-service/app-service-web-tutorial-custom-domain)
+- [Alias records overview, Azure DNS (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/dns/dns-alias)
+- [Tutorial: Host your domain in Azure DNS (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/dns/dns-delegate-domain-azure-dns)
+- [az network dns record-set (Microsoft Learn)](https://learn.microsoft.com/en-us/cli/azure/network/dns/record-set)
+- [Azure Private DNS overview (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/dns/private-dns-overview)
+
+## Common questions
+
+**Which suits a subdomain better, a CNAME or an A record?**
+Use a CNAME when the target is a cloud service's hostname, such as `photodrop-api.azurewebsites.net`. The provider can change the addresses behind that hostname without breaking you. An A record pins a specific IP address, which is fine for a server whose address you control and never changes, but it is the most common cause of a domain silently breaking after a cloud migration.
+
+**Why can't a CNAME simply go on the root domain?**
+Because the root of a zone must also carry NS and SOA records, and DNS forbids a CNAME from sharing a name with any other record. Use an A record pointing at a stable address, or an alias record if your DNS host supports one. In Azure DNS, an alias record set can point the apex at Front Door, a CDN endpoint, Traffic Manager or a public IP and keeps itself up to date.
+
+**What is the difference between a registrar and a DNS host?**
+The registrar is who you pay for the domain name; it tells the TLD which name servers are in charge. The DNS host runs those name servers and holds your records. They can be the same company or different ones. Changing your DNS host means changing the NS records at the registrar; changing an A record means editing the zone at the DNS host.
+
+**Does the asuid TXT record have to stay after validation?**
+Keep it. App Service uses it to confirm ownership, and it protects the name against subdomain takeover if the app is ever deleted and recreated. It costs nothing and reveals nothing sensitive; the verification ID only proves which subscription is allowed to claim the name.
+
+**Why does Azure hand out four name servers with different endings?**
+For resilience. The four servers sit under four different top-level domains (`.com`, `.net`, `.org`, `.info`), so a problem with any one TLD cannot stop resolvers from finding your zone. Microsoft asks you to configure all four at the registrar.
+
+**How long does it take for a new record to work?**
+A brand-new record is visible as soon as the authoritative server has it, usually seconds after you save. Delays come from caches: if someone looked the name up before the record existed, a resolver may have cached a "does not exist" answer for the negative-caching time in the SOA. Changing an existing record waits on the old record's TTL. Changing name servers at the registrar can take longer, because NS records in the TLD often have TTLs of a day or two.
+
+**Can one name have both an A record and a CNAME?**
+No. A name with a CNAME can have no other records of any type. If you need several addresses for one name, use several A records in one record set. If you need a name to follow another, use only the CNAME.
+
+**What is a private DNS zone for, if public DNS already works?**
+It keeps internal names internal. Databases, internal APIs and virtual machines inside Azure need names too, but publishing `db.internal.photodrop.example` with a private `10.x` address to the whole internet leaks information and is useless to outsiders anyway. A private zone answers only for the virtual networks linked to it.

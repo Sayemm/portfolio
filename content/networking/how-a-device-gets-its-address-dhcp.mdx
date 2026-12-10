@@ -1,0 +1,307 @@
+---
+title: "How a device gets its address (DHCP)"
+date: 2026-12-05
+status: written
+minutes: 19
+order: 19
+lead: "A laptop joins a Wi-Fi network and, a second later, has an IP address, a subnet mask, a default gateway and DNS servers, without anyone typing anything. This part explains the DHCP conversation that makes that happen, what a lease is, what goes wrong when it fails, and how Azure does the same for virtual machines."
+---
+
+## The problem: every host needs four settings
+
+Earlier parts built up everything a host needs to take part in an IP network. Collect them in one place and there are four settings:
+
+- An **IP address**, so other hosts can reach it, for example `192.168.1.20`.
+- A **subnet mask** (or prefix length), so it knows which addresses are on its own network and can be reached directly, for example `255.255.255.0`, the same as `/24`.
+- A **default gateway**, the router to send everything else to, for example `192.168.1.1`. The default gateway part explained why a host without one can only talk to its neighbours.
+- One or more **DNS servers**, which turn names like `api.photodrop.example` into addresses. A later part covers DNS; for now, it is enough that the host needs to know where to ask.
+
+All four can be typed in by hand. In Windows that is the "Manual" option in the adapter's IP settings. For one server in a rack, a person does exactly that. For everything else, typing is a bad idea:
+
+- **It doesn't scale.** An office with 300 laptops, phones and printers would need 300 careful manual configurations.
+- **Mistakes are easy and nasty.** Two hosts given the same address fight over it, and both break intermittently. A typo in the gateway leaves a host able to reach its neighbours but not the internet.
+- **Devices move.** A laptop used at home, at the office and in a café needs different settings on each network. Nobody wants to retype them every time.
+- **Changes are painful.** If the office moves to a new DNS server, every hand-configured device must be visited.
+
+The fix is a server whose job is handing out these settings on request: the **Dynamic Host Configuration Protocol**, DHCP, defined in RFC 2131.
+
+## The cast
+
+A **DHCP server** owns a pool of addresses it is allowed to hand out, called a **scope**, plus the other settings for the network: mask, gateway, DNS servers. On a home network, the DHCP server is a feature of the Wi-Fi router. In an office, it might be a Windows Server with the DHCP role, a firewall appliance, or the core router. In Azure, it is built into the virtual network, as covered at the end of this part.
+
+A **DHCP client** is built into every operating system. In Windows it is the DHCP Client service, and an adapter set to "Automatic (DHCP)" uses it.
+
+The two talk over UDP: clients send from port `68` to the server's port `67`. UDP fits because DHCP messages are small, single question-and-answer exchanges, and because the client has no address yet, which rules out the TCP handshake.
+
+## The chicken-and-egg problem
+
+Here is the puzzle. A laptop has just joined the Wi-Fi. It has no IP address. It doesn't know the DHCP server's address. It doesn't even know which network it is on. How can it send a packet to anyone?
+
+The answer is **broadcast**. The ARP part introduced the idea: a frame addressed to the broadcast MAC `ff:ff:ff:ff:ff:ff` is delivered to every device on the local network. At the IP level, the broadcast address `255.255.255.255` means "everyone on this link". The client can send a packet from the placeholder address `0.0.0.0` ("I don't have an address yet") to `255.255.255.255` ("anyone listening"), and every device on the local network receives it. Only a DHCP server will respond.
+
+The client does have one thing that identifies it: its MAC address, burned into the network adapter. It puts its MAC in every message, so the server can tell clients apart and address replies to the right one.
+
+## DORA: the four-message conversation
+
+Getting an address takes four messages, remembered by their initials: **D**iscover, **O**ffer, **R**equest, **A**cknowledge, or **DORA**.
+
+Here it is for the laptop joining the home Wi-Fi, whose router `192.168.1.1` is also the DHCP server:
+
+```text
+ Laptop                                              DHCP server (router)
+ MAC 3c:a9:f4:12:34:56                               192.168.1.1
+ IP  0.0.0.0 (none yet)
+
+  1. DISCOVER   from 0.0.0.0:68  to 255.255.255.255:67   ---->   (broadcast)
+     "Is there a DHCP server? I'm 3c:a9:f4:12:34:56 and I need an address."
+
+  2.                                         <----   OFFER
+     "You can have 192.168.1.20.
+      Mask 255.255.255.0, gateway 192.168.1.1,
+      DNS 192.168.1.1, lease 24 hours.
+      This offer is from server 192.168.1.1."
+
+  3. REQUEST    from 0.0.0.0:68  to 255.255.255.255:67   ---->   (broadcast)
+     "I accept 192.168.1.20 from server 192.168.1.1."
+
+  4.                                         <----   ACK
+     "Confirmed. 192.168.1.20 is yours for 24 hours."
+
+ Laptop configures 192.168.1.20/24, gateway 192.168.1.1, DNS 192.168.1.1
+```
+
+Step by step:
+
+**1. Discover.** The client broadcasts a DHCPDISCOVER: "any DHCP server out there?" It includes its MAC address and, often, the address it had last time, as a hint.
+
+**2. Offer.** Every DHCP server that hears the discover and has a free address replies with a DHCPOFFER: a proposed IP address plus the network settings and a lease duration. The server sets that address aside for a short while so it doesn't offer it to anyone else. Depending on the client and server, the offer is sent either as a broadcast or directly to the client's MAC address.
+
+**3. Request.** The client picks one offer (usually the first to arrive) and broadcasts a DHCPREQUEST naming the chosen server and address. Why broadcast again, rather than reply only to the chosen server? Because if more than one server made an offer, the broadcast tells all of them the decision at once: the chosen one should commit, and the others can return their offered addresses to their pools.
+
+**4. Acknowledge.** The chosen server records the assignment and replies with a DHCPACK. Only now does the client actually configure the address and settings on its adapter. If something went wrong in between (for example the address was taken after all), the server replies with a DHCPNAK instead, and the client starts again from Discover.
+
+Before using the address, a careful client also checks that nobody else on the network is already using it, typically with an ARP probe: "who has `192.168.1.20`?" If someone answers, the client declines the address with a DHCPDECLINE and starts over.
+
+<NoteToSelf>
+The DHCP server and the client are on the same local network in this example. In an office with several VLANs, one central DHCP server usually serves them all. Broadcasts don't cross routers, so a Discover sent in the Sales VLAN would never reach a server in the server VLAN. The router interface for each VLAN is configured as a **DHCP relay** (Cisco calls it an "IP helper"): it catches DHCP broadcasts on its VLAN and forwards them as normal unicast packets to the central server, noting which network the request came from, so the server picks an address from the right scope.
+</NoteToSelf>
+
+## What DHCP hands out
+
+The core four settings are only the start. DHCP carries settings as numbered **options**, and the important ones are:
+
+```text
+ Option   Name                        Example
+ ------   ----                        -------
+ 1        Subnet mask                 255.255.255.0
+ 3        Router (default gateway)    192.168.1.1
+ 6        DNS servers                 192.168.1.1, 198.51.100.53
+ 15       Domain name                 home.example
+ 51       Lease time                  86400 seconds (24 hours)
+ 54       Server identifier           192.168.1.1
+```
+
+The IP address itself isn't an option; it has its own field in the message. Other options can carry time servers, boot servers for network-booting machines, and vendor-specific settings, but the four above are what every host relies on.
+
+## Leases: borrowing, not owning
+
+A DHCP address is **leased**, not given. The server lends it for a fixed time, the **lease duration**. Home routers commonly use 24 hours; offices often use a few days; busy guest networks use an hour or less so that addresses from departed visitors return to the pool quickly.
+
+Leases solve a problem that permanent assignments would create: devices leave without saying goodbye. A phone that walks out of the café never tells the DHCP server it is gone. With a lease, its address simply expires and becomes available again.
+
+A device that stays doesn't wait for its lease to run out. RFC 2131 defines two timers:
+
+- **T1, renewal**, by default at half the lease. The client sends a DHCPREQUEST directly (unicast) to the server that gave it the lease: "may I keep `192.168.1.20`?" Normally the server replies with a DHCPACK, and the lease starts over. No Discover, no Offer, just two messages.
+- **T2, rebinding**, by default at seven-eighths (87.5%) of the lease. If the original server didn't answer at T1 (it might be down), the client starts broadcasting its request to any DHCP server that can extend the lease.
+
+If the lease actually expires without any renewal, the client must stop using the address and begin again from Discover.
+
+```text
+ 0h                   12h (T1)                  21h (T2)        24h
+ |--------------------|-------------------------|---------------|
+ lease granted        renew with the            ask any server  lease ends:
+                      same server (unicast)     (broadcast)     stop using the address
+```
+
+When a device shuts down cleanly or you release its address, it can send a **DHCPRELEASE** to tell the server the address is free now. Many devices don't bother, which is fine: the lease covers that case.
+
+### Reservations: the same address every time
+
+Sometimes a device should always get the same address, a printer or a home server for example, but you still want DHCP to manage it. A **reservation** (sometimes "static lease") on the server ties an address to a specific MAC address. The device still runs DORA, but the server always offers it the reserved address. This keeps all address management in one place, unlike configuring a static address on the device itself.
+
+## When DHCP fails: 169.254.x.x
+
+What happens if a client broadcasts Discover and nobody answers? The cable might be unplugged at the far end, the Wi-Fi might have connected without passing traffic, or the DHCP server might be down or out of addresses.
+
+Windows retries for a while. If it still has no answer and no static fallback is configured, it gives itself an address from the block `169.254.0.0/16`. This is **link-local** addressing, defined in RFC 3927, and Microsoft calls the feature **Automatic Private IP Addressing (APIPA)**. The host picks a random address in the range (avoiding the first and last 256 addresses, which are reserved), checks with ARP that nobody else uses it, and takes it. It doesn't set a default gateway, and the address only works for talking to other hosts on the same link that have done the same thing.
+
+In practice, seeing a `169.254.x.x` address is a diagnosis:
+
+```text
+ IPv4 Address . . . . . : 169.254.83.17
+ Subnet Mask  . . . . . : 255.255.0.0
+ Default Gateway  . . . :
+```
+
+**"This adapter tried to get an address from DHCP and nobody answered."** Look at the cable, the Wi-Fi connection, the switch port or VLAN, and the DHCP server, in that order. Don't troubleshoot DNS, proxies or firewalls until the adapter has a real address.
+
+<Callout label="Watch out">
+`169.254.169.254` is a different story. Cloud platforms, Azure included, use that one link-local address for the **instance metadata service**, an endpoint that a virtual machine can call to learn about itself and, importantly, to get tokens for its managed identity. Seeing your code call `169.254.169.254` inside Azure is normal, not a DHCP failure.
+</Callout>
+
+## Static or DHCP?
+
+Most devices should use DHCP. Static (manually configured) addresses still have a place:
+
+- **The DHCP server itself**, and the routers and DNS servers that everything depends on, since they must work even when DHCP doesn't.
+- **Infrastructure that others reach by address**, such as network switches' management interfaces.
+
+Even then, many networks prefer DHCP reservations for anything that can use them, so that a change of DNS server or gateway reaches every device automatically at the next renewal.
+
+## See it for real: ipconfig /all
+
+`ipconfig` is the oldest and quickest way to see a Windows machine's IP configuration. Without options it shows a short summary; with `/all` it shows everything DHCP gave the adapter.
+
+```powershell
+ipconfig /all
+```
+
+```text
+Wireless LAN adapter Wi-Fi:
+
+   Connection-specific DNS Suffix  . : home.example
+   Description . . . . . . . . . . . : Intel(R) Wi-Fi 6E AX211 160MHz
+   Physical Address. . . . . . . . . : 3C-A9-F4-12-34-56
+   DHCP Enabled. . . . . . . . . . . : Yes
+   Autoconfiguration Enabled . . . . : Yes
+   IPv4 Address. . . . . . . . . . . : 192.168.1.20(Preferred)
+   Subnet Mask . . . . . . . . . . . : 255.255.255.0
+   Lease Obtained. . . . . . . . . . : Saturday, 5 December 2026 08:14:02
+   Lease Expires . . . . . . . . . . : Sunday, 6 December 2026 08:14:02
+   Default Gateway . . . . . . . . . : 192.168.1.1
+   DHCP Server . . . . . . . . . . . : 192.168.1.1
+   DNS Servers . . . . . . . . . . . : 192.168.1.1
+   NetBIOS over Tcpip. . . . . . . . : Enabled
+```
+
+Every line maps to something in this part:
+
+- **Physical Address** is the MAC address the client sent in its Discover.
+- **DHCP Enabled: Yes** means the adapter is set to automatic.
+- **Autoconfiguration Enabled: Yes** means APIPA will kick in if DHCP fails.
+- **IPv4 Address** and **Subnet Mask** came from the offer. "(Preferred)" means the address is valid and in use.
+- **Lease Obtained** and **Lease Expires** show a 24-hour lease. The client will try to renew at about the halfway point.
+- **Default Gateway**, **DNS Servers** and **Connection-specific DNS Suffix** came from options 3, 6 and 15.
+- **DHCP Server** is the server identifier, option 54: the device that granted the lease.
+
+If you see `DHCP Enabled: No`, the adapter has a manual configuration. If you see `169.254...` with an empty gateway, DHCP failed.
+
+### ipconfig /release and /renew
+
+You can drive the lease by hand:
+
+```powershell
+ipconfig /release "Wi-Fi"
+ipconfig /renew "Wi-Fi"
+```
+
+`/release` sends a DHCPRELEASE and removes the address from the adapter. `/renew` gets an address again, using a DHCPREQUEST for the previous address if possible, or a full DORA otherwise. Without an adapter name, both commands act on **every** adapter set to DHCP. Use the name exactly as shown in `ipconfig` (quote it if it contains spaces).
+
+<Callout label="Watch out">
+`ipconfig /release` disconnects that adapter until you renew. Never run it on a machine you are connected to remotely (a remote desktop session, an Azure VM, a server over SSH): the release cuts your own session, and you can't send the renew. On your own laptop it is safe, but every open connection on that adapter will break.
+</Callout>
+
+A renew is a reasonable fix to try after a network change, for example when a router was replaced and the laptop still has the old settings. It is rarely the fix for slow websites or app errors; for those, look higher up the stack.
+
+### Get-NetIPConfiguration
+
+`Get-NetIPConfiguration` is the PowerShell counterpart to `ipconfig`. It returns objects rather than text, so it is better in scripts:
+
+```powershell
+Get-NetIPConfiguration -InterfaceAlias "Wi-Fi"
+```
+
+```text
+InterfaceAlias       : Wi-Fi
+InterfaceIndex       : 14
+InterfaceDescription : Intel(R) Wi-Fi 6E AX211 160MHz
+NetProfile.Name      : HomeWifi
+IPv4Address          : 192.168.1.20
+IPv4DefaultGateway   : 192.168.1.1
+DNSServer            : 192.168.1.1
+```
+
+`-Detailed` adds the MAC address, MTU and more. To check whether an adapter uses DHCP:
+
+```powershell
+Get-NetIPInterface -InterfaceAlias "Wi-Fi" -AddressFamily IPv4 | Select-Object InterfaceAlias, Dhcp
+```
+
+```text
+InterfaceAlias     Dhcp
+--------------     ----
+Wi-Fi           Enabled
+```
+
+To see the lease timing in PowerShell:
+
+```powershell
+Get-NetIPAddress -InterfaceAlias "Wi-Fi" -AddressFamily IPv4 |
+    Select-Object IPAddress, PrefixLength, PrefixOrigin, ValidLifetime
+```
+
+```text
+IPAddress    PrefixLength PrefixOrigin ValidLifetime
+---------    ------------ ------------ -------------
+192.168.1.20           24         Dhcp 23:41:07
+```
+
+`PrefixOrigin: Dhcp` confirms where the address came from (it would say `Manual` for a static address or `WellKnown` for an APIPA one), and `ValidLifetime` is the time left on the lease.
+
+### Watching DORA in Wireshark
+
+If Wireshark is installed (from the TCP parts), you can watch the four messages. Start a capture on Wi-Fi with the display filter `dhcp`, then run `ipconfig /release "Wi-Fi"` followed by `ipconfig /renew "Wi-Fi"`. You will see a Release, then Discover, Offer, Request and ACK (or just Request and ACK, if the client asks for its old address directly). Expand **Dynamic Host Configuration Protocol** in the middle pane to see each option, including the lease time and DNS servers. Older Wireshark versions call the filter `bootp`, after DHCP's predecessor protocol.
+
+## Azure: DHCP you never configure
+
+In Azure, a virtual machine's network card (NIC) also gets its settings through DHCP, but you never run or configure a DHCP server. The **virtual network** (VNet) provides it.
+
+When you create a VNet, you give it an address space, such as `10.20.0.0/16`, and divide that into **subnets**, such as `10.20.1.0/24` for web servers. When a VM's NIC is placed in a subnet, Azure picks a private address from that subnet's range and assigns it to the NIC as a property of the Azure resource. Inside the VM, the operating system is set to DHCP as usual; when it runs DORA, the Azure platform answers with the address recorded on the NIC, plus the subnet's gateway and the DNS servers configured for the VNet.
+
+A few Azure details follow from this:
+
+- **Five addresses per subnet are reserved.** Azure keeps the first four addresses and the last address of every subnet for itself. In `10.20.1.0/24`, that is `10.20.1.0` to `10.20.1.3` and `10.20.1.255`, so the first VM usually gets `10.20.1.4`. The gateway is the first usable address, `10.20.1.1`.
+- **Dynamic or static is set on the NIC, not in Windows.** A NIC's private address can be **dynamic** (Azure picks the next free one) or **static** (you choose an address in the subnet). Either way, the address lives on the Azure NIC resource, and the VM still receives it through DHCP. Microsoft's guidance is that you should, unless it is genuinely necessary, never set the IP address manually inside the VM's operating system; if the operating system's setting and Azure's disagree, the VM can lose connectivity. To give a VM a fixed private address, set the NIC's allocation to static in the portal (Network interface, IP configurations) or with the Azure CLI.
+- **Dynamic addresses are sticky.** Unlike a home network lease, a dynamic private IP in Azure is not handed back when the VM restarts; it is only released if the NIC is deleted or moved to another subnet.
+- **DNS comes from the VNet.** By default, VMs are told to use Azure's own DNS, which shows up in `ipconfig /all` inside an Azure VM as `168.63.129.16`. A VNet can be set to hand out custom DNS servers instead.
+
+## Further reading
+
+- [RFC 2131: Dynamic Host Configuration Protocol](https://www.rfc-editor.org/rfc/rfc2131), the DHCP standard, including the message exchange and the T1 and T2 timers.
+- [RFC 3927: Dynamic Configuration of IPv4 Link-Local Addresses](https://www.rfc-editor.org/rfc/rfc3927), the standard behind 169.254.x.x addresses.
+- [ipconfig (Microsoft Learn)](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/ipconfig), every switch, including `/release` and `/renew`.
+- [Private IP addresses in Azure (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/virtual-network/ip-services/private-ip-addresses), covering dynamic and static allocation and the reserved addresses.
+- [Configure IP addresses for an Azure network interface (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/virtual-network/ip-services/virtual-network-network-interface-addresses), including the advice not to set the IP inside the VM's operating system.
+
+## Common questions
+
+**Does a laptop get the same address every time?**
+Often, but not by promise. Clients ask for their previous address, and servers try to give it back if it is still free, so on a home network a laptop tends to keep `192.168.1.20` for weeks. If the lease expired long ago and another device took the address, you get a different one. If you need the same address every time, create a reservation on the DHCP server rather than relying on luck.
+
+**What happens if two DHCP servers are on the same network?**
+Clients take whichever offer arrives first, so devices end up with settings from either server at random. If both are configured correctly with separate pools, that can be deliberate redundancy. If one is a stray home router plugged into an office network, called a **rogue DHCP server**, devices get the wrong gateway and DNS and break in confusing ways. Managed switches have a feature called DHCP snooping that blocks DHCP offers from ports that shouldn't have servers.
+
+**Does DHCP give a laptop its public IP address?**
+No. Your home router's DHCP hands out private addresses like `192.168.1.20` for use inside your home. The router itself has a public address on its internet side, which it typically got from your internet provider, often also through DHCP. Translation between the two is the subject of the next part, on private and public addresses and NAT.
+
+**Is DHCP secure?**
+Not really. DHCP has no authentication: any device on the local network can answer a Discover, and clients believe whatever they are told. An attacker on the same network could hand out their own address as the gateway or DNS server and quietly sit in the middle of traffic. That is one reason HTTPS matters even on "trusted" networks, and why corporate networks use switch features such as DHCP snooping.
+
+**How does IPv6 get its addresses?**
+IPv6 can use DHCPv6, which works much like DHCP, but it also has a method with no server at all: **stateless address autoconfiguration** (SLAAC). The router regularly announces the network's prefix, and each host builds its own address from that prefix. Many networks use SLAAC for addresses and a little DHCPv6 or router announcements for DNS settings. `ipconfig /all` shows any IPv6 addresses next to the IPv4 ones.
+
+**Why does ipconfig show several unfamiliar adapters?**
+Windows lists every network interface, including virtual ones: Hyper-V and WSL switches, VPN adapters, Bluetooth networking, and disconnected physical adapters. Each has its own IP settings, and some of them run their own small DHCP service for the virtual machines behind them. When troubleshooting, look at the adapter you are actually using, usually "Wi-Fi" or "Ethernet".
+
+**A VM in Azure shows a 10.x address in ipconfig. Where is its public IP?**
+Nowhere inside the VM. The operating system only ever sees the private address from the VNet. A public IP, if the VM has one, is attached to the NIC in Azure and translated at the edge of Azure's network. The VM's operating system doesn't know it, which is why you must never type the public address into Windows network settings. The next part explains that translation.

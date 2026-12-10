@@ -1,0 +1,348 @@
+---
+title: "Firewalls and network security groups"
+date: 2026-12-05
+status: written
+minutes: 21
+order: 23
+lead: "A firewall decides, packet by packet or connection by connection, which traffic may pass. This part builds the idea from addresses, ports, protocols and direction, then applies it to Windows Defender Firewall on your laptop and to network security groups and access restrictions in Azure, ending with a checklist for 'it works locally but not in the cloud'."
+---
+
+## Why filtering exists
+
+Everything in this series so far has been about getting traffic **through**: switches forward frames, routers forward packets, NAT rewrites addresses so private devices can reach the internet (Part 20). None of those devices asks whether the traffic **should** get through. A router that knows a route to PhotoDrop's API server will happily deliver anything addressed to it, from a legitimate upload to a stranger scanning for an open database port.
+
+A machine connected to the internet receives a steady background stream of unsolicited connection attempts: automated scanners trying common ports such as `22` (SSH), `3389` (Remote Desktop) and `1433` (SQL Server) on every address they can find. Any program listening on a port is a door. Some doors must be open, like port `443` for the PhotoDrop API. Most should be shut, or open only to specific callers.
+
+A **firewall** is the thing that decides. It sits in the path of traffic and compares each packet, or each new connection, against a list of **rules**. Traffic that matches an allow rule passes; everything else is dropped.
+
+## What a rule looks at
+
+Firewall rules are built from the same fields this series has already taken apart:
+
+- **Addresses** (Layer 3): the source IP and the destination IP, or ranges of them written in CIDR form such as `10.0.1.0/24`.
+- **Ports** (Layer 4): the source port and the destination port (Part 7 and Part 18). Rules almost always care about the **destination** port, because that identifies the service: `443` for HTTPS, `1433` for SQL Server. The client's source port is a random ephemeral number and is usually left as "any".
+- **Protocol**: TCP, UDP, ICMP (the protocol behind `ping`), or any.
+- **Direction**: **inbound** (traffic arriving at the protected machine or network) or **outbound** (traffic leaving it).
+- **Action**: allow or deny.
+
+Those five values together (source address, source port, destination address, destination port, protocol) are often called the **five-tuple**. It is the same set of numbers that identifies one TCP connection (Part 18), which is no coincidence: a firewall thinks in connections.
+
+A rule in plain words reads like this:
+
+```text
+Inbound | TCP | from any address, any port | to 10.0.1.4 port 443 | Allow
+Inbound | TCP | from any address, any port | to 10.0.1.4 port 22  | Deny
+```
+
+Rules are usually checked in a defined order, and the first match wins. At the end of the list there is a **default** action for anything that matched nothing. A well-built firewall's default for inbound traffic is **deny**: anything not explicitly allowed is blocked. This "default deny" posture is the single most important idea in network security, because it means a forgotten service is closed rather than exposed.
+
+### What "blocked" looks like from the client
+
+A firewall that denies traffic usually **drops** it silently. From the client's side, a dropped connection attempt looks like silence: the SYN (Part 16) goes out, nothing comes back, the client retries a few times and finally reports a **timeout**, often after 20 seconds or more.
+
+Compare that with what happens when nothing blocks the packet but no program listens on the port: the server's operating system replies at once with a TCP **reset** (RST), and the client reports **connection refused** within milliseconds.
+
+```text
+Dropped by a firewall:   SYN -> ... (nothing) ... SYN again -> ... -> "timed out"
+Nothing listening:       SYN -> RST                                -> "connection refused"
+```
+
+This difference is one of the most useful clues in network troubleshooting. A timeout points at something in the path (a firewall, an NSG, a wrong route). A fast refusal means the packet reached the machine and the problem is the program, for example the app is not running or is listening on a different port.
+
+## Stateful versus stateless
+
+Here is a puzzle. A laptop's firewall blocks all inbound traffic by default. The laptop opens a connection to the PhotoDrop API on port `443`. The server's reply is inbound traffic, arriving from `203.0.113.25` port `443` to the laptop's ephemeral port, say `52114`. Why does the firewall let it in?
+
+The answer is that modern firewalls are **stateful**. When the laptop sends its first outbound packet, the firewall records the connection in a **state table** (also called a flow table):
+
+```text
+proto  local              remote               state
+TCP    192.168.1.23:52114  203.0.113.25:443     ESTABLISHED (outbound, allowed)
+```
+
+When a reply arrives, the firewall first checks the state table. A packet that belongs to a connection already allowed is let through without consulting the rules at all. Only **new** connections are checked against the rule list. So you write rules about who may **start** a conversation, and the return traffic takes care of itself.
+
+A **stateless** filter has no memory. It judges each packet on its own fields. To allow the same conversation, you would need a second rule permitting inbound packets from port `443` to any high port, which also lets in anyone who simply sends packets from port `443`. Stateless filters still exist, mainly as fast access control lists (ACLs) on routers and switches, where speed matters more than convenience. The firewalls a developer meets day to day, Windows Defender Firewall and Azure network security groups included, are stateful.
+
+<NoteToSelf>
+Stateful filtering is why NAT on a home router (Part 20) feels like a firewall. The router's translation table only has entries for connections started from inside, so unsolicited inbound packets have nowhere to go and are dropped. That is a useful side effect, not a designed security feature; a real firewall makes the policy explicit.
+</NoteToSelf>
+
+## Host firewalls and network firewalls
+
+Firewalls appear in two places, and a real path usually has both.
+
+- A **host firewall** runs on the machine it protects, as part of the operating system. Windows Defender Firewall is one. It knows things a network device cannot, such as which program owns a socket, so its rules can say "allow inbound connections to `PhotoDrop.Api.exe`" rather than just "allow port 5000".
+- A **network firewall** sits between networks and filters traffic for every machine behind it. It may be a dedicated appliance, a feature of a router, or a cloud service. In Azure, network security groups and Azure Firewall play this role.
+
+<Diagram title="Two layers of filtering on one path">
+  <DiagramRow>
+    <DiagramNode title="Client" sub="laptop on home Wi-Fi" items="host firewall: outbound allowed by default" />
+    <DiagramArrow label="internet" />
+    <DiagramNode title="Network filter" sub="NSG or access restrictions" items="allow 443 from anywhere, deny the rest" />
+    <DiagramArrow label="allowed" />
+    <DiagramNode title="Server" sub="VM in Azure" items="host firewall: allow 443 inbound" />
+  </DiagramRow>
+</Diagram>
+
+Traffic must pass **every** filter on the path. Allowing a port in the network filter does nothing if the host firewall on the server still blocks it, and the other way round. Many "I opened the port and it still doesn't work" problems come down to a second firewall nobody remembered.
+
+## Windows Defender Firewall
+
+**Windows Defender Firewall** (often just "Windows Firewall") is the stateful host firewall built into Windows and on by default. Its default behaviour is:
+
+- **Inbound**: block, unless the traffic is a reply to something the machine started (state) or matches an allow rule.
+- **Outbound**: allow, unless it matches a block rule.
+
+### Profiles
+
+Windows applies different rules depending on what kind of network it believes it is on. There are three **profiles**:
+
+- **Domain**: the machine is joined to a corporate domain and can see a domain controller. Set automatically.
+- **Private**: a trusted network such as home Wi-Fi. You choose this.
+- **Public**: anything unidentified, such as coffee-shop or airport Wi-Fi. The default for new networks, and the most restrictive.
+
+A rule can apply to one, two or all three profiles. To see which profile your current network uses:
+
+```powershell
+Get-NetConnectionProfile
+```
+
+```text
+Name             : HomeWiFi
+InterfaceAlias   : Wi-Fi
+NetworkCategory  : Private
+IPv4Connectivity : Internet
+```
+
+### The prompt when an app listens
+
+The first time a program starts listening for inbound connections on a network interface, for example when you run the PhotoDrop API in Visual Studio bound to all addresses so that your phone can reach it, Windows shows a **Windows Security Alert**: "Windows Defender Firewall has blocked some features of this app", with checkboxes for private and public networks. Choosing **Allow access** creates inbound allow rules for that program on the profiles you ticked. Choosing **Cancel** creates block rules. That is why an app can work for one developer and be blocked for another who clicked differently months ago.
+
+Traffic to `localhost` from the same machine never crosses a network interface, and Windows Firewall does not filter this loopback traffic by default. So an API that works at `https://localhost:5001` proves nothing about whether another device can reach it.
+
+### Rules in the GUI and in PowerShell
+
+**Windows Defender Firewall with Advanced Security** (run `wf.msc`) is the full management console. It lists **Inbound Rules** and **Outbound Rules**, each with its program, protocol, ports, remote addresses, profiles and action, and lets you enable logging of dropped packets.
+
+The same rules are available from PowerShell, which is easier to search and to script. List enabled inbound allow rules whose name mentions PhotoDrop:
+
+```powershell
+Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow |
+    Where-Object DisplayName -like '*PhotoDrop*' |
+    Select-Object DisplayName, Profile, Action
+```
+
+Rules store ports and addresses in separate filter objects, so to see the port of a rule, pipe it into the port filter:
+
+```powershell
+Get-NetFirewallRule -DisplayName 'PhotoDrop dev API' | Get-NetFirewallPortFilter
+```
+
+```text
+Protocol      : TCP
+LocalPort     : 5000
+RemotePort    : Any
+IcmpType      : Any
+DynamicTarget : Any
+```
+
+Create a rule that lets other devices on your home network reach a development API on TCP port 5000, on the private profile only. This needs an elevated (administrator) PowerShell window:
+
+```powershell
+New-NetFirewallRule -DisplayName 'PhotoDrop dev API' `
+    -Direction Inbound -Protocol TCP -LocalPort 5000 `
+    -Action Allow -Profile Private
+```
+
+Restrict it further to devices on the home subnet, and remove it when you are done:
+
+```powershell
+Set-NetFirewallRule -DisplayName 'PhotoDrop dev API' -RemoteAddress 192.168.1.0/24
+Remove-NetFirewallRule -DisplayName 'PhotoDrop dev API'
+```
+
+<Callout label="Watch out">
+Turning the firewall off "just to test" is a habit worth never starting. It exposes every listening service on the machine, on every network, including public Wi-Fi. A narrow rule for one port, one profile and one subnet answers the same question safely, and Microsoft itself recommends against disabling the firewall.
+</Callout>
+
+## Network security groups in Azure
+
+In Azure, virtual machines and many other resources live in a **virtual network** (VNet), Azure's private network made of subnets with private address ranges such as `10.0.1.0/24`. A **network security group** (NSG) is Azure's stateful packet filter for traffic in and out of a VNet. You attach (associate) an NSG to a **subnet**, to a VM's **network interface**, or to both; when both exist, traffic must pass both.
+
+### Rules, priorities and defaults
+
+An NSG is a list of security rules. Each rule has:
+
+- a **name**
+- a **priority**, a number from 100 to 4096; **lower numbers are processed first**, and processing stops at the first match
+- **source** and **destination**: any, an IP address, a CIDR range, a service tag (below) or an application security group
+- **source port range** and **destination port range**
+- **protocol**: TCP, UDP, ICMP or any
+- **direction**: inbound or outbound
+- **action**: allow or deny
+
+Every NSG also contains **default rules** that you cannot delete, with priorities from 65000 upward so that your own rules always come first:
+
+| Direction | Priority | Name | Effect |
+| --- | --- | --- | --- |
+| Inbound | 65000 | AllowVNetInBound | Allow traffic from inside the virtual network (and connected networks) |
+| Inbound | 65001 | AllowAzureLoadBalancerInBound | Allow Azure load balancer health probes |
+| Inbound | 65500 | DenyAllInbound | Deny everything else |
+| Outbound | 65000 | AllowVnetOutBound | Allow traffic to the virtual network |
+| Outbound | 65001 | AllowInternetOutBound | Allow traffic to the internet |
+| Outbound | 65500 | DenyAllOutBound | Deny everything else |
+
+Read together: by default, machines in the VNet can talk to each other and to the internet, but nothing from the internet can start a connection inward. That is "default deny" for inbound traffic. You cannot remove the defaults, but you can override them with a rule of higher priority (a lower number).
+
+A small NSG for a PhotoDrop VM that serves HTTPS and allows SSH only from an office address range might look like this:
+
+```text
+Inbound rules
+Priority  Name               Source            Dest port  Protocol  Action
+100       Allow-HTTPS        Internet          443        TCP       Allow
+110       Allow-SSH-Office   198.51.100.0/24   22         TCP       Allow
+65000     AllowVNetInBound   VirtualNetwork    Any        Any       Allow
+65001     AllowAzureLBIn     AzureLoadBalancer Any        Any       Allow
+65500     DenyAllInbound     Any               Any        Any       Deny
+```
+
+Because NSGs are stateful, there is no need for an outbound rule to let the HTTPS replies out; Azure keeps a flow record for each allowed connection. Changing or removing a rule affects new connections only; an existing session that was allowed keeps working until it closes.
+
+### Service tags
+
+Typing IP ranges for Azure services by hand would be impossible: Microsoft's address ranges are huge and change regularly. A **service tag** is a named group of address prefixes that Microsoft maintains for you. You can use a tag anywhere an NSG rule wants a source or destination. Some you will meet often:
+
+- **Internet**: addresses outside the virtual network that are reachable on the public internet.
+- **VirtualNetwork**: the VNet's own address space plus peered and connected networks.
+- **AzureLoadBalancer**: the address Azure's health probes come from.
+- **Storage**, **Sql**, **AzureKeyVault**: the public endpoints of those Azure services, useful for outbound rules.
+- **AzureFrontDoor.Backend**: the addresses Azure Front Door uses to reach your app, useful for allowing only Front Door traffic inward.
+
+Many tags can be narrowed to a region, such as `Storage.WestEurope`.
+
+### NSGs and App Service: a common misunderstanding
+
+NSGs filter traffic for resources **inside a virtual network**. A standard App Service app is not inside your VNet; its inbound traffic arrives through Microsoft's shared App Service front ends. An NSG on some subnet therefore does **not** control who can reach `photodrop-api.azurewebsites.net`. For that, App Service has its own feature.
+
+## App Service access restrictions
+
+**Access restrictions** are App Service's inbound allow/deny list. You find them on the app under **Settings**, then **Networking**, then the public network access settings. Each rule has an action (allow or deny), a priority (lowest first) and a type:
+
+- **IPv4** or **IPv6** address ranges in CIDR form
+- **Virtual Network**: a subnet in your VNet, using service endpoints
+- **Service Tag**: for example `AzureFrontDoor.Backend`
+
+As soon as one rule exists, an implicit **deny all** applies to anything that matches no rule (the "unmatched rule action" can be changed). The advanced tools site that serves deployment and the Kudu console (the **SCM site**) can use the same rules or its own list.
+
+One behaviour differs from an NSG and is worth remembering. Access restrictions are enforced by the App Service front ends, which accept the connection and then answer a blocked caller with **HTTP 403 Forbidden**. So a blocked client sees a fast, explicit "forbidden" page rather than a timeout. If you see a 403 from an App Service app that has no authorization code of its own, check access restrictions first.
+
+```powershell
+# Allow only the office range to reach the PhotoDrop API
+az webapp config access-restriction add --resource-group rg-photodrop --name photodrop-api `
+    --rule-name 'Office' --action Allow --ip-address 198.51.100.0/24 --priority 100
+```
+
+## Azure Firewall and web application firewalls, briefly
+
+**Azure Firewall** is a managed, stateful network firewall that you place in a central virtual network, often called a hub, and route other networks' traffic through. It filters by addresses and ports like an NSG, but also by fully qualified domain names ("allow outbound to `*.photodrop.example` only"), with central logging and threat-intelligence-based blocking. Teams reach for it when many VNets need one consistent policy for traffic leaving to the internet. A developer mostly meets it as "the reason my app cannot reach an external API until someone adds a rule".
+
+A **web application firewall** (WAF) works at a different layer. Instead of addresses and ports, it inspects HTTP requests themselves, looking for attack patterns such as SQL injection or cross-site scripting in URLs, headers and bodies. In Azure, a WAF runs as a policy on **Application Gateway** or **Azure Front Door**. It needs the HTTP knowledge from the HTTP and the Web topic, which covers gateways and front doors in "Who sits in the middle".
+
+## "It works locally but not in the cloud"
+
+This is one of the most common sentences in a developer's week. Work through the path from the outside in, using the timeout-versus-refused clue from earlier.
+
+1. **DNS.** Does the name resolve to the address you expect from the failing machine? (`Resolve-DnsName`, Part 21.) A stale record sends you to an old server where nothing listens.
+2. **Can a TCP connection open at all?** `Test-NetConnection` with `-Port` answers this in one line (hands-on below). A timeout suggests a filter in the path; a fast failure suggests nothing is listening.
+3. **Network filters.** For a VM: the NSG on the subnet and on the network interface. For App Service: access restrictions (a 403 is the giveaway).
+4. **Host firewall on the server.** For a VM, Windows Defender Firewall or the Linux firewall on the machine itself. The NSG allowing port 443 is not enough if the VM's own firewall blocks it.
+5. **The app is listening on the wrong address or port.** Locally, Kestrel (ASP.NET Core's web server) often listens only on `localhost`, which accepts connections from the same machine only. In a VM or container it must listen on all interfaces (for example `http://0.0.0.0:8080`) to accept traffic from outside. Custom containers on App Service must listen on the port App Service expects (configured with the `WEBSITES_PORT` app setting when it is not 80).
+6. **Outbound traffic from the app.** The app starts but fails calling its database. Azure SQL Database has its own server-level firewall that denies connections until you allow the app's outbound addresses or enable Azure services access; outbound NSG rules or Azure Firewall can also block calls to external APIs.
+
+## Hands-on: test a port and ask Azure why
+
+### Test-NetConnection from your machine
+
+`Test-NetConnection` is the PowerShell cmdlet for "can I reach this host and port?". It resolves the name, picks the interface and source address, and tries a TCP connection. It is the Windows answer to tools like `telnet host port` or `nc -vz` on other systems.
+
+```powershell
+Test-NetConnection api.photodrop.example -Port 443
+```
+
+```text
+ComputerName     : api.photodrop.example
+RemoteAddress    : 203.0.113.25
+RemotePort       : 443
+InterfaceAlias   : Wi-Fi
+SourceAddress    : 192.168.1.23
+TcpTestSucceeded : True
+```
+
+Every field is a clue: **RemoteAddress** shows the DNS answer used, **InterfaceAlias** and **SourceAddress** show which adapter and address your machine picked, and **TcpTestSucceeded** says whether the three-way handshake completed. Now try a port that a firewall blocks:
+
+```powershell
+Test-NetConnection 203.0.113.40 -Port 1433
+```
+
+```text
+WARNING: TCP connect to (203.0.113.40 : 1433) failed
+WARNING: Ping to 203.0.113.40 failed with status: TimedOut
+
+ComputerName           : 203.0.113.40
+RemoteAddress          : 203.0.113.40
+RemotePort             : 1433
+InterfaceAlias         : Wi-Fi
+SourceAddress          : 192.168.1.23
+PingSucceeded          : False
+PingReplyDetails (RTT) : 0 ms
+TcpTestSucceeded       : False
+```
+
+When the TCP test fails, the cmdlet also tries a ping. A failed ping proves little on its own, because many networks (Azure included, for inbound traffic from the internet) do not answer ICMP. Notice how long the command took: a long wait before the failure means the SYN was dropped; a near-instant failure means a refusal.
+
+For a quick check from inside the cloud, App Service's Kudu debug console (under **Advanced Tools**) offers `tcpping host:port` and `nameresolver host` for testing outbound connections and DNS from the app's point of view.
+
+### Azure Network Watcher
+
+**Azure Network Watcher** is Azure's set of network diagnostic tools for resources in virtual networks. Two of them answer "why is this blocked?" directly.
+
+- **IP flow verify** takes a VM, a direction, a protocol, local and remote addresses and ports, and tells you whether the NSG rules allow or deny that flow, **and which rule decided**. In the portal: **Network Watcher**, then **IP flow verify**. A result such as "Access denied, security rule: DenyAllInbound" tells you immediately that no allow rule matched and you need to add one. It tests TCP and UDP rules on the VM's network interface and subnet.
+- **Connection troubleshoot** runs an actual connectivity test from a source (a VM, a scale set, Azure Bastion or an Application Gateway v2) to a destination (a VM, an address, a URI or an FQDN). It reports reachable or unreachable, latency, the hops on the path, and detected problems such as an NSG rule blocking traffic, a guest OS firewall blocking traffic, a DNS resolution failure, a bad route, or nothing listening on the destination port.
+
+Neither tool tests an App Service app's inbound access restrictions; for those, the 403 response and the access restrictions list are the evidence.
+
+## Further reading
+
+- [Windows Firewall overview (Microsoft Learn)](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/)
+- [New-NetFirewallRule (Microsoft Learn)](https://learn.microsoft.com/en-us/powershell/module/netsecurity/new-netfirewallrule)
+- [Azure network security groups overview (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/virtual-network/network-security-groups-overview)
+- [Azure service tags overview (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/virtual-network/service-tags-overview)
+- [Set up access restrictions, Azure App Service (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/app-service/app-service-ip-restrictions)
+- [IP flow verify overview, Azure Network Watcher (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/network-watcher/ip-flow-verify-overview)
+
+## Common questions
+
+**If outbound traffic is allowed by default, why have outbound rules at all?**
+To limit damage. If a server is compromised, or a dependency misbehaves, outbound rules decide where it can send data. High-security environments flip the default to deny outbound and allow only known destinations, such as the database, Key Vault and one payment provider. For a laptop, the outbound default is usually left open.
+
+**Why does an API work from the machine it runs on but not from a phone on the same Wi-Fi?**
+Usually two reasons together. The API listens only on `localhost`, which refuses connections from other devices; make it listen on the machine's network address or all addresses. Then Windows Defender Firewall blocks the new inbound connection unless a rule allows it, possibly because the network is set to the Public profile. Check `Get-NetConnectionProfile`, and add a narrow rule for the port on the Private profile.
+
+**What is the difference between an NSG and Azure Firewall?**
+An NSG is a free, distributed packet filter attached to subnets and network interfaces, matching on addresses, ports, protocols and service tags. Azure Firewall is a paid, central firewall service that traffic is routed through, adding domain-name rules, threat intelligence and central logging. Many designs use both: NSGs for local rules close to each workload, Azure Firewall for organisation-wide control of traffic to and from the internet.
+
+**Is an outbound NSG rule needed for the replies to inbound HTTPS traffic?**
+No. NSGs are stateful. Once an inbound connection is allowed, Azure tracks the flow and lets the replies out automatically. The same holds the other way: if a VM starts an outbound connection that is allowed, the replies come back in without an inbound rule.
+
+**Why does a blocked App Service request return 403, but a blocked VM just times out?**
+They are enforced in different places. An NSG drops packets before any connection exists, so the client hears nothing and eventually times out. App Service access restrictions run in the App Service front ends, which accept the connection and then refuse the HTTP request with a 403 status. The status code itself tells you which kind of filter you hit.
+
+**Is it safe to allow port 3389 or 22 from anywhere "for a moment"?**
+It is a common way machines get compromised, because scanners find newly opened management ports within minutes. Restrict management ports to a known source range, or avoid exposing them at all by using Azure Bastion or just-in-time access. If you must open a port temporarily, limit the source to your own public address.
+
+**Can a firewall rule use a domain name instead of an IP address?**
+Classic packet filters, including NSGs and most host firewall rules, match only addresses, because packets carry addresses, not names. Some firewalls, such as Azure Firewall, support domain-name rules by resolving names or by reading the server name a client sends during the TLS handshake. For NSGs, service tags fill much of this gap for Azure services.
+
+**Why does Test-NetConnection report a failed ping even when the website works?**
+Ping uses ICMP, a separate protocol from TCP. Many servers and cloud platforms do not answer ICMP from the internet, so a failed ping says nothing about whether TCP port 443 is open. Trust `TcpTestSucceeded` with `-Port` for questions about a service.

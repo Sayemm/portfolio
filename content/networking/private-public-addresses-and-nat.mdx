@@ -1,0 +1,272 @@
+---
+title: "Private and public addresses, and NAT"
+date: 2026-12-05
+status: written
+minutes: 19
+order: 20
+lead: "Your laptop's address starts with 192.168 or 10, yet websites see a completely different one. This part explains private and public addresses, how NAT lets a whole network share one public address, why that means the internet can't reach your localhost, and how port forwarding, dev tunnels and Azure's NAT gateway fit in."
+---
+
+## Two addresses for one laptop
+
+Run `ipconfig` on a laptop at home and the IPv4 address is something like `192.168.1.20`. Ask a website what address your request came from, and it reports something entirely different, such as `198.51.100.23`. Both are correct. The first is the laptop's **private** address, used inside the home network. The second is a **public** address, the one the internet sees. This part explains why there are two, what translates between them, and what that translation means for a developer.
+
+## Why private addresses exist: running out of IPv4
+
+An IPv4 address is 32 bits, which allows about 4.3 billion addresses. That sounded limitless when IPv4 was designed. It isn't: there are more phones than that, let alone laptops, servers, TVs and sensors, and large blocks are reserved for special uses. The regional registries that hand out public addresses ran out of fresh IPv4 blocks during the 2010s.
+
+The internet survived on two ideas. The long-term one is IPv6, covered briefly below. The one that actually carried the load is a pair of tricks: **private address ranges** that anyone can reuse, and **network address translation** (NAT) to connect them to the internet.
+
+## The private ranges: RFC 1918
+
+RFC 1918 sets aside three blocks of IPv4 addresses for private use:
+
+```text
+ Block              Prefix            Range                            Typical use
+ -----              ------            -----                            -----------
+ 10.0.0.0/8         10/8              10.0.0.0 - 10.255.255.255        companies, cloud networks (Azure VNets)
+ 172.16.0.0/12      172.16/12         172.16.0.0 - 172.31.255.255      companies, Docker's default networks
+ 192.168.0.0/16     192.168/16        192.168.0.0 - 192.168.255.255    home routers
+```
+
+The rules for these addresses:
+
+- **Anyone may use them**, without asking anyone. Your home network uses `192.168.1.x`, and so do millions of other homes. An Azure VNet can use `10.20.0.0/16`, and so can every other customer's.
+- **They are not routed on the public internet.** Internet routers drop packets addressed to private ranges, because the same address exists in millions of places and there is no way to know which one is meant.
+- **They are only unique inside one private network.** Two networks using the same private range is fine until you try to connect them directly, for example with a VPN between two offices that both chose `192.168.1.0/24`. Then the overlap becomes a real problem. That is a good reason to pick less common ranges, such as somewhere in `10.x`, when designing a company or cloud network.
+
+The office example from earlier parts already used private ranges: New York at `10.20.x.x`, Tokyo at `10.40.x.x`. Those networks talk to each other over private links, but neither could reach a website with a `10.x` source address. Something must stand at the border.
+
+A **public address**, by contrast, is globally unique. It is allocated through the regional registries to internet providers, cloud providers and organisations, and internet routers know how to reach it. The PhotoDrop API's address, `203.0.113.10`, is public: any host on the internet can send packets to it. (This series uses the documentation ranges `192.0.2.x`, `198.51.100.x` and `203.0.113.x` for public addresses in examples; they are reserved so that examples never point at a real machine.)
+
+## NAT: rewriting addresses at the border
+
+**Network address translation** is done by the device at the border between a private network and the internet, usually a router. At home, that is the same box that runs Wi-Fi and DHCP. The router has two sides:
+
+- An **inside** interface on the home network, with the private address `192.168.1.1`.
+- An **outside** interface facing the internet provider, with the home's one public address, say `198.51.100.23`.
+
+When a packet goes out, the router replaces the private source address with its own public address. When the reply comes back, addressed to the public address, the router replaces the destination with the right private address and passes it inside. Neither the laptop nor the server is aware of it.
+
+### Many hosts, one address: port translation
+
+A home has one public address but several devices: a laptop, a phone, a TV. If the laptop and the phone both connect to the PhotoDrop API at the same moment, both outgoing packets get the source address `198.51.100.23`. When replies come back, how does the router know which reply belongs to which device?
+
+It uses ports. Besides the address, the router also rewrites the **source port**, picking a port on its outside address that is unique for each connection, and it remembers the mapping in a **translation table**. This form is called **port address translation** (PAT), or NAT overload. In everyday speech, and in this series, "NAT" usually means exactly this.
+
+### The translation table
+
+Here the laptop (`192.168.1.20`) and the phone (`192.168.1.31`) both open HTTPS connections to the PhotoDrop API at `203.0.113.10:443`. Both happened to pick the same ephemeral source port, `52144`, which is perfectly possible since they are different machines.
+
+```text
+ Router translation table
+
+ Inside (private)          Outside (public)            Remote (destination)
+ -----------------         -----------------           --------------------
+ 192.168.1.20:52144   <->  198.51.100.23:40001    <->  203.0.113.10:443
+ 192.168.1.31:52144   <->  198.51.100.23:40002    <->  203.0.113.10:443
+```
+
+Follow one connection from the laptop through the router and back:
+
+```text
+ 1. Laptop sends:        src 192.168.1.20:52144    dst 203.0.113.10:443
+ 2. Router rewrites:     src 198.51.100.23:40001   dst 203.0.113.10:443     (adds table row)
+ 3. Server replies:      src 203.0.113.10:443      dst 198.51.100.23:40001
+ 4. Router looks up 40001, rewrites:
+                         src 203.0.113.10:443      dst 192.168.1.20:52144
+ 5. Laptop receives the reply on the connection it opened.
+```
+
+The PhotoDrop API sees two connections, both from `198.51.100.23`, from ports 40001 and 40002. It has no idea there is a laptop and a phone behind them. The router does the bookkeeping, and because the outside port is unique per connection, one public address can carry thousands of simultaneous connections for a whole household or office.
+
+A table row lives as long as the connection is in use. The router removes it after it sees the TCP connection close, or after a period with no traffic, called the **idle timeout**. That timeout matters: if a connection sits silent for longer than the router's idle timeout, the row disappears, and the next packet on that connection has nowhere to go. The server or the client then gets a reset or a hang. This is why long-lived connections often send small **keepalive** packets.
+
+<NoteToSelf>
+NAT changes addresses and ports inside the IP and TCP headers, so it also has to fix the checksums those headers carry. A few older protocols, such as classic FTP, write IP addresses inside their data as well, and break unless the NAT device understands them and rewrites them too. Modern protocols, HTTP included, avoid putting addresses in the payload for exactly this reason.
+</NoteToSelf>
+
+## Why outbound works and inbound doesn't
+
+The translation table has a property with large consequences: **rows are only created by outgoing traffic.** The laptop sends a packet out, and a row appears to let the reply back in.
+
+Now imagine a host on the internet sending an unsolicited packet to `198.51.100.23:5000`, trying to reach a web app running on the laptop on port 5000. The router looks in its table for a row with outside port 5000. There isn't one: nothing inside ever opened a connection that was given that port. The router has no idea which of the home's devices, if any, the packet is for, so it drops it.
+
+```text
+ Internet host:          src 192.0.2.50:61000      dst 198.51.100.23:5000
+ Router:                 no table row for :5000  ->  packet dropped
+```
+
+That is the reason a cloud service can't reach `localhost` on your laptop. If you register a webhook in some online service (a payment provider, a chat platform, a source control system) with the URL `http://localhost:5000/webhook`, it fails for two independent reasons:
+
+1. `localhost` means "this machine" to whoever reads the URL. On the service's server, `localhost` is the service's own server, not your laptop.
+2. Even with your public address, `198.51.100.23:5000`, the home router would drop the incoming connection, because nothing inside asked for it.
+
+This dropping is often described as a side benefit of NAT: devices behind it are unreachable from the internet unless they reach out first. It does resemble a firewall, but it isn't one, and it shouldn't be relied on as one. Real protection comes from an actual firewall, which the part on firewalls covers.
+
+## Making inbound work: port forwarding
+
+To let the internet reach something inside, you add a row to the translation table yourself, permanently. That is **port forwarding** (sometimes "destination NAT"):
+
+```text
+ Static rule on the home router:
+   outside 198.51.100.23:8443   ->   inside 192.168.1.20:5000
+```
+
+Now a connection to `198.51.100.23:8443` from anywhere on the internet is forwarded to port 5000 on the laptop. It is configured in the router's admin page, usually under a heading such as "Port forwarding" or "Virtual server".
+
+It works, but for development it is usually a poor choice:
+
+- **It exposes your machine to the whole internet.** Automated scanners find open ports within minutes, and your development server was not built to face attackers.
+- **The inside address must stay fixed**, so you need a DHCP reservation for the laptop.
+- **Your public address can change.** Many home connections get a new public address from time to time.
+- **It may be impossible**, because of the next topic.
+
+## Carrier-grade NAT: NAT on top of NAT
+
+As IPv4 addresses ran out, some internet providers, especially mobile networks, stopped giving each customer a public address at all. Instead, the customer's router receives an address that is itself private from the provider's point of view, and the provider runs another, very large NAT for thousands of customers. This is **carrier-grade NAT** (CGNAT). A dedicated range, `100.64.0.0/10`, is set aside in RFC 6598 for the addresses between customers' routers and the provider's NAT.
+
+You can spot it: if your router's admin page shows an outside address in the `100.64.x.x` to `100.127.x.x` range (or in any private range) that differs from what a "what is my IP" service reports, you are behind CGNAT. In that situation, port forwarding on your own router achieves nothing, because the provider's NAT drops the incoming connection before it reaches your router.
+
+## IPv6 in brief
+
+IPv6 addresses are 128 bits, enough for every device to have a globally unique public address with room to spare. They are written in hexadecimal groups, such as `2001:db8:4f2a:10::20` (the `2001:db8::/32` block is reserved for documentation, like the IPv4 documentation ranges).
+
+With IPv6, address shortage stops being a reason for NAT. A home network typically receives a whole block of public IPv6 addresses, and each device takes its own. That doesn't mean every device is reachable: home routers still block unsolicited incoming IPv6 connections with a firewall by default, giving the same practical effect as NAT for your laptop. Most networks today run both IPv4 and IPv6 side by side (**dual stack**), and `ipconfig` shows addresses for both. The address that starts with `fe80::` is a link-local IPv6 address, the IPv6 cousin of `169.254.x.x` from the DHCP part, and every IPv6 adapter has one.
+
+## Exposing localhost safely: dev tunnels
+
+Developers often do need the internet to reach a local app: to receive webhooks while debugging, to test on a real phone over mobile data, or to show work in progress to a colleague. The standard solution turns the problem around so that NAT is no longer in the way.
+
+A **tunnel service** runs a relay in the cloud with a public address. A small agent on your laptop makes an **outgoing** connection to the relay, which NAT happily allows, and keeps it open. The relay gives you a public URL. When someone requests that URL, the relay sends the request down the already-open connection to the agent, which passes it to your local app on `localhost`, and the response travels back the same way.
+
+```text
+ Webhook sender  --HTTPS-->  Tunnel relay (public URL)  <==outbound connection==  devtunnel agent  -->  localhost:5000
+                             in the cloud                 opened by your laptop    on your laptop        your app
+```
+
+**Microsoft dev tunnels** is Microsoft's version of this. It is built into Visual Studio: with an ASP.NET Core project open, the run button's dropdown has a **Dev Tunnels** menu where you create a tunnel and select it, and the app is then reachable at a `devtunnels.ms` URL whenever you debug. The same service is available as a command-line tool, `devtunnel`:
+
+```powershell
+winget install Microsoft.devtunnel
+devtunnel user login
+devtunnel host -p 5000
+```
+
+```text
+Hosting port 5000 at https://abc123xy-5000.euw.devtunnels.ms/, and inspect it at https://abc123xy-5000-inspect.euw.devtunnels.ms/
+Ready to accept connections for tunnel: abc123xy
+```
+
+`devtunnel user login` signs in with a Microsoft, Microsoft Entra ID or GitHub account; the service won't host tunnels anonymously. `devtunnel host -p 5000` forwards the public URL to local port 5000. The inspect URL shows the requests passing through, in a browser DevTools-style view, which is useful for seeing exactly what a webhook sender delivered. (The tunnel ID and region in the URL will be different for you.)
+
+### The security side of tunnels
+
+A tunnel punches a hole from the internet to a process on your laptop, deliberately bypassing the protection NAT and your router were providing. Treat it with care:
+
+- **Keep access private unless you need otherwise.** By default, a dev tunnel is only accessible to you, signed in with the same account that created it. Options exist to allow anonymous access, or access for your organisation; only allow anonymous access when the caller genuinely can't sign in, such as a webhook sender, and only for as long as you need it.
+- **Anything reachable through the tunnel is reachable by anyone allowed in.** If your app has debug endpoints, admin pages, Swagger UI or detailed error pages turned on in the Development environment, those are exposed too.
+- **Use test data and test credentials.** Don't tunnel an app connected to production databases or holding real secrets.
+- **Close it when you are done.** Stop the `devtunnel host` command, and delete tunnels you no longer use with `devtunnel delete`.
+- **Validate webhooks properly.** A public URL can be called by anyone who learns it. Most webhook providers sign their requests; check the signature in your code, as you would in production.
+- **It is for development only.** Microsoft describes dev tunnels as intended for ad hoc testing and development, not production traffic. Production apps belong on a proper host, such as App Service, with a real public endpoint.
+
+Other tools such as ngrok work on the same outbound-relay principle and carry the same responsibilities.
+
+## Azure: public IPs, private IPs and NAT gateway
+
+Azure uses exactly the model in this part.
+
+**Private IPs in VNets.** Everything inside a virtual network uses private addresses from the VNet's range, such as `10.20.1.4`, handed out by Azure's DHCP as the previous part described. VMs, internal load balancers and private endpoints talk to each other on these addresses.
+
+**Public IP addresses** are separate Azure resources that you create and attach to things that must be reachable from the internet: a VM's NIC, a public load balancer, an Application Gateway, a VPN gateway, a NAT gateway. As covered in the DHCP part, the VM's operating system never sees its public IP; Azure translates between public and private at the edge of its network, exactly like the home router. Standard public IPs are static, so the address doesn't change while the resource exists, and they are closed to inbound traffic by default: a network security group must explicitly allow traffic before anything gets through.
+
+**Outbound traffic without a public IP** needs translation too. A VM with only a private address that calls an external API needs its source address rewritten to some public address. Historically, Azure provided a hidden **default outbound access** for this, with an address you didn't control. For virtual networks created from 31 March 2026 onwards, subnets are private by default and that implicit access is no longer provided: you choose an explicit method.
+
+**Azure NAT Gateway** is that explicit method for most cases. It is a managed NAT service attached to one or more subnets. You give it one or more static public IP addresses (or a public IP prefix), and every VM in those subnets reaches the internet using those addresses as the source, through source NAT (SNAT) with ports handed out dynamically. It follows the rule from this part exactly: it allows outbound connections and their replies, and it never allows unsolicited inbound connections. Its idle timeout for TCP defaults to four minutes and can be raised, which matters for long-lived connections.
+
+Why care, as a developer? Because partners often say "send us your server's IP address so we can allow it in our firewall." With a NAT gateway, the answer is the gateway's public IP addresses, which stay fixed. Without explicit outbound configuration, there is no stable address to give. Azure App Service has the same question; it can route its outbound traffic through a VNet and a NAT gateway to get a fixed outbound address.
+
+## See it for real: private versus public
+
+Look at the private address first:
+
+```powershell
+ipconfig
+```
+
+```text
+Wireless LAN adapter Wi-Fi:
+
+   Connection-specific DNS Suffix  . : home.example
+   IPv6 Address. . . . . . . . . . . : 2001:db8:4f2a:10::20
+   Link-local IPv6 Address . . . . . : fe80::1c2b:3d4e:5f60:7182%14
+   IPv4 Address. . . . . . . . . . . : 192.168.1.20
+   Subnet Mask . . . . . . . . . . . : 255.255.255.0
+   Default Gateway . . . . . . . . . : 192.168.1.1
+```
+
+`192.168.1.20` sits in a private range. Nothing in `ipconfig` shows the public address, because the laptop doesn't have it: the router does.
+
+Now ask a server on the internet what address it saw. Services such as ipify exist for exactly this; they reply with the source address of your request as plain text:
+
+```powershell
+Invoke-RestMethod https://api.ipify.org
+```
+
+```text
+198.51.100.23
+```
+
+`Invoke-RestMethod` is the PowerShell cmdlet for calling web APIs; it sends an HTTP request and returns the response body. (The address shown here is a documentation example; yours will be the real public address of your network.) The same with `curl.exe`:
+
+```powershell
+curl.exe https://api.ipify.org
+```
+
+Compare the two. Your machine says `192.168.1.20`; the internet says `198.51.100.23`. The router's NAT did the translation in between.
+
+A few experiments make the picture concrete:
+
+- **Check from your phone on the same Wi-Fi** (browse to `https://api.ipify.org`). It shows the same public address as the laptop, even though the phone has a different private address. One public address, shared by the whole household: that is PAT.
+- **Turn off the phone's Wi-Fi** and check again over mobile data. The address changes completely, because now the phone sits behind the mobile network's NAT, often a carrier-grade NAT.
+- **Check over IPv6.** ipify also has an endpoint that answers over either protocol, `https://api64.ipify.org`. If your network supports IPv6, it returns an IPv6 address that matches one of the addresses `ipconfig` shows, because with IPv6 there is no translation.
+- **Look at your router's admin page** (usually at the default gateway address, `http://192.168.1.1`). Its status page shows the outside address it received from your provider. If that address matches what ipify reports, the router holds your public address. If it is in `100.64.0.0/10` or a private range, you are behind carrier-grade NAT.
+
+<Callout label="Watch out">
+A "what is my IP" service sees your public address, and so does every website you visit; that is how the internet works, not a leak. But avoid putting your public IP, or any other personal data, into URLs or query strings for services you don't trust, and remember that a public IP can reveal your rough location and provider.
+</Callout>
+
+## Further reading
+
+- [RFC 1918: Address Allocation for Private Internets](https://www.rfc-editor.org/rfc/rfc1918), the three private ranges.
+- [RFC 6598: IANA-Reserved IPv4 Prefix for Shared Address Space](https://www.rfc-editor.org/rfc/rfc6598), the `100.64.0.0/10` range for carrier-grade NAT.
+- [What are dev tunnels? (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/overview) and [Create and host a tunnel (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/get-started), for the relay model, access control and the `devtunnel` CLI.
+- [Public IP addresses in Azure (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/virtual-network/ip-services/public-ip-addresses), including Standard SKU's closed-by-default behaviour.
+- [What is Azure NAT Gateway? (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/nat-gateway/nat-overview), covering outbound-only translation, SNAT ports and idle timeouts.
+
+## Common questions
+
+**Is NAT a firewall?**
+No, though it behaves a little like one. NAT drops unsolicited incoming packets only because it doesn't know where to send them, not because of a security rule. It doesn't inspect traffic, doesn't stop your own devices from connecting out to bad places, and offers no protection once a port is forwarded or a device reaches out first. Home routers usually run a real firewall alongside NAT, and with IPv6, where there is often no NAT, the firewall is what keeps devices unreachable.
+
+**Why does every home network seem to use 192.168.1.x or 192.168.0.x?**
+Because router manufacturers ship with those ranges as defaults, and private ranges can be reused freely. It causes no problem until two such networks need to be joined, such as when you connect to a company VPN whose internal network also uses `192.168.1.0/24`. Then some traffic goes to the wrong place. Choosing a less common range on networks you design avoids that.
+
+**Can two devices in different homes have the same private address?**
+Yes, and millions do. Private addresses only need to be unique inside their own network. On the internet, each home appears as its router's public address, so the duplicates never meet.
+
+**Why does a server see the router's address instead of the laptop's?**
+Because the router rewrote the source address on the way out. The server only ever receives packets from the public address and can only reply there. This matters when building APIs: the client IP your app logs is often a NAT address shared by a whole office or mobile network, so it is a poor way to identify individual users and a risky basis for security decisions on its own.
+
+**Why does a home connection's public IP change sometimes?**
+Most home internet plans hand out public addresses dynamically, often through DHCP from the provider, with leases that can change when the router restarts or the provider rebalances its pools. A fixed public address is usually a paid business feature. In Azure, a Standard public IP stays the same for the life of the resource.
+
+**With a dev tunnel, can anyone on the internet reach the app?**
+Only if you allow it. By default a dev tunnel accepts connections only from you, signed in with the account that created it. If you enable anonymous access, then yes, anyone who has the URL can reach whatever your app serves through that port, so treat the app as if it were briefly a public website.
+
+**Why can an Azure VM reach the internet but nobody can reach it?**
+That is NAT doing what this part describes. Outbound connections go out through a NAT gateway, a load balancer's outbound rules or another explicit method, so replies come back. Nothing creates a path for unsolicited inbound connections unless the VM, or a load balancer in front of it, has a public IP and a network security group allows the traffic.
+
+**Does IPv6 mean NAT goes away?**
+Mostly, for addressing. With IPv6, every device can have its own public address, so there is no need to share one. Firewalls still block unsolicited inbound traffic by default, so devices stay unreachable unless allowed. IPv4 and NAT will be around for many years, because so much of the internet still depends on them, and most networks run both.

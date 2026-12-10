@@ -1,0 +1,320 @@
+---
+title: "Putting it together: one request across the internet"
+date: 2026-12-05
+status: written
+minutes: 20
+order: 24
+lead: "A laptop on home Wi-Fi opens https://api.photodrop.example. This capstone follows that single action through every idea in the series, numbered step by step and labelled by layer: addressing, DNS, ARP, NAT, routing, the TCP handshake and the firewalls on the way, ending at the exact moment HTTP takes over."
+---
+
+## The scene
+
+Twenty-three parts have each taken one piece of the network apart. This part puts them back together by following one ordinary action from start to finish: a person on a laptop, at home, types `https://api.photodrop.example/albums` into Edge and presses Enter.
+
+Here is the cast, with the addresses used throughout. Public addresses come from the documentation ranges; private ones from `192.168.x.x`.
+
+```text
+Laptop (Wi-Fi)          192.168.1.23 /24       MAC aa:aa:aa:00:00:23
+Home router, LAN side   192.168.1.1            MAC bb:bb:bb:00:00:01
+Home router, WAN side   198.51.100.7           (public address from the provider)
+Provider's DNS resolver 198.51.100.53
+PhotoDrop API           203.0.113.25           (Azure App Service, reached via api.photodrop.example)
+```
+
+<Diagram title="The path, end to end">
+  <DiagramRow>
+    <DiagramNode title="Laptop" sub="192.168.1.23" items="browser, DNS client, TCP/IP stack" />
+    <DiagramArrow label="Wi-Fi" />
+    <DiagramNode title="Home router" sub="192.168.1.1 / 198.51.100.7" items="gateway, NAT, DNS forwarder" />
+    <DiagramArrow label="provider + internet" />
+    <DiagramNode title="Azure" sub="203.0.113.25" items="edge network, App Service front end, the API" />
+  </DiagramRow>
+</Diagram>
+
+The layer labels used in each step follow the model from Part 6 and Part 7: **L2** for frames and MAC addresses, **L3** for packets and IP addresses, **L4** for ports, TCP and UDP, and **L7** for the application (the browser, DNS).
+
+## Before anything happens: what the laptop already knows
+
+**Step 0 (L3, via DHCP).** When the laptop joined the Wi-Fi network, it had no address at all. It broadcast a DHCP request, and the home router answered with a lease (Part 19). From that moment the laptop knows four things that the rest of this journey depends on:
+
+```text
+IP address        192.168.1.23
+Subnet mask       255.255.255.0  (/24: everything 192.168.1.x is "local")
+Default gateway   192.168.1.1    (where to send anything not local)
+DNS server        192.168.1.1    (who to ask about names)
+```
+
+You can see them with `ipconfig /all` or `Get-NetIPConfiguration`. Without any one of these four values, the request below fails before it starts.
+
+## Part one: turning the name into an address
+
+**Step 1 (L7). The browser reads the URL.** Edge splits `https://api.photodrop.example/albums` into pieces. The scheme `https` means "encrypted HTTP", which by default uses TCP port **443**. The host is `api.photodrop.example`. The path `/albums` is only needed later, inside HTTP; the network never looks at it. (The HTTP and the Web topic takes URLs apart properly in "URLs piece by piece".) To open a connection, the browser needs an IP address for the host.
+
+**Step 2 (L7). Look in the caches first.** Edge checks its own DNS cache, then asks Windows. The Windows DNS Client service checks its cache and the hosts file (Part 21). Assume all of them are empty: this is the first visit today.
+
+**Step 3 (L7 over L4). Build a DNS query.** Windows builds a DNS question, "A record for `api.photodrop.example`?" (and usually a second one for AAAA), and puts it in a UDP datagram: source port a random ephemeral number such as `54012`, destination port **53**. The destination IP is the DNS server from DHCP, `192.168.1.1`.
+
+**Step 4 (L3). Local or foreign?** Before sending any packet, the laptop applies its subnet mask (Part 10): is `192.168.1.1` on my network? Yes, `192.168.1.x` is local, so the packet can go straight to that address with no gateway involved.
+
+**Step 5 (L2). ARP for the router's MAC address.** To put the packet in a Wi-Fi frame, the laptop needs the router's MAC address. Its ARP table is empty, so it broadcasts "who has `192.168.1.1`?" and the router replies with `bb:bb:bb:00:00:01` (Part 9). Both sides cache the result. This one ARP exchange also serves every later packet to the gateway.
+
+```text
+ARP request  (broadcast)  aa:aa:aa:00:00:23 -> ff:ff:ff:ff:ff:ff  "Who has 192.168.1.1? Tell 192.168.1.23"
+ARP reply    (unicast)    bb:bb:bb:00:00:01 -> aa:aa:aa:00:00:23  "192.168.1.1 is at bb:bb:bb:00:00:01"
+```
+
+**Step 6 (L2 to L7). The router forwards the question.** The query reaches the router, which is acting as a simple DNS forwarder. It passes the question to the provider's recursive resolver, `198.51.100.53`, sending it from its own public address. That forwarded packet goes through the same NAT and routing machinery described in the steps below; for now, treat it as a box that asks the resolver.
+
+**Step 7 (L7). The resolver walks the tree.** If the resolver has nothing cached, it asks a root server, then the `.example` TLD servers, then PhotoDrop's authoritative Azure DNS servers, exactly as drawn in Part 21. Each of those questions is its own small UDP exchange on port 53 across the internet.
+
+**Step 8 (L7). The answer comes back.** PhotoDrop's zone (Part 22) holds a CNAME, and the resolver follows it:
+
+```text
+api.photodrop.example.            3600  IN  CNAME  photodrop-api.azurewebsites.net.
+photodrop-api.azurewebsites.net.   ...  IN  A      203.0.113.25     (via further lookups in Microsoft's zones)
+```
+
+The resolver caches everything, returns the chain to the router, and the router returns it to the laptop. Windows caches the answer for its TTL and hands `203.0.113.25` to Edge. Name resolution is done, typically in a few milliseconds when caches are warm, or tens of milliseconds when they are not.
+
+## Part two: getting the first packet out of the house
+
+**Step 9 (L4). Open a socket and build a SYN.** Edge asks Windows for a TCP connection to `203.0.113.25` port `443`. Windows picks an unused ephemeral source port, say `52114` (Part 18), and builds the first segment of the three-way handshake: a TCP header with the **SYN** flag set and a random initial sequence number (Part 16). Before it leaves, the outbound rules of Windows Defender Firewall are checked; outbound traffic is allowed by default, and the connection is recorded in the firewall's state table so that replies will be let back in (Part 23).
+
+```text
+TCP  192.168.1.23:52114  ->  203.0.113.25:443   [SYN]  seq=1000
+```
+
+**Step 10 (L3). Wrap it in an IP packet and decide where it goes.** The IP header carries source `192.168.1.23`, destination `203.0.113.25`, and a TTL (time to live, a hop counter, typically starting at 128 on Windows). The subnet-mask check now says `203.0.113.25` is **not** local, so the packet must go to the **default gateway**, `192.168.1.1` (Part 10). The destination IP stays `203.0.113.25`; only the next hop is the router.
+
+**Step 11 (L2). Wrap it in a frame for the gateway.** The router's MAC address is already in the ARP cache from step 5, so no new ARP is needed. The frame says: from `aa:aa:aa:00:00:23`, to `bb:bb:bb:00:00:01`. Notice the split that Part 14 described: the L3 header names the final destination, the L2 header names only the next device.
+
+```text
+L2  aa:aa:aa:00:00:23 -> bb:bb:bb:00:00:01
+L3  192.168.1.23       -> 203.0.113.25        TTL 128
+L4  52114              -> 443                 [SYN]
+```
+
+**Step 12 (L3 and L4). NAT on the home router.** The router receives the frame, strips the L2 header and looks at the packet. The source address `192.168.1.23` is private and cannot be used on the internet (Part 20). So the router performs **NAT**: it rewrites the source address to its own public address `198.51.100.7`, rewrites the source port to one it chooses, say `40001`, and records the mapping in its translation table:
+
+```text
+inside  192.168.1.23:52114   <->   outside 198.51.100.7:40001   ->  203.0.113.25:443   TCP
+```
+
+It then decrements the TTL, recalculates the checksums its changes affected, looks up its routing table (its only real route is a default route towards the provider), builds a new L2 header for the link to the provider, and sends the packet out.
+
+```text
+L3  198.51.100.7:40001 -> 203.0.113.25:443   TTL 127   [SYN]
+```
+
+## Part three: across the internet
+
+**Step 13 (L3, repeated at every router). Hop by hop.** The packet now crosses the provider's network and probably one or two other networks before it reaches Microsoft's. At every router, the same four beats from Part 14 repeat:
+
+1. Strip the L2 header.
+2. Look up the destination `203.0.113.25` in the routing table, matching the longest prefix (Part 13 and Part 15).
+3. Decrement the TTL; if it reaches zero, drop the packet and send back an ICMP "time exceeded" message.
+4. Build a new L2 header for the next link and forward.
+
+```text
+hop   router                 L3 source -> destination              TTL
+ 1    home router            198.51.100.7 -> 203.0.113.25          127
+ 2    provider edge          198.51.100.7 -> 203.0.113.25          126
+ 3    provider core          198.51.100.7 -> 203.0.113.25          125
+ 4    exchange with Azure    198.51.100.7 -> 203.0.113.25          124
+ 5+   Microsoft network      198.51.100.7 -> 203.0.113.25          ...
+```
+
+Through all of these hops, the source and destination IP addresses do not change. The L2 headers are rebuilt every time, and the TTL goes down by one each time. The routers along the way know nothing about DNS, HTTPS or PhotoDrop. They see a destination address and a routing table.
+
+**Step 14 (L3). Into Azure.** Microsoft's network advertises the address range containing `203.0.113.25` to the rest of the internet, so routers worldwide send that traffic towards Microsoft. Once inside, Azure routes it to the **App Service front ends** that serve that address. These front ends are shared, load-balancing machines that accept connections for many apps and pass requests on to the workers running each app's code.
+
+**Step 15 (L3 and L4). The checks on the way in.** Before the connection is accepted, the traffic meets whatever filtering applies (Part 23):
+
+- For a standard **App Service** app like PhotoDrop's API, there is no NSG in front of it. Azure's own platform protections apply, and the front end accepts the TCP connection on port 443. The app's **access restrictions** are evaluated by the front end against the source address `198.51.100.7`, the home router's public address, which is all Azure can see of the laptop. If that address is not allowed, the caller gets an HTTP 403 once it sends a request.
+- If PhotoDrop's API ran on a **virtual machine** instead, the SYN would first meet the **NSG** on the VM's subnet and network interface. A rule allowing TCP 443 from `Internet` would let it through; without one, the default `DenyAllInbound` rule would drop it silently and the laptop would time out. Then the VM's own host firewall would check it too.
+
+**Step 16 (L4). SYN-ACK.** The front end accepts the connection. It replies with a segment that has both **SYN** and **ACK** set, its own initial sequence number, and an acknowledgment of the laptop's (Part 16). The reply is addressed to what the server saw as the source:
+
+```text
+TCP  203.0.113.25:443  ->  198.51.100.7:40001   [SYN, ACK]  seq=7000 ack=1001
+```
+
+## Part four: the reply comes home
+
+**Step 17 (L3). Back across the internet.** The SYN-ACK is routed hop by hop towards `198.51.100.7`, which belongs to the home internet provider. The return path does not have to be the same routers as the outbound path; each router just forwards towards the destination.
+
+**Step 18 (L3 and L4). Reverse NAT.** The home router receives a packet for `198.51.100.7:40001`. It looks up its translation table, finds the entry from step 12, and rewrites the destination back to `192.168.1.23:52114`. An unsolicited packet with no matching entry would have been dropped here; this one matches.
+
+**Step 19 (L2). Deliver on the home network.** The router needs the laptop's MAC address. It learned it during the ARP exchange in step 5, so it builds a frame from `bb:bb:bb:00:00:01` to `aa:aa:aa:00:00:23` and sends it over Wi-Fi.
+
+**Step 20 (L4). Inbound firewall, then ACK.** On the laptop, Windows Defender Firewall sees an inbound packet that matches the connection recorded in step 9, so it lets it through without consulting the inbound rules. The TCP stack checks that the acknowledgment number matches its SYN, and replies with the final **ACK**, which travels the same path as the SYN, through NAT and across the internet:
+
+```text
+TCP  192.168.1.23:52114  ->  203.0.113.25:443   [ACK]  seq=1001 ack=7001
+       (seen by Azure as 198.51.100.7:40001)
+```
+
+**Step 21 (L4). The connection is open.** Both sides now agree on sequence numbers and the connection is **ESTABLISHED**. From here on, TCP guarantees that the bytes each side writes arrive at the other side complete and in order (Part 17). Windows tells Edge that its socket is connected.
+
+## The whole journey on one page
+
+| Step | Layer | What happens | Part |
+| --- | --- | --- | --- |
+| 0 | L3 | DHCP gave the laptop its address, mask, gateway and DNS server | 19 |
+| 1 | L7 | Browser parses the URL: host and port 443 | |
+| 2 | L7 | Browser, OS cache and hosts file checked | 21 |
+| 3 | L7 / L4 | DNS query built in a UDP datagram to port 53 | 21 |
+| 4 | L3 | Subnet check: DNS server is local | 10 |
+| 5 | L2 | ARP for the router's MAC address | 9 |
+| 6-8 | L7 | Router forwards; resolver walks root, TLD, authoritative; CNAME then A record | 21, 22 |
+| 9 | L4 | Ephemeral port chosen, SYN built, outbound firewall state recorded | 16, 18, 23 |
+| 10 | L3 | IP header built; destination is foreign, so next hop is the gateway | 10 |
+| 11 | L2 | Frame addressed to the router's MAC | 14 |
+| 12 | L3 / L4 | NAT rewrites source to the public address and port | 20 |
+| 13 | L3 | Router after router: lookup, TTL minus one, new L2 header | 13, 14, 15 |
+| 14 | L3 | Azure routes the address to App Service front ends | |
+| 15 | L3 / L4 | Filters: access restrictions (App Service) or NSG and host firewall (VM) | 23 |
+| 16 | L4 | SYN-ACK from the server | 16 |
+| 17-19 | L3 / L2 | Routed back, reverse NAT, delivered by MAC on the Wi-Fi | 20, 9 |
+| 20 | L4 | Inbound firewall matches state; ACK sent | 16, 23 |
+| 21 | L4 | Connection established | 16, 17 |
+
+Twenty-odd steps, several hundred kilometres, perhaps fifteen routers, and three separate lookups (DNS, ARP, NAT table), usually all in well under a tenth of a second.
+
+The connection is open; now the browser speaks HTTP, which the HTTP and the Web topic covers, starting with TLS wrapping the connection.
+
+## Hands-on: see the path and the packets
+
+### tracert and Test-NetConnection -TraceRoute
+
+**tracert** is the Windows tool that shows the routers on the path to a destination. It works by abusing the TTL from step 13: it sends a probe with a TTL of 1, so the first router drops it and replies "time exceeded", revealing its address. Then TTL 2 reveals the second router, and so on, up to 30 hops by default.
+
+```powershell
+tracert -d api.photodrop.example
+```
+
+```text
+Tracing route to api.photodrop.example [203.0.113.25]
+over a maximum of 30 hops:
+
+  1     2 ms     1 ms     1 ms  192.168.1.1
+  2     9 ms     8 ms     9 ms  198.51.100.1
+  3    11 ms    10 ms    12 ms  198.51.100.129
+  4    14 ms    13 ms    14 ms  192.0.2.17
+  5    15 ms    15 ms    16 ms  192.0.2.65
+  6     *        *        *     Request timed out.
+  7     *        *        *     Request timed out.
+  8     *        *        *     Request timed out.
+```
+
+How to read it:
+
+- Each line is one hop. The three time columns are three probes' round-trip times in milliseconds.
+- Hop 1 is the home router, the default gateway from step 0.
+- Hop 2 onward are the provider's routers, then the networks between it and Microsoft.
+- `-d` skips reverse DNS lookups of each router's address, which makes the trace much faster.
+- **Asterisks** mean no reply arrived for that probe. Many routers, and Azure's network for inbound probes, deliberately do not send "time exceeded" messages, and the destination itself may not answer ICMP. A trace that fades into asterisks near the end is normal for a cloud destination and does not mean the service is down.
+
+Two other things the output reveals: the trace starts at your gateway, not at the destination, exactly as step 10 predicts; and you never see the NAT. The home router appears as `192.168.1.1` because that is the side facing you.
+
+`Test-NetConnection` can do the same with PowerShell objects:
+
+```powershell
+Test-NetConnection api.photodrop.example -TraceRoute -Hops 15
+```
+
+```text
+ComputerName           : api.photodrop.example
+RemoteAddress          : 203.0.113.25
+InterfaceAlias         : Wi-Fi
+SourceAddress          : 192.168.1.23
+PingSucceeded          : False
+PingReplyDetails (RTT) : 0 ms
+TraceRoute             : 192.168.1.1
+                         198.51.100.1
+                         198.51.100.129
+                         192.0.2.17
+                         192.0.2.65
+                         0.0.0.0
+                         0.0.0.0
+```
+
+`0.0.0.0` entries are the PowerShell form of a silent hop. To confirm the service itself is reachable, which a trace cannot prove, finish with the TCP test from Part 23:
+
+```powershell
+Test-NetConnection api.photodrop.example -Port 443
+```
+
+### Wireshark: capture a whole page load
+
+**Wireshark** is a free packet analyser. It captures every frame passing through a network adapter and decodes each layer, so you can watch steps 3 to 21 happen on your own machine. Install it from the official site (wireshark.org); on Windows it installs the Npcap capture driver alongside.
+
+1. Close other browser tabs to cut down noise.
+2. Flush the DNS cache so the lookup actually happens: `ipconfig /flushdns`.
+3. Start Wireshark, double-click your Wi-Fi or Ethernet adapter to start capturing.
+4. In Edge, open a real HTTPS site (substitute it for `api.photodrop.example` below).
+5. Stop the capture once the page has loaded.
+6. In the display filter bar, type a filter and press Enter:
+
+```text
+dns || tcp.flags.syn == 1 || tls.handshake.type == 1
+```
+
+That keeps only DNS packets, TCP packets with the SYN flag (the first two handshake steps), and TLS Client Hello messages. The packet list looks something like this:
+
+```text
+No.  Time      Source          Destination     Protocol  Info
+ 12  0.000000  192.168.1.23    192.168.1.1     DNS       Standard query 0x3f2a A api.photodrop.example
+ 13  0.000210  192.168.1.23    192.168.1.1     DNS       Standard query 0x7c11 AAAA api.photodrop.example
+ 15  0.021874  192.168.1.1     192.168.1.23    DNS       Standard query response 0x3f2a A api.photodrop.example CNAME photodrop-api.azurewebsites.net A 203.0.113.25
+ 16  0.022310  192.168.1.1     192.168.1.23    DNS       Standard query response 0x7c11 AAAA api.photodrop.example CNAME photodrop-api.azurewebsites.net
+ 17  0.022950  192.168.1.23    203.0.113.25    TCP       52114 -> 443 [SYN] Seq=0 Win=64240 Len=0 MSS=1460
+ 18  0.041102  203.0.113.25    192.168.1.23    TCP       443 -> 52114 [SYN, ACK] Seq=0 Ack=1 Win=65535 Len=0 MSS=1440
+ 20  0.041650  192.168.1.23    203.0.113.25    TLSv1.3   Client Hello (SNI=api.photodrop.example)
+```
+
+Things to look for:
+
+- **DNS (packets 12 to 16)**: the query and response IDs match, the destination is port 53 over UDP, and the response contains the CNAME chain and the final A record. The time between query and response is your DNS latency.
+- **The handshake (17, 18)**: the SYN from your ephemeral port to 443, then the SYN-ACK. Wireshark shows sequence numbers as **relative** values starting at 0 to make them readable; select a packet and expand the TCP layer in the details pane to see the raw numbers. The third packet, the plain ACK, is hidden by this filter. To see the whole conversation, right-click the SYN, then choose **Follow**, then **TCP Stream**; Wireshark replaces the filter with one like `tcp.stream eq 3` that shows only that connection.
+- **The addresses**: Wireshark on the laptop sees `192.168.1.23` talking to `203.0.113.25`. It never sees `198.51.100.7`; the NAT rewrite happens inside the router, after the frame has left the laptop.
+- **TLS Client Hello (20)**: the first bytes the browser sends on the new connection. The server name appears in plain text in the SNI field; the HTTP request itself, including the path `/albums`, does not. Everything after this point is encrypted.
+- Select any packet and expand the details pane to see the layers stacked exactly as in Part 8: Frame, Ethernet II (or 802.11), Internet Protocol, then UDP or TCP, then DNS or TLS.
+
+<Callout label="Watch out">
+Two browser features can make the capture look different. If Edge's "Use secure DNS" is on, lookups travel inside HTTPS to the resolver, so no readable DNS packets appear; turn the filter to `tls` and look for the resolver's address, or test with `Resolve-DnsName` instead. And many large sites support HTTP/3, which runs over **QUIC** on UDP port 443 instead of TCP; if you see QUIC packets and no TCP handshake, the browser chose HTTP/3. The HTTP and the Web topic covers HTTP/3 in "HTTP/1.1, HTTP/2 and HTTP/3".
+</Callout>
+
+## Further reading
+
+- [Populating the page: how browsers work (MDN Web Docs)](https://developer.mozilla.org/en-US/docs/Web/Performance/Guides/How_browsers_work)
+- [tracert (Microsoft Learn)](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/tracert)
+- [Test-NetConnection (Microsoft Learn)](https://learn.microsoft.com/en-us/powershell/module/nettcpip/test-netconnection)
+- [Wireshark User's Guide](https://www.wireshark.org/docs/wsug_html_chunked/)
+- [Connection troubleshoot overview, Azure Network Watcher (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/network-watcher/connection-troubleshoot-overview)
+
+## Common questions
+
+**Does all of this really happen for every web page?**
+The full sequence happens for the first connection to a host. After that, caches skip most of it: the DNS answer is cached for its TTL, the ARP entry for the gateway is cached, and browsers keep connections open and reuse them for many requests. A page that loads fifty resources from the same host may need only one or two TCP handshakes. Resources from other hosts (fonts, analytics, a CDN) each need their own lookup and connection.
+
+**Why does the server see the router's address instead of the laptop's?**
+Because of NAT in step 12. Your laptop's `192.168.1.23` is private and meaningless on the internet, so the router replaces it with its public address. Every device in your home shares that one public address, told apart by the port numbers in the router's translation table. That is also why an IP-based access restriction in Azure must list your router's public address, not your laptop's.
+
+**Which step takes the most time?**
+Usually the round trips across the internet: one for the TCP handshake, plus one or more for TLS, plus the DNS lookup if it is not cached. Each round trip costs the full distance there and back, so a server on another continent adds noticeable delay to every one of them. Steps inside the laptop and the home network take a fraction of a millisecond.
+
+**Why does tracert show asterisks when the website works fine?**
+tracert relies on routers sending ICMP "time exceeded" messages, and the destination answering ICMP echo. Many routers rate-limit or ignore those, and cloud platforms commonly do not answer them for inbound traffic. The website uses TCP port 443, which is unaffected. Use `Test-NetConnection -Port 443` to test the service.
+
+**Is the TCP connection to an App Service app really with the server running the app's code?**
+Not directly. The connection ends at an App Service front end, a shared load-balancing layer that accepts connections and TLS for many apps and forwards each request to the worker running the right app. The idea of a proxy terminating your connection and opening another behind it is covered in "Who sits in the middle" in the HTTP and the Web topic.
+
+**Where did the firewalls act in this journey?**
+Three places. The laptop's Windows Defender Firewall checked the outbound SYN and recorded it, which is what let the SYN-ACK back in. The home router's NAT table effectively blocked anything unsolicited from outside. And in Azure, App Service access restrictions (or, for a VM, the NSG and the VM's host firewall) decided whether the connection or request was allowed.
+
+**What happens if the DNS answer is stale and points at an old address?**
+Every step after step 8 runs perfectly, towards the wrong machine. The SYN either reaches nothing and times out, reaches an old server that refuses or serves old content, or, in the worst case, reaches whoever now owns that address. That is why "check what the name resolves to" is always the first troubleshooting step.
+
+**Why does the IP destination never change while the MAC destination changes at every hop?**
+Because they answer different questions. The IP address is the end-to-end destination: where the packet must finally arrive. The MAC address is only the next device on the current link. Each router reads the IP destination, chooses the next hop, and wraps the same packet in a fresh frame for that hop. The only exception on this path is NAT, which deliberately rewrites the source address at the edge of the home network.

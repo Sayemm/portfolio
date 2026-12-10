@@ -1,0 +1,341 @@
+---
+title: "How TCP keeps data in order"
+date: 2026-12-05
+status: written
+minutes: 20
+order: 17
+lead: "Once a TCP connection is open, the network underneath still loses, delays and reorders packets. This part shows how sequence numbers, acknowledgements, timers and windows turn that mess into a clean, ordered stream of bytes, how a connection closes, and why a stream has no message boundaries."
+---
+
+## The situation after the handshake
+
+[Opening a TCP connection](/notes/networking/opening-a-tcp-connection) ended with both sides `ESTABLISHED`. The laptop (`192.168.1.20`, port `52144`) and the PhotoDrop API (`203.0.113.10`, port `443`) each know where the other's byte numbering starts. Nothing about the network has improved, though. IP still drops packets when a router is busy, still lets packets overtake each other, and still occasionally duplicates one.
+
+This part answers the question the handshake set up: with numbered bytes, how does TCP actually deliver a photo upload intact? The pieces, in order:
+
+1. Sequence numbers and acknowledgements for data.
+2. Resending what was lost.
+3. Putting things back in order.
+4. Not overwhelming the receiver (flow control).
+5. Not overwhelming the network (congestion control).
+6. Closing the connection cleanly, or abruptly.
+7. What all this means for programs: a stream, not messages.
+
+To keep the numbers readable, this part uses relative sequence numbers, the way Wireshark displays them: each side's first data byte is byte 1.
+
+## 1. Sequence numbers and acknowledgements for data
+
+Suppose the laptop uploads a small photo, 4,380 bytes. TCP will not usually send that as one segment. Each side announced a **maximum segment size** (MSS) during the handshake, commonly 1,460 bytes on Wi-Fi and Ethernet. That is the most data one segment should carry so that the whole packet fits in one frame without being split. So 4,380 bytes become three segments of 1,460 bytes.
+
+```text
+ Laptop                                                 Server
+
+  seq=1     len=1460   (bytes 1-1460)        ---->
+  seq=1461  len=1460   (bytes 1461-2920)     ---->
+  seq=2921  len=1460   (bytes 2921-4380)     ---->
+
+                                             <----  ack=4381
+            "I have every byte up to 4380. Send 4381 next."
+```
+
+Each segment's sequence number is the position of its first byte. The receiver replies with an **acknowledgement** (an ACK): a segment with the `ACK` flag and an acknowledgement number. The acknowledgement number always means the same thing: "I have received every byte before this number, without gaps; this is the next byte I expect."
+
+Two consequences matter:
+
+- **ACKs are cumulative.** `ack=4381` confirms all three segments at once. The receiver doesn't need to acknowledge each segment separately, and in practice it often acknowledges every second segment or waits a few milliseconds to combine an ACK with data it is sending anyway (a technique called **delayed ACK**).
+- **ACKs only confirm the unbroken prefix.** If bytes 1 to 1460 and 2921 to 4380 arrive but the middle segment doesn't, the receiver can only say `ack=1461`. It cannot claim 4380, because there is a hole.
+
+The sender keeps a copy of every byte it has sent until an ACK covers it. Bytes that are sent but not yet acknowledged are said to be **in flight**. That stored copy is what makes resending possible.
+
+## 2. Resending what was lost
+
+Data gets lost in two ways, and TCP has a mechanism for each.
+
+### The retransmission timer
+
+Every time the sender sends data, it starts a countdown called the **retransmission timeout** (RTO). If the countdown runs out before an ACK covers that data, the sender assumes the data was lost and sends it again. This is a **retransmission**.
+
+How long should the timer be? Too short and TCP resends data that was merely slow, wasting bandwidth. Too long and a lost segment stalls the connection for ages. TCP measures how long ACKs actually take to come back on this connection (the round trip time) and how much that varies, and sets the RTO a safe margin above the typical value. On a connection with a 20 millisecond round trip, the RTO might be a few hundred milliseconds (implementations enforce a minimum). If the retransmission is also lost, the timer doubles each time, so a connection through a broken path backs off instead of hammering it.
+
+```text
+ Laptop                                                 Server
+
+  seq=1     len=1460                         ---->
+  seq=1461  len=1460                         --X      (lost)
+  seq=2921  len=1460                         ---->
+                                             <----  ack=1461   (hole at 1461)
+   ... RTO expires for 1461 ...
+  seq=1461  len=1460   [retransmission]      ---->
+                                             <----  ack=4381   (hole filled)
+```
+
+### Fast retransmit: not waiting for the timer
+
+Waiting for the timer is slow. TCP has a quicker signal. Look at what the receiver does when a segment is missing but later ones keep arriving: every later segment makes it send another ACK, and every one of those ACKs carries the same number, the start of the hole. These repeated ACKs are called **duplicate ACKs**.
+
+```text
+  seq=1461  len=1460                         --X      (lost)
+  seq=2921  len=1460                         ---->
+                                             <----  ack=1461   (dup 1)
+  seq=4381  len=1460                         ---->
+                                             <----  ack=1461   (dup 2)
+  seq=5841  len=1460                         ---->
+                                             <----  ack=1461   (dup 3)
+  seq=1461  len=1460   [fast retransmission] ---->
+                                             <----  ack=7301
+```
+
+One duplicate could just mean reordering. Three duplicates for the same number are strong evidence that the segment at that position is gone, while the network is otherwise still delivering. So the sender resends the missing segment immediately, without waiting for the timer. This is **fast retransmit**, one of the four algorithms in the TCP congestion control standard, RFC 5681.
+
+### Selective acknowledgement
+
+A cumulative ACK says where the first hole starts but not what arrived after it. If several segments are lost, the sender can't tell which ones to resend. The **selective acknowledgement** option (SACK), agreed during the handshake as `SACK_PERM`, fixes this: alongside the normal ACK, the receiver lists the blocks it already holds beyond the hole, for example "ack=1461, and I also have 2921 to 7300". The sender then resends only what is really missing.
+
+## 3. Putting things back in order
+
+IP may deliver segments out of order. The receiver handles that with a **receive buffer**: memory where it holds bytes that arrived early.
+
+If the segment starting at 2921 arrives before the one starting at 1461, the receiver doesn't throw it away. It keeps it in the buffer, notes the hole, and keeps acknowledging 1461. When 1461 arrives, the hole fills, the receiver can now acknowledge everything up to the end of the buffered data in one go, and it hands the whole run of bytes, in order, to the application.
+
+```text
+ Receive buffer, bytes as they arrive:
+
+ arrive 1-1460       [####......................]   app can read 1-1460
+ arrive 2921-4380    [####....####..............]   hole at 1461; hold 2921-4380
+ arrive 1461-2920    [############..............]   hole filled; app can read up to 4380
+```
+
+Duplicates are handled by the same bookkeeping: if a segment arrives covering bytes the receiver already has (because a retransmission crossed with a slow original), the receiver discards the extra copy.
+
+The rule that makes this work: **the application only ever sees bytes in order, with no gaps and no repeats.** All the losing, reordering and resending happens below it, inside the operating system. A program reading from a TCP connection in C# never sees a sequence number.
+
+<NoteToSelf>
+The strict ordering has a cost known as **head-of-line blocking**. If one segment is lost, every byte after it waits in the buffer, even bytes the application could have used, until the retransmission arrives. For a single file that is fine. For a connection carrying many independent things at once (like HTTP/2 multiplexing several responses), one lost packet stalls all of them. That is one of the reasons HTTP/3 moved to QUIC, which runs over UDP and does its own ordering per stream. The HTTP topic covers it.
+</NoteToSelf>
+
+## 4. Flow control: the receive window
+
+The receiver's buffer is finite. If the application is slow to read (it is busy writing the photo to disk, say), the buffer fills up. If the sender kept sending, the receiver would have nowhere to put the data.
+
+So every segment a host sends carries a **window** field: "I have room for this many more bytes right now." This is the **receive window**, and using it to pace the sender is called **flow control**. The sender may have at most that many unacknowledged bytes in flight. As the receiving application reads data out of the buffer, room frees up, and the next ACK advertises a bigger window.
+
+```text
+ Server's buffer: 64 KB, app reading slowly
+
+  ack=4381    win=65535   "room for 64 KB"
+  ack=40001   win=29915   "buffer filling, room for about 29 KB"
+  ack=65536   win=0       "full. Stop."
+     ... the sender pauses, probing now and then ...
+  ack=65536   win=32768   "app read some. Go again."
+```
+
+A window of zero tells the sender to stop completely. It doesn't give up; it sends small **window probes** from time to time to ask whether room has appeared, so the connection resumes when the receiver catches up.
+
+The window field in the header is only 16 bits, which caps it at 65,535 bytes. On fast, long-distance links that is far too small to keep the line busy. The **window scale** option (`WS` in Wireshark), agreed in the handshake, multiplies the advertised value, allowing windows of megabytes. That is why Wireshark sometimes shows `Win=131328` on a segment, a number that does not fit in 16 bits: it has already applied the scale factor for you.
+
+## 5. Congestion control, in one plain section
+
+Flow control protects the **receiver**. It doesn't protect the **network** in between. If every sender pushed data as fast as the receiver's window allowed, router queues along the path would overflow, routers would drop packets, everyone would retransmit, and the network would spend its capacity on resends. This collapse really happened on the early internet in the 1980s, and congestion control was added to TCP in response.
+
+The idea is that the sender keeps a second limit, its own private estimate of how much the network can take, called the **congestion window**. The amount of data in flight is capped by whichever is smaller: the receiver's window or the congestion window. The congestion window is never sent anywhere; the sender infers it from what happens to its data.
+
+The behaviour, in plain terms:
+
+- **Start carefully.** A new connection begins with a small congestion window, roughly ten segments on modern systems, and grows it quickly, roughly doubling it every round trip while every ACK comes back on time. This phase is called **slow start**, a misleading name since growth is fast; it is "slow" only compared to blasting at full speed from the first moment.
+- **Then probe gently.** After a threshold, growth becomes gradual: about one extra segment per round trip. This is **congestion avoidance**.
+- **Back off on loss.** A lost segment is treated as a sign the network is overloaded. On a loss detected by duplicate ACKs, the sender cuts its congestion window, typically by about half (**fast recovery**), and continues. On a timeout, a stronger signal, it falls back much further and starts slow start again.
+
+The result is that each connection keeps nudging its speed up until the network starts dropping packets, then backs off, and every connection sharing a link ends up with a roughly fair share. Modern operating systems use refined algorithms (Windows defaults to one called CUBIC), but the shape is the same: grow, detect loss, back off.
+
+Two practical lessons for developers come out of this:
+
+- **A brand-new connection is slow at first.** Even on a fast link, the first few round trips carry only a little data while the congestion window grows. Reusing a warm connection is faster than opening a new one, which is another argument for connection reuse in HTTP clients.
+- **Packet loss hurts throughput a lot.** A small percentage of loss on a Wi-Fi link can cut transfer speed dramatically, because each loss halves the congestion window. When an upload is slow on one network and fast on another, retransmissions in a capture are often the explanation.
+
+## 6. Closing a connection
+
+### The orderly close: FIN
+
+TCP connections are **full duplex**: data flows both ways independently. So closing is done per direction. When one side has nothing more to send, it sends a segment with the `FIN` flag ("finished"). The other side acknowledges it. That direction is now closed, but the other direction stays open until that side also sends its own `FIN`.
+
+```text
+ Laptop                                                 Server
+ (ESTABLISHED)                                          (ESTABLISHED)
+
+  FIN, ACK   seq=4381                        ---->
+  "I'm done sending."
+ (FIN-WAIT-1)
+                                             <----  ACK   ack=4382
+ (FIN-WAIT-2)                                       (CLOSE-WAIT)
+                                                    server may still send data...
+                                             <----  FIN, ACK   seq=9001
+                                                    "I'm done too."
+                                                    (LAST-ACK)
+  ACK   ack=9002                             ---->
+ (TIME-WAIT)                                        (CLOSED)
+   ... wait ...
+ (CLOSED)
+```
+
+Like the SYN, a FIN takes up one sequence number so it can be acknowledged clearly: the laptop's FIN at 4381 is confirmed by `ack=4382`. In practice the server's ACK and FIN are often combined into one segment, so you commonly see three segments instead of four.
+
+### TIME-WAIT: lingering on purpose
+
+The side that sends the first FIN (the **active closer**) doesn't forget the connection when the exchange finishes. It enters **TIME-WAIT** and keeps a record of the connection for a while. RFC 9293 sets this at twice the **maximum segment lifetime** (MSL), the longest a segment is assumed to survive in the network; the RFC takes the MSL to be two minutes. Real systems often use a shorter wait, and Windows uses a couple of minutes by default.
+
+There are two reasons:
+
+- **The final ACK might be lost.** If it is, the other side will resend its FIN. The active closer must still be around to acknowledge it again; otherwise the other side would get an RST and report an error.
+- **Old segments must die out.** A delayed segment from this connection could still be wandering the network. If a new connection reused exactly the same addresses and ports immediately, that old segment could be mistaken for new data. Waiting long enough guarantees old segments have expired.
+
+While a connection is in TIME-WAIT, its exact combination of addresses and ports can't be reused. On a busy client that opens and closes thousands of short connections, the ephemeral ports can all end up in TIME-WAIT, and new connections fail because no port is free. This **port exhaustion** is the classic symptom of creating a new `HttpClient` for every request in .NET. You can see TIME-WAIT entries on your own machine with `Get-NetTCPConnection -State TimeWait`, which the next part uses.
+
+### The abrupt close: RST
+
+Not every connection ends politely. A segment with the `RST` (reset) flag aborts a connection immediately: no handshake, no waiting, and any data still in buffers is thrown away. The receiving application gets an error such as "connection reset by peer" (in .NET, `SocketError.ConnectionReset`).
+
+The previous part showed RST answering a SYN to a closed port. On an established connection, RST shows up when:
+
+- A program crashes or is killed, and the operating system resets its connections.
+- A program closes a socket while unread data is still waiting in its receive buffer.
+- A segment arrives for a connection the host has no record of, for example after a server restarted, or after a NAT device or load balancer in the middle forgot an idle connection (the part on NAT covers idle timeouts).
+- A firewall or proxy decides to cut the connection.
+
+## 7. A stream has no message boundaries
+
+Everything above leads to a property that surprises nearly every developer the first time: **TCP delivers a stream of bytes, not a sequence of messages.**
+
+Suppose a program writes two messages to a connection, one call each:
+
+```text
+ write("HELLO")
+ write("WORLD")
+```
+
+TCP only promises that the receiver gets the bytes `HELLOWORLD`, in that order. It does not promise the receiver gets them in two pieces. Depending on segment sizes, timing and buffering, a single read might return:
+
+```text
+ "HELLOWORLD"          (both writes merged)
+ "HEL", "LOWORLD"      (split in odd places)
+ "H", "ELLOWORL", "D"  (any other split)
+```
+
+TCP has no idea where one message ends and the next begins. Segment boundaries are an internal detail, they change with retransmission and window size, and they are not passed up to the application.
+
+This is why every protocol built on TCP must add its own **framing**: a way to tell, from the bytes alone, where each message ends. Common techniques:
+
+- **A length prefix.** Send the length first, then exactly that many bytes. The receiver reads the length, then keeps reading until it has that many bytes.
+- **A delimiter.** End each message with a special marker, such as a newline. The receiver reads until it sees the marker.
+- **Both, layered.** HTTP/1.1 ends its header section with a blank line (a delimiter), then uses the `Content-Length` header to say exactly how many body bytes follow, or uses chunked encoding, where each chunk is preceded by its size. The HTTP topic takes this apart in detail.
+
+The consequence for code is a rule worth memorising: **a single read from a network stream can return fewer bytes than you asked for, or than the sender wrote.** Code must loop until it has what it needs:
+
+```csharp
+// Read exactly `buffer.Length` bytes from a TCP stream, however they arrive.
+static async Task ReadExactlyAsync(Stream stream, byte[] buffer)
+{
+    int total = 0;
+    while (total < buffer.Length)
+    {
+        int read = await stream.ReadAsync(buffer.AsMemory(total));
+        if (read == 0)
+            throw new EndOfStreamException("The other side closed the connection early.");
+        total += read;
+    }
+}
+```
+
+A read that returns `0` means the other side sent its FIN: the stream has ended. Modern .NET also offers `Stream.ReadExactlyAsync`, which does exactly this loop for you. In day-to-day work, `HttpClient` and Kestrel do all the framing, but the moment you write a raw socket protocol, this is the first bug to avoid.
+
+## See it for real: Wireshark
+
+The previous part introduced Wireshark and filtered down to a handshake. Two more features show this part's ideas.
+
+### Follow TCP stream
+
+Most traffic today is encrypted, so the data inside segments is unreadable. To see a byte stream reassembled, use plain HTTP to a site that still serves it. Start a capture on Wi-Fi with the display filter `tcp.port == 80`, then run:
+
+```powershell
+curl.exe http://example.com/
+```
+
+(`curl.exe` is the command-line HTTP client built into Windows; type the `.exe` because in Windows PowerShell 5.1 plain `curl` is an alias for `Invoke-WebRequest`.)
+
+Stop the capture. Right-click any packet of the connection and choose **Follow > TCP Stream**. A window opens showing the whole conversation reassembled as text: the request in one colour, the response in another.
+
+```text
+GET / HTTP/1.1
+Host: example.com
+User-Agent: curl/8.9.1
+Accept: */*
+
+HTTP/1.1 200 OK
+Content-Type: text/html
+Content-Length: 1256
+...
+
+<!doctype html>
+<html>
+...
+```
+
+This is exactly what the application sees: one ordered stream of bytes per direction, with segment boundaries gone. Notice the framing in action: the blank line after the headers, and `Content-Length` saying how many body bytes follow. Close the window; Wireshark leaves a filter like `tcp.stream eq 3` in the filter bar, which shows only that connection's segments. Scroll through them to see the handshake, data segments with their `Seq`, `Ack` and `Len` values, and the FIN exchange at the end.
+
+### Spotting retransmissions
+
+Wireshark tracks the sequence numbers of every connection and flags anything unusual in its **TCP analysis**. Problem segments appear with a black background and red text, with labels in the Info column:
+
+```text
+ [TCP Retransmission]       data sent again after a timeout
+ [TCP Fast Retransmission]  data sent again after duplicate ACKs
+ [TCP Dup ACK 12#1]         a duplicate acknowledgement (first copy of the ACK in frame 12)
+ [TCP Previous segment not captured]   a gap: the capture missed a segment, or it was lost before reaching you
+ [TCP ZeroWindow]           the receiver advertised a window of 0
+ [TCP Window Full]          the sender has filled the receiver's whole window
+```
+
+To list only retransmissions in a capture, use the filter:
+
+```text
+tcp.analysis.retransmission
+```
+
+and for all flagged problems:
+
+```text
+tcp.analysis.flags
+```
+
+On a healthy wired network, a long capture may show none at all. On busy Wi-Fi or a congested link, you will usually find a few. Start a large download, capture for thirty seconds, and apply the filter. For a broader view, **Statistics > Conversations** lists every connection with its bytes and duration, and **Analyze > Expert Information** summarises every warning Wireshark found, grouped by type.
+
+## Further reading
+
+- [RFC 9293: Transmission Control Protocol](https://www.rfc-editor.org/rfc/rfc9293), covering sequence numbers, windows, connection states, closing and TIME-WAIT.
+- [RFC 5681: TCP Congestion Control](https://www.rfc-editor.org/rfc/rfc5681), defining slow start, congestion avoidance, fast retransmit and fast recovery.
+- [Wireshark User's Guide](https://www.wireshark.org/docs/wsug_html_chunked/), including following streams and expert information.
+
+## Common questions
+
+**If TCP guarantees delivery, why do HTTP calls still fail?**
+TCP guarantees that bytes it delivers are complete and in order, and that it keeps trying while the connection lives. It can't guarantee the connection survives. If the path breaks for long enough, retransmissions run out and the connection is aborted; if the other side crashes, you get a reset. And TCP knows nothing about whether the server's application processed the request. Reliable delivery is a promise about bytes on a live connection, not a promise that your request succeeded end to end. That is why applications still need timeouts and careful retries.
+
+**Do acknowledgements confirm that the application read the data?**
+No. An ACK means the receiving operating system has the bytes in its buffer. The application might not have read them yet, and might crash before it does. If you need to know that the other side processed something, the application protocol must say so, which is what an HTTP response is for.
+
+**What is the difference between flow control and congestion control?**
+Flow control protects the receiver: it stops a fast sender overrunning a slow reader, and it is driven by the window the receiver advertises in every segment. Congestion control protects the network between them: it stops senders overloading routers, and it is driven by the sender's own estimate based on losses and delays. The sender obeys whichever limit is smaller at any moment.
+
+**Why are retransmissions sometimes harmless and sometimes a problem?**
+A handful of retransmissions on Wi-Fi is normal; radio links lose packets and TCP repairs them quietly. They become a problem when they are frequent, because each loss also shrinks the congestion window, so throughput drops sharply and latency spikes while the sender waits for timers. A capture full of retransmissions points to a bad link, an overloaded device in the path, or a mismatch somewhere such as a duplex or MTU problem.
+
+**Why does closing take four segments when opening takes three?**
+Because each direction closes separately. When one side sends FIN, the other side may still have data to send, so it acknowledges the FIN immediately but sends its own FIN later. When it has nothing left, it combines the ACK and the FIN into one segment, and you see three segments in total. Opening can always combine the middle two messages, because the server has nothing to send yet.
+
+**Is something wrong when a machine shows lots of TIME_WAIT entries?**
+Usually not. Every connection your machine closed first passes through TIME-WAIT for a couple of minutes, so a browser or build tool that opened many short connections leaves a trail of them. It becomes a problem only when there are so many that new connections fail for lack of free ports. On a client, that almost always means the code opens a new connection per request instead of reusing them.
+
+**Why doesn't TCP simply deliver each message exactly as it was sent?**
+Because TCP was designed as a byte stream, like a file or a pipe, so it can split and merge data freely to use the network efficiently. Message boundaries are a promise TCP never made. Protocols such as HTTP add framing on top. If you want message-shaped communication in .NET, use a protocol that already frames messages, such as HTTP, gRPC or WebSockets, rather than writing raw socket code.
+
+**Can Wireshark show the data inside HTTPS connections?**
+Not by default. The TCP layer is visible (ports, sequence numbers, flags, retransmissions), but the payload is encrypted by TLS, so Follow TCP Stream shows unreadable bytes. Wireshark can decrypt traffic from your own browser if the browser is configured to export its session keys, but that is a deliberate debugging setup. For HTTP-level debugging of your own apps, tools such as Edge DevTools or Fiddler, covered in the HTTP topic, are usually more convenient.

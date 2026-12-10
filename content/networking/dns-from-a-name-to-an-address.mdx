@@ -1,0 +1,349 @@
+---
+title: "DNS: from a name to an address"
+date: 2026-12-05
+status: written
+minutes: 20
+order: 21
+lead: "Every connection in this series started with an IP address, but people type names. DNS is the worldwide, cached, delegated directory that turns api.photodrop.example into an address, and knowing how it works explains a whole class of 'it works on my machine' mysteries."
+---
+
+## The problem: computers route by number, people remember names
+
+Everything so far has been about addresses. A packet needs a destination IP address before a single router can do anything with it (Part 1 and Part 13), and a TCP connection is opened to an IP address and a port (Part 16). Yet nobody types `203.0.113.25` into a browser. They type `photodrop.example`, or tap a link that contains `https://api.photodrop.example/albums`.
+
+Something has to turn the name into the number, and it has to do it for billions of devices, for hundreds of millions of names, in a few milliseconds, without one central office that everyone depends on. That something is the **Domain Name System**, or **DNS**.
+
+Names exist for three reasons, and each one shapes how DNS is built:
+
+- **People remember words, not numbers.** `photodrop.example` is easy to say on the phone; `203.0.113.25` is not.
+- **Addresses change; names should not.** PhotoDrop might move its API from one Azure region to another, or put a load balancer in front of it. Its IP address changes. If every customer and every mobile app had the old number written down, the move would break them all. With a name in between, PhotoDrop only updates one record.
+- **One name can lead to many machines.** A busy site can hand out several addresses for the same name, or different addresses to people in different parts of the world.
+
+<NoteToSelf>
+Before DNS existed, every computer on the early internet kept a copy of one text file called `HOSTS.TXT`, which listed every name and its address. People downloaded new copies from a central server. That stopped working as soon as the network grew past a few thousand machines: the file got huge, updates lagged, and two people could pick the same name. DNS (described in RFC 1034 and RFC 1035, 1987) replaced the single file with a distributed database. A small descendant of that old file still lives on your machine, as the hosts file covered later in this part.
+</NoteToSelf>
+
+## A name is read right to left
+
+Before following a lookup, it helps to see how a DNS name is structured. Take `api.photodrop.example`. It is made of **labels** separated by dots: `api`, `photodrop` and `example`. A name is read from the right, from the most general part to the most specific:
+
+```text
+              api . photodrop . example .
+               |        |          |    |
+               |        |          |    +-- the root (an empty label, usually not typed)
+               |        |          +------- top-level domain (TLD)
+               |        +------------------ the domain PhotoDrop registered
+               +--------------------------- a name inside that domain (a subdomain)
+```
+
+There is a hidden dot at the very end. Written in full, the name is `api.photodrop.example.` with a trailing dot, which stands for the **root** of the whole naming tree. Browsers and tools add it silently, so you rarely see it. A name written all the way to the root is called a **fully qualified domain name**, or **FQDN**.
+
+The tree looks like this:
+
+```text
+                               . (root)
+             ________________/  |   \________________
+            /                   |                    \
+          com                 example                 org          ... (top-level domains)
+         /    \                  |                      \
+  microsoft   bing           photodrop              wikipedia     ... (registered domains)
+     |                      /    |     \
+   learn                 www    api    mail                       ... (names inside a domain)
+```
+
+Each level is responsible for the level directly below it, and no more. The root knows who runs `example`. Whoever runs `example` knows who runs `photodrop.example`. PhotoDrop's own DNS provider knows what `api.photodrop.example` points to. Nobody holds the whole tree. This handing-down of responsibility is called **delegation**, and the slice of the tree that one party manages is called a **zone**.
+
+<Callout label="Watch out">
+The name `photodrop.example` is fictional. `.example` is a top-level domain reserved for documentation (RFC 2606), so it does not exist in the real root and every lookup for it fails. This part walks through it as if `.example` were an ordinary TLD like `.com`. In the hands-on sections, swap in a real name such as `learn.microsoft.com` or `example.com` to see live answers.
+</Callout>
+
+## The cast: who takes part in a lookup
+
+Four kinds of DNS server appear in every lookup. Getting them straight is most of the battle.
+
+- **Stub resolver.** The small DNS client built into your operating system. On Windows it is the **DNS Client** service. It does not know how to walk the tree; it only knows the address of one or two DNS servers (handed out by DHCP, Part 19) and asks them to do the work. Every app on the machine, including the browser and your .NET code, goes through it.
+- **Recursive resolver.** The server that does the actual legwork on your behalf. At home it is usually your internet provider's resolver, often reached through your home router. You can also pick a public one, such as Cloudflare's `1.1.1.1` or Google's `8.8.8.8`. It is "recursive" because it accepts a question and promises to come back with a final answer, however many other servers it has to ask.
+- **Root name servers.** The top of the tree. There are 13 named root server identities, `a.root-servers.net` through `m.root-servers.net`, each run as many copies spread around the world. They do not know any website's address. They only know which servers are responsible for each top-level domain.
+- **TLD name servers.** The servers for `.com`, `.org`, `.example` and so on. They do not know website addresses either. They know which servers are responsible for each domain registered under them.
+- **Authoritative name servers.** The servers that hold the real records for a zone. For PhotoDrop, this might be Azure DNS. When an authoritative server answers, the answer is the official one, straight from the source.
+
+The difference between "recursive" and "iterative" is about who does the walking:
+
+- A **recursive query** says "give me the final answer". The stub resolver sends this kind to the recursive resolver.
+- An **iterative query** says "tell me what you know, even if that is only a referral". The recursive resolver sends this kind to root, TLD and authoritative servers. Each one either answers or says "I don't know, but ask these servers next".
+
+## Step by step: resolving api.photodrop.example
+
+Here is a complete lookup, assuming every cache is empty. The laptop is on home Wi-Fi with address `192.168.1.23`; DHCP told it to use the home router `192.168.1.1` as its DNS server, and the router forwards questions to the provider's recursive resolver.
+
+```text
+  Laptop (stub)        Recursive resolver         Root          .example TLD      photodrop.example
+  192.168.1.23         (provider or 1.1.1.1)      server        server            authoritative (Azure DNS)
+       |                       |                    |                |                    |
+  (1)  |-- A? api.photodrop.example (recursive) -->|                 |                    |
+       |                       |                    |                |                    |
+  (2)  |                       |-- A? api.photodrop.example -------->|                    |
+       |                       |<- referral: ask the .example servers|                    |
+       |                       |                    |                |                    |
+  (3)  |                       |-- A? api.photodrop.example ---------------------------->|  (TLD)
+       |                       |<- referral: ask ns1-01.azure-dns.com and friends --------|
+       |                       |                    |                |                    |
+  (4)  |                       |-- A? api.photodrop.example ------------------------------------------>|
+       |                       |<- answer: api.photodrop.example A 203.0.113.25, TTL 300 --------------|
+       |                       |                    |                |                    |
+  (5)  |<- answer: 203.0.113.25 (cached for 300 s) |                 |                    |
+```
+
+The arrows in steps 2 and 3 are drawn to the right column even where they cross other columns. In words:
+
+1. **The stub resolver asks the recursive resolver.** The browser wants to connect to `api.photodrop.example`. It asks Windows, Windows checks its own cache and hosts file (more on both below), finds nothing, and sends a recursive query for the **A record** (the IPv4 address) to its configured DNS server.
+2. **The recursive resolver asks a root server.** The resolver ships with a built-in list of root server addresses, called **root hints**, so it always knows where to start. The root server does not know the answer, but it replies with a **referral**: "I don't know `api.photodrop.example`, but here are the name servers for `.example`."
+3. **The resolver asks a TLD server.** It repeats the same question to one of the `.example` servers. That server replies with another referral: "I don't know either, but `photodrop.example` is handled by these four name servers," for example `ns1-01.azure-dns.com`, `ns2-01.azure-dns.net`, `ns3-01.azure-dns.org` and `ns4-01.azure-dns.info`.
+4. **The resolver asks the authoritative server.** One of PhotoDrop's Azure DNS name servers holds the actual zone. It replies with an **authoritative answer**: `api.photodrop.example` has the address `203.0.113.25`, and the answer may be cached for 300 seconds.
+5. **The resolver answers the stub.** It stores the answer (and the referrals it collected on the way) in its cache, then sends the final answer back to the laptop. Windows caches it too and hands the address to the browser, which can now open a TCP connection (Part 16).
+
+Notice that the question never changes: every server is asked about the full name `api.photodrop.example`. What changes is how close each server is to the answer. Each referral moves the resolver one level down the tree.
+
+<Diagram title="Who walks the tree">
+  <DiagramRow>
+    <DiagramNode title="Stub resolver" sub="Windows DNS Client" items="asks one question, waits for the answer" />
+    <DiagramArrow label="recursive query" />
+    <DiagramNode title="Recursive resolver" sub="provider, 1.1.1.1, 8.8.8.8" items="walks the tree, caches everything" />
+    <DiagramArrow label="iterative queries" />
+    <DiagramNode title="Root, TLD, authoritative" sub="the tree itself" items="referral, referral, answer" />
+  </DiagramRow>
+</Diagram>
+
+## Caching at every level, and TTL
+
+If every lookup took four round trips across the world, the web would feel slow. In practice almost every lookup is answered from a cache somewhere along the way. Caches exist at several layers:
+
+| Layer | What it caches | How to see or clear it |
+| --- | --- | --- |
+| Browser | Recent lookups, for a short time | Edge: `edge://net-internals/#dns`, "Clear host cache" |
+| Operating system | Answers the DNS Client service received | `ipconfig /displaydns`, `ipconfig /flushdns`, `Clear-DnsClientCache` |
+| Home router | Often a small forwarding cache | Router admin page, or a restart |
+| Recursive resolver | Answers and referrals for all its users | Not under your control; some public resolvers offer a "purge cache" page |
+
+Most users of a large resolver share its cache. The first person in a city to look up a popular name after its cache entry expires pays for the full walk; everyone after them gets an instant answer. The resolver also caches the referrals: it remembers who runs `.example` for days, so later lookups skip the root entirely.
+
+How long may an answer be cached? The owner of the record decides, using a number attached to every record called the **TTL** (time to live), measured in seconds. If PhotoDrop sets a TTL of 300 on `api.photodrop.example`, every cache may keep that answer for up to five minutes. Each cache counts the TTL down as time passes, and when it hits zero the entry is thrown away and the next request triggers a fresh lookup.
+
+TTL is a trade-off:
+
+- A **long TTL** (hours or a day) means fewer lookups, faster responses and less load, but changes take that long to reach everyone.
+- A **short TTL** (a minute to five minutes) means changes spread quickly, at the cost of more lookups.
+
+A common habit before a planned change, such as moving the API to a new IP address, is to lower the TTL a day ahead, make the change, and raise it again afterwards. Note that the TTL that matters is the one caches already hold: lowering it now does not shorten entries cached an hour ago with the old, longer value.
+
+Failures are cached too. If a name does not exist, the authoritative server replies with an error called **NXDOMAIN** ("non-existent domain"), and resolvers remember that for a while. This is called **negative caching**. The duration comes from the zone's SOA record, which Part 22 covers.
+
+<NoteToSelf>
+"DNS propagation" is a misleading phrase. Nothing is pushed out across the internet when a record changes. The authoritative server has the new value the moment you save it. What takes time is every cache in the world letting its old copy expire, each on its own TTL clock. That is why some people see the new address immediately and others see the old one for a while.
+</NoteToSelf>
+
+## The hosts file: a local override
+
+Windows checks one more place before it sends any query: the **hosts file**, at `C:\Windows\System32\drivers\etc\hosts`. It is a plain text file of address and name pairs, a direct descendant of the old `HOSTS.TXT`:
+
+```text
+# C:\Windows\System32\drivers\etc\hosts
+127.0.0.1       localhost
+::1             localhost
+10.0.0.15       api.photodrop.example     # test the API on a staging VM
+```
+
+Entries in the hosts file win over DNS on that machine, and only on that machine. Developers use it to point a real name at a test server, or at their own machine, without touching public DNS. Editing it requires an elevated editor (run Notepad as administrator).
+
+<Callout label="Watch out">
+A forgotten hosts file entry is a classic cause of "the site works for everyone except me". If one machine keeps reaching an old server, open the hosts file before anything else. `Resolve-DnsName -NoHostsFile` skips it, so comparing that output with a normal `Resolve-DnsName` shows whether the hosts file is involved.
+</Callout>
+
+## What DNS looks like on the wire: UDP and TCP port 53
+
+Part 7 described UDP as the right tool when a fast, small exchange matters more than a guaranteed connection. DNS is the textbook case. A typical query is one small UDP datagram to **port 53** on the DNS server, and the answer is one small datagram back:
+
+```text
+Laptop 192.168.1.23 : 54012  --UDP-->  192.168.1.1 : 53     "A? api.photodrop.example, id 0x3f2a"
+Laptop 192.168.1.23 : 54012  <--UDP--  192.168.1.1 : 53     "id 0x3f2a: A 203.0.113.25, TTL 300"
+```
+
+There is no handshake, so a lookup costs just one round trip. Because UDP gives no guarantee of delivery, the client handles loss itself: if no reply arrives within a short timeout, it asks again, possibly trying its second DNS server. The **id** field (a 16-bit transaction number) lets the client match each reply to its question.
+
+DNS also uses **TCP port 53**. A server falls back to TCP when an answer is too large for a single UDP reply (it sets a "truncated" flag, and the client retries over TCP), and servers use TCP to copy whole zones to each other (a **zone transfer**). So a firewall that allows only UDP 53 can cause strange, size-dependent failures.
+
+Two newer options encrypt DNS so that others on the network cannot read or alter your lookups: **DNS over HTTPS** (DoH, carried inside HTTPS on port 443) and **DNS over TLS** (DoT, port 853). Windows 11 and Edge both support DoH ("Use secure DNS" in Edge settings). When it is on, a packet capture shows HTTPS traffic to the resolver instead of readable DNS packets on port 53.
+
+## "It's always DNS"
+
+Engineers joke that whatever the outage, the cause turns out to be DNS. The joke works because DNS failures look like other failures. The app reports a timeout or a connection error, not "DNS gave me the wrong answer". The usual suspects:
+
+- **Stale cache.** A record was changed, but a cache somewhere still holds the old value until its TTL runs out. Your laptop reaches the old server; a colleague, whose resolver fetched the new value, reaches the new one. Both of you are "right".
+- **A negative answer was cached.** Someone queried a name before its record existed, got NXDOMAIN, and that "does not exist" answer is now cached even though the record has since been created.
+- **Different resolvers, different answers.** Your laptop uses the office resolver, the server uses Azure's, a phone uses the mobile provider's. Each has its own cache and may also have private records (Part 22 covers private DNS zones).
+- **A hosts file entry** silently overriding everything.
+- **A typo or wrong record type** in the zone, such as a record created in the wrong zone or with a trailing-dot mistake.
+
+The defence is a habit: whenever something "can't connect", first check what the name resolves to from the machine that is failing, and compare it with what the authoritative servers say.
+
+## Hands-on: watch a lookup on Windows
+
+Open PowerShell. The outputs below use the fictional PhotoDrop names and documentation addresses; run the same commands with a real name such as `learn.microsoft.com` and read your own results the same way.
+
+### Resolve-DnsName: the PowerShell way
+
+`Resolve-DnsName` is the built-in PowerShell cmdlet for DNS queries. Developers reach for it because it returns objects you can filter, shows TTLs and record types, and lets you choose which server to ask.
+
+```powershell
+Resolve-DnsName api.photodrop.example
+```
+
+```text
+Name                                   Type   TTL   Section    IPAddress
+----                                   ----   ---   -------    ---------
+api.photodrop.example                  AAAA   300   Answer     2001:db8:40::25
+api.photodrop.example                  A      300   Answer     203.0.113.25
+```
+
+By default it asks for both A (IPv4) and AAAA (IPv6) records. Read the columns: **Name** is what was asked, **Type** is the record type, **TTL** is the number of seconds this answer may still be cached, **Section** says it is a direct answer, and **IPAddress** is the result. Run the command again a few seconds later and the TTL will be lower, because the answer now comes from a cache that is counting down.
+
+Ask for one record type with `-Type`:
+
+```powershell
+Resolve-DnsName api.photodrop.example -Type A
+```
+
+Ask a specific server with `-Server`. This bypasses your normal DNS server and its cache, which makes it the quickest way to answer "is my resolver out of date?":
+
+```powershell
+Resolve-DnsName api.photodrop.example -Server 1.1.1.1
+Resolve-DnsName api.photodrop.example -Server 8.8.8.8
+```
+
+If these two public resolvers return a new address and your default resolver returns an old one, the problem is a stale cache, not the record. You can go further and ask PhotoDrop's authoritative server directly, which always has the current value:
+
+```powershell
+Resolve-DnsName api.photodrop.example -Server ns1-01.azure-dns.com
+```
+
+Other useful switches: `-DnsOnly` (skip older local name protocols), `-NoHostsFile` (ignore the hosts file), `-CacheOnly` (answer only from the local cache) and `-TcpOnly` (force DNS over TCP).
+
+A name that does not exist produces an error, not an empty result:
+
+```text
+Resolve-DnsName : api2.photodrop.example : DNS name does not exist
+```
+
+That message is NXDOMAIN, reported in plain words.
+
+### nslookup: the classic tool
+
+`nslookup` is the long-standing command-line DNS tool, present on Windows, Linux and macOS. It is worth knowing because nearly every guide and colleague uses it.
+
+```powershell
+nslookup api.photodrop.example
+```
+
+```text
+Server:  router.home
+Address:  192.168.1.1
+
+Non-authoritative answer:
+Name:    api.photodrop.example
+Addresses:  2001:db8:40::25
+          203.0.113.25
+```
+
+The first two lines show which DNS server answered: here the home router. **Non-authoritative answer** means the answer came from a cache, not from PhotoDrop's own name server. That is normal and not a warning. To ask a different server, add it as a second argument:
+
+```powershell
+nslookup api.photodrop.example 1.1.1.1
+nslookup -type=AAAA api.photodrop.example
+```
+
+### The Windows DNS cache
+
+See what Windows has cached:
+
+```powershell
+ipconfig /displaydns
+```
+
+```text
+    api.photodrop.example
+    ----------------------------------------
+    Record Name . . . . . : api.photodrop.example
+    Record Type . . . . . : 1
+    Time To Live  . . . . : 243
+    Data Length . . . . . : 4
+    Section . . . . . . . : Answer
+    A (Host) Record . . . : 203.0.113.25
+```
+
+Record type `1` is the numeric code for an A record (AAAA is `28`). **Time To Live** is the remaining seconds before Windows forgets this answer. The PowerShell equivalent returns the same data as objects:
+
+```powershell
+Get-DnsClientCache | Where-Object Entry -like '*photodrop*'
+```
+
+Empty the cache to force fresh lookups:
+
+```powershell
+ipconfig /flushdns
+# or, the PowerShell way:
+Clear-DnsClientCache
+```
+
+Flushing clears only your machine's cache. The home router and the recursive resolver still hold their copies until their TTLs run out, which is why flushing sometimes "doesn't work". In that case, `Resolve-DnsName -Server` against a different resolver, or against the authoritative server, tells you what the rest of the world will see once caches expire.
+
+### A .NET view
+
+In C#, the same lookup is one call. It goes through the Windows stub resolver, so it uses the same cache and hosts file:
+
+```csharp
+using System.Net;
+
+IPAddress[] addresses = await Dns.GetHostAddressesAsync("api.photodrop.example");
+foreach (IPAddress address in addresses)
+{
+    Console.WriteLine($"{address.AddressFamily}: {address}");
+}
+```
+
+`HttpClient` does the same lookup for you every time it opens a new connection. A failed lookup surfaces as an `HttpRequestException` whose inner exception is a `SocketException` with a message like "No such host is known", which is worth recognising as a DNS problem rather than a server problem.
+
+## Further reading
+
+- [Resolve-DnsName (Microsoft Learn)](https://learn.microsoft.com/en-us/powershell/module/dnsclient/resolve-dnsname)
+- [DNS (MDN Web Docs glossary)](https://developer.mozilla.org/en-US/docs/Glossary/DNS)
+- [RFC 1034: Domain Names, Concepts and Facilities](https://www.rfc-editor.org/rfc/rfc1034)
+- [Tutorial: Host your domain in Azure DNS (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/dns/dns-delegate-domain-azure-dns)
+
+## Common questions
+
+**Is DNS part of the internet's routing?**
+No. Routers never look at names; they only see IP addresses. DNS is an application that runs before the connection: a program asks DNS for an address, then hands that address to the network. In OSI terms DNS sits at the top, at the application layer, and it uses UDP or TCP at Layer 4 like any other application.
+
+**Why does a laptop ask the router instead of the real DNS servers?**
+Because DHCP (Part 19) told it to. Home routers usually hand out their own address as the DNS server and then forward questions to the internet provider's resolver. You can override this per network adapter in Windows settings and point at a public resolver such as `1.1.1.1` instead. Either way, your laptop only ever sends recursive questions to one resolver; it never walks the tree itself.
+
+**What is the difference between an authoritative and a non-authoritative answer?**
+An authoritative answer comes straight from a name server that holds the zone, so it is the current, official value. A non-authoritative answer comes from a cache, so it was correct when it was cached and may be older. Most answers you ever see are non-authoritative, and that is fine; it only matters when a record has just changed.
+
+**After a DNS record changes, how long until everyone sees it?**
+Up to the TTL that caches were holding before the change. If the old record had a TTL of 3600, some resolvers may keep handing out the old value for up to an hour after you save the new one. That is why teams lower the TTL in advance of a planned move. The authoritative server has the new value immediately.
+
+**Do the root servers get asked about every website?**
+Rarely. Resolvers cache the referrals they get from the root, and the list of TLD servers changes very slowly, so the cached referral to `.com` or `.org` lasts for days. A busy resolver might go to the root only when it meets a TLD it has not seen recently.
+
+**Why does DNS use UDP and not TCP?**
+A typical query and answer each fit in one small packet, and UDP gets that done in a single round trip without the three-packet TCP handshake. Lost packets are handled by simply asking again. TCP is still used when an answer is too large, for zone transfers between servers, and inside encrypted DNS such as DNS over HTTPS.
+
+**Does flushing the DNS cache fix every DNS problem?**
+No. It only clears the cache on your machine. If the stale value sits in your router or your provider's resolver, you will get the same old answer again. Check with `Resolve-DnsName -Server 1.1.1.1` or against the authoritative server to see whether the record itself is right, then wait out the TTL or switch resolvers.
+
+**Is it safe to edit the hosts file?**
+Yes, as long as you remember the entries are there. It affects only your machine, needs administrator rights, and takes effect for new lookups straight away. Add a comment beside each entry saying why it exists, and remove test entries when you are done, because a forgotten line will quietly override real DNS for months.
+
+**Can someone see or change DNS lookups?**
+Classic DNS over UDP port 53 is unencrypted, so anyone on the path, such as a public Wi-Fi operator, can read which names you look up and, in principle, tamper with answers. DNS over HTTPS and DNS over TLS encrypt the lookup between you and the resolver. A separate system called DNSSEC lets resolvers verify that answers were signed by the zone owner; it protects against forged answers but does not hide what you looked up.

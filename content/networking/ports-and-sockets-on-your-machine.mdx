@@ -1,0 +1,316 @@
+---
+title: "Ports and sockets on your own machine"
+date: 2026-12-05
+status: written
+minutes: 17
+order: 18
+lead: "Every web app you run locally sits behind a socket: an address and a port the operating system hands to one program. This part explains listening versus established sockets, what localhost, 127.0.0.1 and 0.0.0.0 really mean when a server binds, why 'address already in use' happens, and how to find which process owns a port."
+---
+
+## From the wire to your own machine
+
+The last two parts watched TCP from the network's point of view: handshakes, sequence numbers, windows, closing. This part turns around and looks at the same connections from inside one computer, the one you develop on.
+
+That matters because a large share of everyday developer networking problems happen entirely on your own machine. A `dotnet run` fails with "address already in use". An app works in the browser on the laptop but not from a phone on the same Wi-Fi. A port is "taken" and nobody knows by what. All of these come down to one idea, the socket, and a handful of tools that show sockets on Windows.
+
+## What a socket is
+
+The [Layer 4 part](/notes/networking/layer-four-and-ports) defined a socket in one sentence: the pairing of an IP address with a port, one end of a conversation. That definition holds, and it is worth unpacking because there are really two meanings in common use.
+
+**In networking terms**, a socket address is simply `IP:port`, such as `192.168.1.20:52144`. It names one endpoint.
+
+**In programming terms**, a socket is the object a program gets from the operating system to do network communication. The program asks the operating system for a socket, tells it what to do (listen here, or connect there), and then reads and writes through it. The operating system keeps the real state: sequence numbers, buffers, timers, everything from the previous part. In .NET this object is `System.Net.Sockets.Socket`, and higher-level types such as `TcpListener`, `TcpClient`, `HttpClient` and the Kestrel web server are all built on it.
+
+The two meanings meet like this: every socket a program holds has a local socket address (the IP and port on this machine), and a connected socket also has a remote one (the IP and port on the other machine).
+
+## The four-tuple: what makes a connection unique
+
+A single TCP connection is identified by four values together, called the **four-tuple**:
+
+```text
+ local IP        local port      remote IP       remote port
+ 192.168.1.20    52144           203.0.113.10    443
+```
+
+(Some texts say **five-tuple** and add the protocol, TCP or UDP, as a fifth value. TCP port 443 and UDP port 443 are separate, so the protocol is part of the identity too.)
+
+When a segment arrives, the operating system reads these four values from the IP and TCP headers and looks them up in its table of connections. That lookup is how a segment finds the right socket and therefore the right program.
+
+The consequence is important for servers. A web server listening on port 443 might have ten thousand clients connected at once, and every one of those connections has **local port 443**. That is not a conflict, because the four-tuples differ: each client has a different remote IP, a different remote port, or both. A port is not "used up" by a connection on the server side; it is the remote half of the tuple that tells connections apart.
+
+## Listening versus established
+
+A server program and a connection are represented by different sockets. This is the part beginners most often miss.
+
+When a server starts, it creates a **listening socket**. It **binds** the socket to a local address and port ("I want port 5000 on 127.0.0.1"), then tells the operating system to **listen**. A listening socket has a local address but no remote address. It never carries data. Its only job is to receive SYNs, let the operating system complete handshakes, and hand out new connections.
+
+Each time a handshake completes, the operating system creates a **new socket** for that connection, with the full four-tuple, in the `ESTABLISHED` state. The server program **accepts** it and talks to that one client through it. The listening socket keeps listening for the next client.
+
+```text
+ Kestrel process (PID 18240)
+
+   listening socket     127.0.0.1:5000   ->  (no remote)          LISTEN
+   connection socket    127.0.0.1:5000   ->  127.0.0.1:61022      ESTABLISHED
+   connection socket    127.0.0.1:5000   ->  127.0.0.1:61025      ESTABLISHED
+
+ Browser process (PID 9132)
+
+   connection socket    127.0.0.1:61022  ->  127.0.0.1:5000       ESTABLISHED
+   connection socket    127.0.0.1:61025  ->  127.0.0.1:5000       ESTABLISHED
+```
+
+When both ends are on the same machine, as above, every connection appears twice in the operating system's table: once from the server's side and once from the client's side, with local and remote swapped. Keep that in mind when reading tool output in a moment.
+
+The state names are the TCP states from the previous two parts: `Listen`, `SynSent`, `SynReceived`, `Established`, `FinWait1`, `FinWait2`, `CloseWait`, `LastAck`, `TimeWait`, `Closed`. PowerShell uses these spellings; `netstat` uses upper-case versions such as `LISTENING` and `TIME_WAIT`.
+
+## Where a server listens: binding to an address
+
+When a server binds, it picks a port **and** an address. The address decides which network interfaces the server can be reached through, and it is the root of the classic "works on my machine, not from my phone" problem.
+
+A machine has several addresses at once. A typical laptop has at least:
+
+- `127.0.0.1`, the IPv4 **loopback** address, and `::1`, its IPv6 equivalent.
+- An address on the Wi-Fi adapter, such as `192.168.1.20`.
+- Possibly others: an Ethernet adapter, a VPN, virtual adapters for Hyper-V or WSL.
+
+### Loopback: 127.0.0.1, ::1 and localhost
+
+The **loopback** interface is a virtual network adapter that exists only inside the operating system. Packets sent to a loopback address never leave the machine; the operating system turns them straight around and delivers them locally. Strictly, the whole block `127.0.0.0/8` is reserved for loopback, but `127.0.0.1` is the one everyone uses.
+
+**`localhost`** is a name, not an address. On Windows it resolves to both `::1` and `127.0.0.1`, which is why the first TCP part saw `Test-NetConnection localhost` try `::1` first and then `127.0.0.1`.
+
+A server bound to a loopback address can only be reached from the same machine. A phone on the same Wi-Fi sending a request to `192.168.1.20:5000` will be refused, because nothing is listening on `192.168.1.20`, only on `127.0.0.1`. This is a safety feature: a development server bound to localhost is invisible to the network.
+
+### All addresses: 0.0.0.0 and [::]
+
+Binding to **`0.0.0.0`** means "listen on port N on every IPv4 address this machine has, now and in future." The IPv6 equivalent is **`[::]`**. A server bound to `0.0.0.0:5000` answers on `127.0.0.1:5000`, on `192.168.1.20:5000`, and on any other IPv4 address the machine has.
+
+`0.0.0.0` is not an address you can connect **to**. It is a wildcard that only makes sense when binding. Some tools display a wildcard listener as `0.0.0.0` or `[::]` in the local address column, and that is how you recognise one.
+
+### One specific address
+
+A server can also bind to one particular address, such as `192.168.1.20:5000`. It then answers only on that interface: not on loopback, not on a VPN adapter. This is common on servers with several network cards, where an admin interface should only be reachable from an internal network.
+
+```text
+ Server binds to         Reachable from the laptop    Reachable from a phone on Wi-Fi
+ ---------------         -------------------------    -------------------------------
+ 127.0.0.1:5000          via 127.0.0.1                no (refused)
+ [::1]:5000              via ::1                      no (refused)
+ localhost:5000          via 127.0.0.1 and ::1        no (refused)
+ 192.168.1.20:5000       via 192.168.1.20 only        yes, if the firewall allows it
+ 0.0.0.0:5000            via any IPv4 address         yes, if the firewall allows it
+ [::]:5000               via any IPv6 address         yes (over IPv6), if the firewall allows it
+```
+
+"If the firewall allows it" matters. Windows Defender Firewall blocks unsolicited inbound connections from the network by default. The first time a program starts listening on a non-loopback address, Windows may show a prompt asking whether to allow it on private or public networks. Loopback traffic is not affected by this.
+
+<Callout label="Watch out">
+Binding to `0.0.0.0` on a laptop at a café makes your development server reachable by everyone on that Wi-Fi, if the firewall allows it. Bind to localhost unless you have a reason not to, and when you do need another device to reach it, allow it only on private networks.
+</Callout>
+
+## "Address already in use"
+
+Only one listening socket can normally own a given address and port. If a second program, or a second copy of the same program, tries to bind to an address and port that is already taken, the operating system refuses and the program fails to start. In .NET with Kestrel, it looks like this:
+
+```text
+Unhandled exception. System.IO.IOException: Failed to bind to address http://127.0.0.1:5000: address already in use.
+ ---> Microsoft.AspNetCore.Connections.AddressInUseException: Only one usage of each socket address (protocol/network address/port) is normally permitted.
+```
+
+The second line is the Windows wording of the same error. The usual causes:
+
+- **The app is already running.** A previous `dotnet run` is still alive in another terminal, or a debugging session in Visual Studio didn't stop cleanly.
+- **Another app chose the same port.** Two projects with the same port in `launchSettings.json`, or some unrelated tool listening there.
+- **A wildcard overlaps a specific address.** A program bound to `0.0.0.0:5000` conflicts with another trying `127.0.0.1:5000`, because the wildcard already covers it.
+
+Connections in `TIME-WAIT` from the previous part don't usually block a server from binding its listening port again: servers set a socket option that allows reuse in that case. What blocks a bind is a live listener. The fix is always the same: find the process that owns the port, then stop it or choose another port. The next section shows how.
+
+A related but different error is "An attempt was made to access a socket in a way forbidden by its access permissions." That often means the port falls inside a range Windows has reserved for something else, such as Hyper-V or WSL, even though nothing appears to be listening there. Picking a different port is usually the quickest way out.
+
+## See it for real: a tiny web app
+
+Make a minimal ASP.NET Core app to have something listening. In a terminal:
+
+```powershell
+dotnet new web -o HelloPorts
+cd HelloPorts
+dotnet run --urls http://localhost:5000
+```
+
+`dotnet new web` creates an empty web app whose `Program.cs` maps `/` to "Hello World!". The `--urls` option tells **Kestrel**, the web server built into ASP.NET Core, where to listen; without it, the app uses the port stored in `Properties/launchSettings.json`, which the template picks at random from 5000 to 5300. Kestrel logs what it bound to:
+
+```text
+info: Microsoft.Hosting.Lifetime[14]
+      Now listening on: http://localhost:5000
+info: Microsoft.Hosting.Lifetime[0]
+      Application started. Press Ctrl+C to shut down.
+```
+
+Leave it running. In a second terminal, look at it from the operating system's side.
+
+### Get-NetTCPConnection
+
+`Get-NetTCPConnection` is a built-in PowerShell cmdlet that lists TCP sockets: local and remote addresses and ports, state, and the process that owns each one. It is the PowerShell way to see the operating system's connection table.
+
+List listening sockets on port 5000:
+
+```powershell
+Get-NetTCPConnection -State Listen -LocalPort 5000
+```
+
+```text
+LocalAddress  LocalPort RemoteAddress RemotePort State  AppliedSetting OwningProcess
+------------  --------- ------------- ---------- -----  -------------- -------------
+::1           5000      ::            0          Listen                18240
+127.0.0.1     5000      0.0.0.0       0          Listen                18240
+```
+
+Two listening sockets, one per loopback address: binding to `localhost` makes Kestrel listen on both IPv4 and IPv6 loopback. `RemoteAddress` shows a wildcard and `RemotePort` is `0`, because a listening socket has no remote end. `OwningProcess` is the **process ID** (PID), the number Windows uses to identify a running program.
+
+Turn the PID into a name with `Get-Process`:
+
+```powershell
+Get-Process -Id 18240
+```
+
+```text
+Handles  NPM(K)    PM(K)      WS(K)     CPU(s)     Id  SI ProcessName
+-------  ------    -----      -----     ------     --  -- -----------
+    412      38    41208      62344       1.20  18240   1 HelloPorts
+```
+
+Or do both in one line, which is the command worth remembering for "who owns this port?":
+
+```powershell
+Get-NetTCPConnection -LocalPort 5000 -State Listen |
+    Select-Object LocalAddress, LocalPort, OwningProcess,
+        @{ Name = 'ProcessName'; Expression = { (Get-Process -Id $_.OwningProcess).ProcessName } }
+```
+
+```text
+LocalAddress LocalPort OwningProcess ProcessName
+------------ --------- ------------- -----------
+::1               5000         18240 HelloPorts
+127.0.0.1         5000         18240 HelloPorts
+```
+
+Now create a connection. Open `http://localhost:5000` in Edge, or run:
+
+```powershell
+Invoke-WebRequest http://localhost:5000 -UseBasicParsing | Select-Object StatusCode, Content
+```
+
+Then look at everything involving port 5000, in any state:
+
+```powershell
+Get-NetTCPConnection | Where-Object { $_.LocalPort -eq 5000 -or $_.RemotePort -eq 5000 } |
+    Select-Object LocalAddress, LocalPort, RemoteAddress, RemotePort, State, OwningProcess
+```
+
+```text
+LocalAddress LocalPort RemoteAddress RemotePort       State OwningProcess
+------------ --------- ------------- ----------       ----- -------------
+::1               5000 ::                     0      Listen         18240
+::1               5000 ::1                61022 Established         18240
+::1              61022 ::1                 5000 Established          9132
+127.0.0.1         5000 0.0.0.0                0      Listen         18240
+```
+
+The connection shows up twice, as promised: once owned by Kestrel (local port 5000, remote port 61022) and once owned by the browser (local port 61022, an ephemeral port, remote port 5000). Close the browser tab or wait, and repeat the command: you will find the connection gone, and possibly an entry in `TimeWait` on whichever side closed first.
+
+### Opening it up to the network
+
+Stop the app with Ctrl+C and run it bound to all addresses:
+
+```powershell
+dotnet run --urls http://0.0.0.0:5000
+```
+
+Windows may ask whether to allow the app through the firewall; allow it for private networks only. Check the listener:
+
+```powershell
+Get-NetTCPConnection -State Listen -LocalPort 5000 | Select-Object LocalAddress, LocalPort, OwningProcess
+```
+
+```text
+LocalAddress LocalPort OwningProcess
+------------ --------- -------------
+0.0.0.0           5000         20516
+```
+
+The local address is now the wildcard. From a phone on the same Wi-Fi, browse to `http://192.168.1.20:5000` (use your laptop's real address from `ipconfig`) and the page loads. `http://*:5000` or `http://+:5000` go further and listen on IPv4 and IPv6 wildcards together. When you are done, go back to localhost.
+
+### Causing "address already in use" on purpose
+
+With the app still running on port 5000, open a third terminal in the same folder and run `dotnet run --urls http://localhost:5000` again. The second copy fails with the bind error shown earlier. Use the one-liner above to see that `HelloPorts` already owns the port, and stop the first copy (Ctrl+C in its terminal, or `Stop-Process -Id 18240` if the terminal is lost).
+
+### netstat -ano
+
+`netstat` is the classic command-line tool for the same information. It is older than PowerShell, exists on every Windows version (and, with different flags, on Linux and macOS), and appears in countless troubleshooting guides, so it is worth being able to read. The flags most people use together:
+
+- `-a` shows all connections and listening ports.
+- `-n` shows addresses and ports as numbers instead of trying to look up names, which is faster and clearer.
+- `-o` adds the owning process ID.
+
+```powershell
+netstat -ano | findstr :5000
+```
+
+```text
+  TCP    127.0.0.1:5000         0.0.0.0:0              LISTENING       18240
+  TCP    [::1]:5000             [::]:0                 LISTENING       18240
+  TCP    [::1]:5000             [::1]:61022            ESTABLISHED     18240
+  TCP    [::1]:61022            [::1]:5000             ESTABLISHED     9132
+```
+
+The columns are protocol, local address, foreign (remote) address, state and PID. `findstr :5000` filters lines containing `:5000`, which matches both local and remote ports. Note that `netstat` writes IPv6 addresses in brackets.
+
+### Resource Monitor
+
+For a graphical view, open **Resource Monitor**: press Win+R, type `resmon`, press Enter (or open Task Manager, go to Performance, and choose Open Resource Monitor). On the **Network** tab:
+
+- **Listening Ports** lists every listening socket with its image name (process), PID, address, port, protocol and firewall status. Sort by port to find 5000.
+- **TCP Connections** lists established connections with local and remote addresses and ports, plus live latency and packet loss figures.
+- **Network Activity** shows which processes are sending and receiving the most data right now.
+
+The firewall status column is handy: it shows at a glance whether a listener is allowed through Windows Defender Firewall.
+
+## UDP has sockets too
+
+Everything here so far has been TCP. UDP programs also bind sockets to `IP:port`, and the same loopback-versus-wildcard rules apply. But UDP has no connections and no states, so there is no `Listen` or `Established`: a UDP socket simply receives whatever datagrams arrive for its address and port. PowerShell has a separate cmdlet for them, `Get-NetUDPEndpoint`, and `netstat -ano` lists them with the protocol `UDP` and an empty state.
+
+## Azure in one paragraph
+
+In Azure App Service, your code doesn't choose the public port. Your app listens on a port the platform gives it, and App Service's front ends accept connections on 80 and 443 and forward them inward. In containers on Azure (App Service for containers, Container Apps), the most common mistake is the same one from this part: an app listening on `localhost` inside the container can't be reached by the platform from outside the container. Containerised web apps must listen on all addresses, such as `http://+:8080`, which is why the official .NET container images set `ASPNETCORE_HTTP_PORTS=8080` by default.
+
+## Further reading
+
+- [Get-NetTCPConnection (Microsoft Learn)](https://learn.microsoft.com/en-us/powershell/module/nettcpip/get-nettcpconnection), all parameters and the list of state values.
+- [netstat (Microsoft Learn)](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/netstat), every flag and the column meanings.
+- [Configure endpoints for the Kestrel web server (Microsoft Learn)](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/servers/kestrel/endpoints), including how `localhost`, `0.0.0.0`, `[::]` and `*` are treated when binding.
+
+## Common questions
+
+**Is 127.0.0.1 the same as localhost?**
+Almost, but not exactly. `127.0.0.1` is an IPv4 address. `localhost` is a name that resolves to both `127.0.0.1` and the IPv6 loopback `::1`. A client connecting to `localhost` may try `::1` first. If a server listens only on `127.0.0.1` and the client tries `::1`, the first attempt is refused and the client falls back, which can add a small delay or, with some tools, an outright failure. Binding servers to `localhost` (both) and connecting clients to `localhost` avoids the mismatch.
+
+**Why can an app be reached from the browser on the same laptop but not from a phone?**
+Most likely the app is bound to localhost, so it only listens on the loopback interface, and the phone's request to your Wi-Fi address is refused. Bind to `0.0.0.0` or `*` instead. If it still fails, check Windows Defender Firewall: inbound connections from the network are blocked unless a rule allows them, and the phone will time out rather than be refused.
+
+**Can two programs listen on the same port?**
+Not on the same address and protocol, normally. They can listen on the same port number on different addresses, for example one on `127.0.0.1:5000` and another on `192.168.1.20:5000`, though that gets confusing quickly. TCP and UDP ports are also separate: a TCP listener on 5000 and a UDP socket on 5000 don't conflict. Windows also has a kernel-level HTTP service (HTTP.sys, used by IIS) that lets several applications share port 80 by URL path; in `netstat` those ports show PID 4, the System process.
+
+**How many connections can one port handle?**
+A server port can carry a very large number of connections, because each one is told apart by the remote address and port, not the local port. The practical limits are memory, CPU and operating system settings, not the port. On the client side, the limit is different: a client has only the ephemeral range of ports to use for connections to the same destination, which is why port exhaustion is a client problem.
+
+**What is PID 4 or "System" listening on port 80 or 445?**
+PID 4 is the Windows kernel. Port 445 is file sharing (SMB). Port 80 owned by PID 4 usually means HTTP.sys is listening on behalf of IIS or another service registered with it. If your app needs port 80 and it is taken this way, either stop the service using it or use another port for development.
+
+**Why does netstat -b need administrator rights?**
+`-b` asks Windows for the executable behind each connection, which requires reading information about other users' processes. `-o` only shows the PID and works without elevation; you can then look the PID up yourself with `Get-Process` or Task Manager. `Get-NetTCPConnection` also shows `OwningProcess` without needing elevation.
+
+**What does a socket in CLOSE_WAIT mean?**
+It means the other side sent its FIN (it finished sending) but the program on this machine has not yet closed its own socket. A few, briefly, are normal. Many that never go away usually point to a bug in the local program: it isn't disposing connections or streams when the other side hangs up. Unlike TIME_WAIT, which clears itself, CLOSE_WAIT lasts until the program closes the socket.
+
+**Does Visual Studio pick the port, or does the code?**
+Both, in layers. The project template writes `applicationUrl` values into `Properties/launchSettings.json`, and Visual Studio or `dotnet run` uses them when launching the app locally. Command-line options like `--urls`, environment variables like `ASPNETCORE_URLS`, settings in `appsettings.json`, or code calling Kestrel's `Listen` methods can override that. `launchSettings.json` is only for local development; in production the hosting environment decides.
