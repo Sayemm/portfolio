@@ -1,0 +1,475 @@
+---
+title: "Protected Resource Metadata: how a server says where to sign in"
+date: 2026-12-10
+status: written
+minutes: 18
+order: 2
+lead: "The first two steps of the journey, in full. RFC 9728's metadata document field by field, the WWW-Authenticate header that points to it, where the document lives when a server sits on a path, how a client must check it, and what scopes_supported really promises. Then PhotoDrop.Mcp, built with the C# SDK's authentication support, the SDK's handler opened up, and the same behaviour written by hand with the scope hint the SDK leaves out."
+---
+
+An MCP client starts with nothing but a URL, such as `https://mcp.photodrop.example/mcp`. It does not know whether the server needs a token, who issues tokens for it, or which permissions to ask for. The server has to say so, in a form every client can read without having seen this server before.
+
+In the first revision of MCP's authorization rules, the client guessed: it treated the MCP server's own host as the authorization server and tried fixed paths there. Guessing broke the moment a server used a separate sign-in service, which is almost always. Since revision 2025-06-18 the server **announces** its authorization server instead, using a small JSON document defined by RFC 9728, **OAuth 2.0 Protected Resource Metadata**. This part is about that document and the header that points to it.
+
+## The resource identifier
+
+RFC 9728 starts with a name for the thing being protected. A **protected resource** is anything that accepts OAuth access tokens: an API, or here, an MCP server. Its **resource identifier** is a URL that names it, with three rules:
+
+- it uses the `https` scheme;
+- it has no fragment (no `#...` part);
+- it SHOULD NOT have a query (no `?...` part), although RFC 9728 accepts that some resources need one.
+
+For PhotoDrop the resource identifier is `https://mcp.photodrop.example/mcp`: exactly the URL a client connects to. Keep this value in mind, because it appears three times in the journey: as the `resource` field in the metadata, as the `resource` parameter in the token request (Part 6), and as the `aud` claim in the token the server finally checks.
+
+## The document, field by field
+
+The Protected Resource Metadata document is a JSON object. RFC 9728 section 2 defines these fields:
+
+| Field | RFC 9728 | What it says | For an MCP server |
+| --- | --- | --- | --- |
+| `resource` | REQUIRED | The resource identifier | Always present; must match the server's URL (see "Checking the document") |
+| `authorization_servers` | OPTIONAL | Issuer identifiers of authorization servers that can issue tokens for this resource | **MCP makes it required**: at least one entry |
+| `scopes_supported` | RECOMMENDED | Scope values used to request access to this resource | The minimal set for basic use (see below) |
+| `bearer_methods_supported` | OPTIONAL | How a token may be sent: `header`, `body`, `query` | Only `header`: MCP forbids tokens in the URL |
+| `resource_name` | RECOMMENDED | A human-readable name for display | Useful on consent and connection screens |
+| `resource_documentation` | OPTIONAL | URL of developer documentation | A page explaining the server's tools and scopes |
+| `resource_policy_uri`, `resource_tos_uri` | OPTIONAL | URLs of the data policy and terms of service | If the service has them |
+| `jwks_uri` | OPTIONAL | The resource's own public keys, for signing its responses | Rarely used by MCP servers. Not the authorization server's keys |
+| `resource_signing_alg_values_supported` | OPTIONAL | Algorithms it signs responses with | Rarely used |
+| `tls_client_certificate_bound_access_tokens` | OPTIONAL | Supports certificate-bound tokens (RFC 8705) | The OAuth topic's Part 11 covers sender-constrained tokens |
+| `dpop_signing_alg_values_supported`, `dpop_bound_access_tokens_required` | OPTIONAL | DPoP support (RFC 9449) | Same |
+| `authorization_details_types_supported` | OPTIONAL | Rich authorization request types (RFC 9396) | Rarely used |
+| `signed_metadata` | OPTIONAL | The same fields again inside a signed JWT | Lets a trusted third party vouch for the values |
+
+A realistic document for PhotoDrop:
+
+```json
+{
+  "resource": "https://mcp.photodrop.example/mcp",
+  "authorization_servers": ["https://login.photodrop.example"],
+  "scopes_supported": ["albums.read", "photos.read"],
+  "bearer_methods_supported": ["header"],
+  "resource_name": "PhotoDrop",
+  "resource_documentation": "https://photodrop.example/docs/mcp"
+}
+```
+
+Three rules from RFC 9728 section 3.2 govern the response itself: it is a `200 OK` with content type `application/json`; any field a client does not understand MUST be ignored; and a field with zero values MUST be left out rather than sent as an empty array.
+
+<NoteToSelf>"`jwks_uri` here is where the MCP server finds the keys to check tokens." No. In this document `jwks_uri` holds the **resource's own** keys, used if the resource signs its responses. The keys that sign access tokens belong to the authorization server and are found through that server's metadata, which Part 3 covers.</NoteToSelf>
+
+### What scopes_supported promises
+
+A **scope** (OAuth Part 6) is a named permission a client asks for, such as `albums.read`. `scopes_supported` lists scopes used to request access to this resource, and two sources describe its meaning in slightly different words.
+
+RFC 9728 section 7.2 says it is the list the resource "is willing to disclose that it supports", and "is not meant to indicate that an OAuth client should request all scopes in the list". The resource may also leave some scopes out.
+
+The MCP specification narrows that meaning: `scopes_supported` is "intended to represent the minimal set of scopes necessary for basic functionality". It also gives clients a rule that relies on that narrower meaning: when a 401 carries no `scope` hint, a client SHOULD request **all** the scopes in `scopes_supported`, and if `scopes_supported` is missing, it SHOULD leave the `scope` parameter out altogether.
+
+Put together, the advice for an MCP server is: list the few scopes a typical client needs at the start (PhotoDrop lists `albums.read` and `photos.read`), and leave powerful ones such as `photos.write` to be requested later, when a tool actually needs them. Part 7 builds that **step-up** flow.
+
+## Where the document lives
+
+RFC 9728 section 3 fixes the address by a mechanical rule: take the resource identifier and **insert** `/.well-known/oauth-protected-resource` between the host and the path. A `.well-known` path (RFC 8615) is a reserved place at the root of a site where standards put documents that clients must be able to find without being told.
+
+If the resource identifier has a path, any slash right after the host is removed first, then the well-known string is inserted:
+
+| Resource identifier | Metadata URL |
+| --- | --- |
+| `https://mcp.photodrop.example` | `https://mcp.photodrop.example/.well-known/oauth-protected-resource` |
+| `https://mcp.photodrop.example/mcp` | `https://mcp.photodrop.example/.well-known/oauth-protected-resource/mcp` |
+| `https://tools.example.com/photodrop/mcp` | `https://tools.example.com/.well-known/oauth-protected-resource/photodrop/mcp` |
+| `https://localhost:7400/mcp` | `https://localhost:7400/.well-known/oauth-protected-resource/mcp` |
+
+Why insert rather than append (`https://mcp.photodrop.example/mcp/.well-known/...`)? Because the well-known space lives at the root of a host by definition, and inserting keeps every resource's document inside it while still giving each resource on a shared host its own document. A hosting provider that serves hundreds of MCP servers on one host, each under its own path, can serve hundreds of separate metadata documents.
+
+<Callout label="Watch out">Appending is what OpenID Connect discovery does for issuers with a path, and Part 3 shows MCP clients trying both styles for authorization servers. For **resource** metadata there is only one style: insertion. A document served at `/mcp/.well-known/oauth-protected-resource` will not be found.</Callout>
+
+## The pointer: WWW-Authenticate
+
+A client could build the metadata URL itself from the server's URL. MCP lets it do that as a fallback, but the main mechanism is for the server to hand over the URL in the first 401 response.
+
+### The header's grammar
+
+`WWW-Authenticate` is an HTTP response header (HTTP topic, [Proving who you are on each request](/notes/http/proving-who-you-are-on-each-request)) that tells the client how to authenticate. Its value is a **challenge**: an authentication scheme name, then a comma-separated list of **auth-params**, each `name="value"`. RFC 6750 defines the `Bearer` scheme and its parameters; RFC 9728 adds one more:
+
+| Parameter | Defined by | Meaning |
+| --- | --- | --- |
+| `resource_metadata` | RFC 9728 section 5.1 | The URL of this resource's Protected Resource Metadata |
+| `scope` | RFC 6750 section 3 | Space-separated scopes needed for this request |
+| `error` | RFC 6750 section 3.1 | Why a presented token was refused: `invalid_request`, `invalid_token` or `insufficient_scope` |
+| `error_description` | RFC 6750 section 3 | Human-readable detail, for developers, not end users |
+| `realm` | RFC 6750 section 3 | An optional name for the protected area; MCP does not use it |
+
+RFC 6750 adds a rule that is easy to miss: when the request carried **no** credentials at all, the server SHOULD NOT include an `error` code. "You did not send a token" is not an error in the token; it is the normal start of the journey.
+
+So the PhotoDrop server answers two different situations differently:
+
+```http
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer resource_metadata="https://mcp.photodrop.example/.well-known/oauth-protected-resource/mcp", scope="albums.read photos.read"
+```
+
+```http
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer error="invalid_token", error_description="The access token expired", resource_metadata="https://mcp.photodrop.example/.well-known/oauth-protected-resource/mcp", scope="albums.read photos.read"
+```
+
+The first is the answer to a request without a token; the second, to a request with an expired one.
+
+### What MCP requires
+
+The MCP specification turns these pieces into rules:
+
+- A server MUST implement **at least one** of two discovery mechanisms: the `resource_metadata` parameter in the `WWW-Authenticate` header of its 401 responses, or the document at a well-known URL.
+- A server SHOULD include `scope` in that header, naming the scopes needed for the current request.
+- Clients MUST support both mechanisms. They MUST use the URL from the header when it is present, and otherwise MUST build and try the well-known URLs in this order: first the **path** form (`/.well-known/oauth-protected-resource/mcp`), then the **root** form (`/.well-known/oauth-protected-resource`).
+- The scopes in the challenge are **authoritative** for the current operation. The specification says they may match `scopes_supported`, be a subset or superset of it, or neither, and clients MUST NOT assume any particular relationship.
+- When a client signs in again because of a challenge, it SHOULD ask for the challenged scopes **alongside** the scopes it was already granted, so that fixing one tool does not break another. This sentence is new in 2026-07-28; Part 7 builds the step-up flow on it.
+- A server SHOULD NOT put `offline_access` (the scope some authorization servers use to issue refresh tokens) in the challenge's `scope` or in `scopes_supported`. Whether a client gets a refresh token is between the client and the authorization server; the resource does not need one. This rule is also new in 2026-07-28.
+
+<Callout label="Tip">Implement both mechanisms anyway. The header is what clients use first, but the well-known URL is what lets a human, a monitoring check or a gateway find the document without making a failing request. Serving both costs nothing.</Callout>
+
+RFC 9728 section 5.2 adds one more use of the header: a server MAY send a new challenge with `resource_metadata` at any time to signal that its metadata may have changed, and a client receiving one SHOULD fetch the document again. That is how a server can move to a different authorization server without coordinating with every client.
+
+## Checking the document: the client's side
+
+A client cannot simply trust whatever JSON comes back. RFC 9728 section 3.3 requires two checks:
+
+- When the client built the URL itself from a resource identifier, the `resource` in the document MUST be **identical** to that resource identifier.
+- When the client got the URL from a `resource_metadata` parameter, the `resource` in the document MUST be identical to the URL the client used for its request to the resource server.
+
+If the values differ, the client MUST NOT use the document. The comparison is code point by code point, with no Unicode normalization (RFC 9728 section 6), and the request itself MUST use TLS with full certificate checking (section 7.3).
+
+### The attack the check prevents
+
+Picture Ben running his own server at `https://mcp.ben.example/mcp`. Asha's AI assistant connects to it. Ben's server answers with a 401 whose `resource_metadata` points to a document he controls, and the document claims `"resource": "https://mcp.photodrop.example/mcp"` with `authorization_servers` pointing to PhotoDrop's real sign-in server.
+
+Without the check, the assistant would ask PhotoDrop's sign-in server for a token "for PhotoDrop", Asha would see the genuine PhotoDrop consent screen and agree, and the assistant would then send that PhotoDrop token to Ben's server, which could replay it against the real PhotoDrop. With the check, the assistant notices that the document describes a different resource from the one it connected to, and stops. RFC 9728 section 7.3 describes exactly this impersonation; section 7.4 adds the second defence, tokens bound to one audience, which Part 6 builds.
+
+### Clients in practice
+
+Real clients apply the rule with some tolerance. The official C# SDK's client, for example, normalizes both values (scheme, host and port, and the path without a trailing slash) and compares them ignoring case. It also accepts a `resource` equal to just the server's origin, because MCP's own canonical-URI rules (Part 6) allow both `https://mcp.photodrop.example/mcp` and `https://mcp.photodrop.example` to name a server. The safe choice for a server is to avoid needing any tolerance: put exactly the URL clients connect to into `resource`.
+
+## Building PhotoDrop.Mcp
+
+Time to build the server this topic will grow. It uses two packages:
+
+- `ModelContextProtocol.AspNetCore`, the official MCP C# SDK for ASP.NET Core, which MCP Parts 5 and 9 used;
+- `Microsoft.AspNetCore.Authentication.JwtBearer`, ASP.NET Core's JWT bearer handler, which reads the `Authorization` header and validates the token.
+
+```powershell
+dotnet new web -n PhotoDrop.Mcp -f net10.0
+cd PhotoDrop.Mcp
+dotnet add package ModelContextProtocol.AspNetCore --version 2.4.1
+dotnet add package Microsoft.AspNetCore.Authentication.JwtBearer --version 10.0.16
+```
+
+The versions were the newest at the time of writing. As MCP Part 9 showed, the JWT bearer package must stay on a 10.x release for a .NET 10 project; check NuGet for newer 2.x releases of the SDK.
+
+### Program.cs
+
+```csharp
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Tokens;
+using ModelContextProtocol.AspNetCore.Authentication;
+
+var builder = WebApplication.CreateBuilder(args);
+
+const string McpServerUri = "https://localhost:7400/mcp";   // this resource's identifier
+const string AuthServerUri = "https://localhost:7300";      // ToyAuth, the issuer
+
+builder.Services.AddAuthentication(options =>
+{
+    options.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme;
+    options.DefaultChallengeScheme = McpAuthenticationDefaults.AuthenticationScheme;
+})
+.AddJwtBearer(options =>
+{
+    options.Authority = AuthServerUri;
+    options.TokenValidationParameters = new TokenValidationParameters
+    {
+        ValidIssuer = AuthServerUri,
+        ValidAudience = McpServerUri,
+    };
+})
+.AddMcp(options =>
+{
+    options.ResourceMetadata = new()
+    {
+        Resource = McpServerUri,
+        AuthorizationServers = [AuthServerUri],
+        ScopesSupported = ["albums.read", "photos.read"],
+        ResourceName = "PhotoDrop",
+        ResourceDocumentation = "https://photodrop.example/docs/mcp",
+    };
+});
+
+builder.Services.AddAuthorization();
+
+builder.Services
+    .AddMcpServer()
+    .WithHttpTransport(options => options.Stateless = true)
+    .WithToolsFromAssembly();
+
+var app = builder.Build();
+
+app.UseAuthentication();
+app.UseAuthorization();
+
+app.MapMcp("/mcp").RequireAuthorization();
+
+app.Run("https://localhost:7400");
+```
+
+### AlbumTools.cs
+
+One tool is enough for now; Part 7 gives each tool its own scope.
+
+```csharp
+using System.ComponentModel;
+using ModelContextProtocol.Server;
+
+namespace PhotoDrop.Mcp;
+
+[McpServerToolType]
+public sealed class AlbumTools
+{
+    [McpServerTool(Name = "list_albums", ReadOnly = true)]
+    [Description("Lists the signed-in user's PhotoDrop albums.")]
+    public string[] ListAlbums() => ["Holiday 2026", "Garden"];
+}
+```
+
+### What each piece does
+
+**Two authentication schemes.** ASP.NET Core organizes authentication into named **schemes**, and it asks a scheme for different things at different times. Here two schemes share the work:
+
+| Job | Asked when | Scheme | Result |
+| --- | --- | --- | --- |
+| **Authenticate** | Every request, in `UseAuthentication()` | JWT bearer | Reads `Authorization: Bearer ...`, validates the token, fills `HttpContext.User` |
+| **Challenge** | When an endpoint needs a user and there is none | MCP (`McpAuth`) | Writes the 401 with `resource_metadata` |
+
+**`AddJwtBearer`.** `Authority` is the authorization server's issuer URL. From it the handler fetches the server's metadata, finds `jwks_uri` and downloads the signing keys, then checks each token's signature, issuer (`ValidIssuer`), audience (`ValidAudience`) and lifetime. JWT topic [Part 6](/notes/jwt/validating-a-token) covers every check; Part 6 of this topic returns to the audience.
+
+**`AddMcp`.** The SDK's piece. `ResourceMetadata` is a `ProtectedResourceMetadata` object whose properties map one to one onto the fields in the table above. `BearerMethodsSupported` defaults to `["header"]`, which is why the code does not set it.
+
+**`RequireAuthorization()` on `MapMcp`.** Marks the MCP endpoint as needing an authenticated user. A request without a valid token never reaches the MCP code: the authorization middleware asks the default challenge scheme to respond, and the SDK writes the 401.
+
+**`Stateless = true`.** As in MCP Part 5, the server keeps no session between requests. That fits authorization well: every request carries its own token, and nothing else identifies the caller.
+
+### Running it
+
+ToyAuth does not need to be running for the first two steps. Start the server, then in a second PowerShell window:
+
+```powershell
+dotnet run
+```
+
+```powershell
+curl.exe -i -X POST https://localhost:7400/mcp -H "Content-Type: application/json" -d "{}"
+```
+
+```text
+HTTP/1.1 401 Unauthorized
+Content-Length: 0
+Server: Kestrel
+WWW-Authenticate: Bearer resource_metadata="https://localhost:7400/.well-known/oauth-protected-resource/mcp"
+```
+
+```powershell
+curl.exe -s https://localhost:7400/.well-known/oauth-protected-resource/mcp
+```
+
+```json
+{"resource":"https://localhost:7400/mcp","authorization_servers":["https://localhost:7300"],"bearer_methods_supported":["header"],"scopes_supported":["albums.read","photos.read"],"resource_name":"PhotoDrop","resource_documentation":"https://photodrop.example/docs/mcp"}
+```
+
+A request with a broken token gets the same 401:
+
+```powershell
+curl.exe -i -X POST https://localhost:7400/mcp -H "Authorization: Bearer abc.def.ghi" -H "Content-Type: application/json" -d "{}"
+```
+
+```text
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer resource_metadata="https://localhost:7400/.well-known/oauth-protected-resource/mcp"
+```
+
+Both of those responses are valid, but neither carries `scope`, and the second does not say `error="invalid_token"`. To see why, open the handler.
+
+## Opening the SDK's handler
+
+The class behind `AddMcp` is `McpAuthenticationHandler` in the SDK's `ModelContextProtocol.AspNetCore.Authentication` namespace. It is short, and it does three things.
+
+**1. It answers the metadata request itself.** The handler implements `IAuthenticationRequestHandler`, an ASP.NET Core interface for handlers that want to answer certain requests outright (the same mechanism the OpenID Connect handler uses for its callback path). `UseAuthentication()` gives such handlers a chance to look at every request before any endpoint runs. The MCP handler checks whether the path starts with `/.well-known/oauth-protected-resource`; if so, it writes the JSON and ends the request. That is why there is no `MapGet` for the metadata anywhere in `Program.cs`, and why `UseAuthentication()` must come before the endpoints.
+
+**2. It writes the challenge.** When asked to challenge, it builds the metadata URL from the incoming request (scheme, host, path base, then `/.well-known/oauth-protected-resource`, then the request path) and appends exactly one header: `Bearer resource_metadata="..."`. It adds no `scope` and no `error`, which explains both observations above.
+
+**3. It forwards authentication to JWT bearer.** Its options set `ForwardAuthenticate = "Bearer"`, so if anything ever asks the MCP scheme to authenticate a request, it hands the job to the JWT bearer scheme. The MCP scheme itself never validates tokens.
+
+There is also an extension point: `options.Events.OnResourceMetadataRequest` runs before the document is written and can change it per request, for example to fill `ResourceName` in another language.
+
+### An experiment: leave Resource out
+
+The SDK can work out `resource` by itself. Comment out the `Resource = McpServerUri,` line, run again, and request three URLs:
+
+```powershell
+curl.exe -s https://localhost:7400/.well-known/oauth-protected-resource/mcp
+curl.exe -s https://localhost:7400/.well-known/oauth-protected-resource
+curl.exe -s https://localhost:7400/.well-known/oauth-protected-resource/anything
+```
+
+The `resource` values come back as `https://localhost:7400/mcp`, `https://localhost:7400` and `https://localhost:7400/anything`. Without an explicit value, the handler derives the resource from whatever path follows the well-known prefix, so every path gets a document, including paths where no MCP server exists.
+
+Two lessons follow:
+
+- **Set `Resource` explicitly.** It pins the document to the one resource that exists. With it set, every well-known path returns `https://localhost:7400/mcp`, including the root path. A strict client that fell back to the root URL would reject that (its expected resource is the bare origin), but no client needs the fallback here, because every 401 carries the header.
+- **Derived values depend on what the server sees.** Behind a reverse proxy or gateway, the request that reaches Kestrel may say `http` and an internal host name, and the derived URL would be wrong. An explicit `Resource`, plus the forwarded headers middleware (`UseForwardedHeaders`) so that challenge URLs use the public scheme and host, avoids both problems. MCP Part 12 and 13 put servers behind exactly such a gateway.
+
+## The same thing by hand
+
+Nothing in the SDK's handler is magic, and writing the behaviour by hand shows that, and adds what the SDK leaves out: the `scope` hint and the `error` code. This version uses only the JWT bearer package:
+
+```csharp
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Tokens;
+
+var builder = WebApplication.CreateBuilder(args);
+
+const string McpServerUri = "https://localhost:7400/mcp";
+const string AuthServerUri = "https://localhost:7300";
+const string MetadataUri = "https://localhost:7400/.well-known/oauth-protected-resource/mcp";
+string[] basicScopes = ["albums.read", "photos.read"];
+
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        options.Authority = AuthServerUri;
+        options.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidIssuer = AuthServerUri,
+            ValidAudience = McpServerUri,
+        };
+        options.Events = new JwtBearerEvents
+        {
+            OnChallenge = context =>
+            {
+                context.HandleResponse();   // replace the default bare "Bearer" challenge
+
+                var parts = new List<string>();
+                if (context.AuthenticateFailure is not null)
+                {
+                    parts.Add("error=\"invalid_token\"");   // a token was sent, and it failed
+                }
+                parts.Add($"resource_metadata=\"{MetadataUri}\"");
+                parts.Add($"scope=\"{string.Join(' ', basicScopes)}\"");
+
+                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                context.Response.Headers.WWWAuthenticate = "Bearer " + string.Join(", ", parts);
+                return Task.CompletedTask;
+            },
+        };
+    });
+builder.Services.AddAuthorization();
+
+var app = builder.Build();
+
+app.UseAuthentication();
+app.UseAuthorization();
+
+app.MapGet("/.well-known/oauth-protected-resource/mcp", () => Results.Json(new
+{
+    resource = McpServerUri,
+    authorization_servers = new[] { AuthServerUri },
+    scopes_supported = basicScopes,
+    bearer_methods_supported = new[] { "header" },
+    resource_name = "PhotoDrop",
+}));
+
+app.MapPost("/mcp", () => Results.Ok("a real server maps MCP here"))
+   .RequireAuthorization();
+
+app.Run("https://localhost:7400");
+```
+
+`OnChallenge` is a JWT bearer event (JWT topic [Part 12](/notes/jwt/debugging-a-401) uses it for debugging) that runs just before the handler writes its 401. Calling `HandleResponse()` tells the handler that the event has written the response itself. `AuthenticateFailure` is set only when a token was present and failed validation, which is exactly the condition for adding `error` under RFC 6750.
+
+```text
+> curl.exe -i -X POST https://localhost:7400/mcp
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer resource_metadata="https://localhost:7400/.well-known/oauth-protected-resource/mcp", scope="albums.read photos.read"
+
+> curl.exe -i -X POST https://localhost:7400/mcp -H "Authorization: Bearer abc.def.ghi"
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer error="invalid_token", resource_metadata="https://localhost:7400/.well-known/oauth-protected-resource/mcp", scope="albums.read photos.read"
+```
+
+Which version should PhotoDrop.Mcp use? The SDK version, because `MapMcp` and the SDK's challenge scheme are designed to work together, and the missing `scope` is a SHOULD rather than a MUST: a client without it falls back to `scopes_supported`. The by-hand version is the reference for what the bytes on the wire should look like, and the pattern to reach for if a gateway in front of the server has to produce the same challenge.
+
+## Two practical details
+
+### Browser-based clients and CORS
+
+Some MCP clients run inside a web page. A script in a browser can only read response headers that the server explicitly exposes through CORS (HTTP topic, [Same origin and CORS](/notes/http/same-origin-and-cors)). If a browser client cannot see `WWW-Authenticate`, it cannot discover anything. The SDK's protected server sample handles this with a CORS policy that names the allowed origins and calls `WithExposedHeaders(HeaderNames.WWWAuthenticate)`. Only add CORS if the server is meant to be called from browsers, and then only for the origins that need it.
+
+### A .http file for the lab
+
+In VS Code (with the REST Client extension) or Visual Studio, a `.http` file keeps these requests one click away:
+
+```http
+@mcp = https://localhost:7400
+
+### 1. No token: expect 401 with resource_metadata
+POST {{mcp}}/mcp
+Content-Type: application/json
+Accept: application/json, text/event-stream
+
+{}
+
+### 2. The metadata document
+GET {{mcp}}/.well-known/oauth-protected-resource/mcp
+
+### 3. A broken token: expect 401 again
+POST {{mcp}}/mcp
+Authorization: Bearer abc.def.ghi
+Content-Type: application/json
+
+{}
+```
+
+## Common questions
+
+**Is Protected Resource Metadata MCP-specific?**
+No. RFC 9728 is a general OAuth standard for any protected resource. MCP made it mandatory for MCP servers because MCP clients are general-purpose and meet servers they know nothing about.
+
+**Must the server send `resource_metadata` in the header, or serve the well-known URL?**
+At least one; the specification says MUST implement one of the two, and clients MUST support both. Doing both is the robust choice: clients use the header first, and people and monitoring tools can find the well-known URL directly.
+
+**Why is the well-known part inserted before `/mcp` instead of after it?**
+RFC 9728 defines it that way so that every resource on a host gets its own document inside the host's reserved `.well-known` space. `https://host/mcp` maps to `https://host/.well-known/oauth-protected-resource/mcp`.
+
+**Should `scopes_supported` list every scope the server understands?**
+For an MCP server, no. The MCP specification treats it as the minimal set for basic use, and clients without a `scope` hint will request all of it. List what a typical first use needs and let tools ask for more through step-up (Part 7). Leave `offline_access` out: since 2026-07-28 the specification says resource servers SHOULD NOT list it.
+
+**Why does the SDK's 401 not include `scope`?**
+The C# SDK's challenge writes only `resource_metadata`. That is allowed: `scope` is a SHOULD, and clients fall back to `scopes_supported`. If you want the hint, write the challenge yourself as in the by-hand version, or add it at a gateway.
+
+**Why does a client reject the metadata with "resource does not match"?**
+The `resource` field must equal the URL the client connected to. Common causes: a trailing slash on one side, `http` instead of `https` behind a proxy, an internal host name, or a derived value from a different path. Set `Resource` explicitly to the public URL.
+
+**Does the metadata document need authentication?**
+No. It must be readable by a client that has no token yet; that is its whole purpose. It contains nothing secret: an address, a list of scopes and some names.
+
+**Can the server list more than one authorization server?**
+Yes; `authorization_servers` is an array, and the client chooses. Part 3 covers how, and why servers do it.
+
+## Further reading
+
+- [RFC 9728: OAuth 2.0 Protected Resource Metadata](https://datatracker.ietf.org/doc/html/rfc9728)
+- [RFC 6750: Bearer Token Usage](https://datatracker.ietf.org/doc/html/rfc6750), section 3 for the `WWW-Authenticate` header
+- [RFC 8615: Well-Known Uniform Resource Identifiers](https://datatracker.ietf.org/doc/html/rfc8615)
+- [MCP specification 2026-07-28: Authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization), sections on authorization server location, scope selection and refresh tokens
+- [MCP C# SDK on GitHub](https://github.com/modelcontextprotocol/csharp-sdk), `src/ModelContextProtocol.AspNetCore/Authentication` for the handler
+- [The protected server sample in the MCP C# SDK](https://github.com/modelcontextprotocol/csharp-sdk/tree/main/samples/ProtectedMcpServer)
+- [Configure JWT bearer authentication in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/configure-jwt-bearer-authentication)

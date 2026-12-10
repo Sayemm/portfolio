@@ -1,0 +1,693 @@
+---
+title: "Client ID metadata documents: a client ID that is a URL"
+date: 2026-12-10
+status: written
+minutes: 25
+order: 5
+lead: "MCP's preferred answer to unknown clients since 2025-11-25, and the replacement for dynamic registration since 2026-07-28: the client publishes its own registration as a JSON document at an HTTPS URL, and uses that URL as its client_id. This part covers the document and its rules, everything the authorization server must fetch and check, how to fetch a stranger's URL without being turned against your own network, caching, the localhost impersonation problem, the support added to ToyAuth and tested, and the specification's order of preference between pre-registration, metadata documents and dynamic registration."
+---
+
+Part 4 let unknown clients register themselves. It worked, but it left the authorization server holding state for every stranger who ever called `/register`, and it gave the user a consent screen filled with names the stranger wrote. The MCP specification has recommended a different design since its 2025-11-25 revision, and its 2026-07-28 revision deprecates dynamic registration in its favour. The design is borrowed from earlier work in the IndieAuth and Solid communities and now an IETF draft, **OAuth Client ID Metadata Document**.
+
+The idea fits in one sentence: **the client's `client_id` is an HTTPS URL, and at that URL the client publishes a JSON document describing itself.** There is no registration request. The authorization server meets the client for the first time in an authorization request, sees a URL where it expected an opaque id, fetches the document, checks it, and proceeds.
+
+## What changes compared with registration
+
+| | Dynamic registration (Part 4) | Client ID metadata document |
+| --- | --- | --- |
+| Who issues the `client_id` | The authorization server | The client (it is the URL of its own document) |
+| Where client details live | The authorization server's storage | A document the client hosts |
+| Extra round trip before signing in | `POST /register` | None for the client; the server fetches the document |
+| State left on the server | A registration per client instance, until cleaned up | A cache entry that expires |
+| What ties the client to a real identity | Nothing; all values self-asserted | The domain that serves the document over HTTPS |
+| One id per | Installation or launch | Piece of software, shared by every installation |
+
+That last two rows carry the security argument. A document at `https://assistant.example/oauth/client-metadata.json` can only be published by whoever controls `assistant.example`. The name on the consent screen is still self-asserted, but the domain is not, and the authorization server can show it, check it against an allowlist, or judge its reputation.
+
+## The document
+
+Here is the document an AI assistant might publish. In the running example its URL is `https://assistant.example/oauth/client-metadata.json`:
+
+```json
+{
+  "client_id": "https://assistant.example/oauth/client-metadata.json",
+  "client_name": "Example AI Assistant",
+  "client_uri": "https://assistant.example",
+  "logo_uri": "https://assistant.example/logo.png",
+  "redirect_uris": [
+    "http://127.0.0.1:33418/callback",
+    "http://localhost:33418/callback"
+  ],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none"
+}
+```
+
+The field names are the same client metadata names RFC 7591 defined (Part 4); the draft reuses that registry rather than inventing its own.
+
+### Rules for the URL
+
+The draft's section 3 and the MCP specification together say the `client_id` URL:
+
+| Rule | Strength |
+| --- | --- |
+| Uses the `https` scheme | MUST |
+| Contains a path component (not just `https://assistant.example`) | MUST |
+| Contains no `.` or `..` path segments | MUST NOT |
+| Contains no fragment (`#...`) | MUST NOT |
+| Contains no user name or password (`https://user:pass@...`) | MUST NOT |
+| Contains a query string | SHOULD NOT |
+| Contains a port | MAY |
+| Is short and stable, because it may be shown to users | RECOMMENDED |
+
+### Rules for the content
+
+| Rule | Source |
+| --- | --- |
+| Is JSON, and contains `client_id`, `client_name` and `redirect_uris` at least | MCP (MUST) |
+| `client_id` inside the document equals the document's URL exactly, by simple string comparison | Draft section 4.1 and MCP (MUST) |
+| `token_endpoint_auth_method` is not `client_secret_basic`, `client_secret_post`, `client_secret_jwt` or any other method built on a shared secret | Draft section 4.1 (MUST NOT) |
+| No `client_secret` or `client_secret_expires_at` | Draft section 4.1 (MUST NOT) |
+
+The ban on shared secrets follows from where the document lives: it is public, so a secret in it would be no secret, and there is no registration step in which a secret could be handed over privately. A client that wants to be confidential can instead publish a **public key**: `token_endpoint_auth_method: "private_key_jwt"` with a `jwks_uri`, and then sign a JWT at the token endpoint with the matching private key (OAuth Part 5 covers `private_key_jwt`). The MCP specification says clients MAY do that. Most AI hosts are public clients and use `none`, relying on PKCE.
+
+<NoteToSelf>"The client ID is a URL, so the client is authenticated by the URL." No. Anyone can type someone else's URL into an authorization request. The URL identifies which client is being claimed; the redirect URIs listed in the document decide where the code can go. Impersonation is only stopped where the attacker cannot receive the code, and the localhost section below shows the case where they can.</NoteToSelf>
+
+## How the authorization server finds out
+
+A client should not send a URL-shaped `client_id` to a server that cannot fetch it: the user would land on an "unknown client" error page. So an authorization server that supports metadata documents says so in its RFC 8414 metadata (Part 3):
+
+```json
+{
+  "client_id_metadata_document_supported": true
+}
+```
+
+The draft's section 5 says an authorization server that publishes metadata MUST include this property to signal support; MCP clients SHOULD check for it, and MAY fall back to dynamic registration or pre-registration if it is missing.
+
+## What the authorization server must do
+
+When an authorization request arrives with `client_id=https://...`, the server's duties, gathered from the MCP specification and the draft:
+
+| Duty | Strength | Source |
+| --- | --- | --- |
+| Fetch the document when a `client_id` is URL-shaped | SHOULD | MCP; draft 4 |
+| Check the document is valid JSON with the required fields | MUST | MCP |
+| Check the document's `client_id` matches the URL exactly | MUST | MCP; draft 4.1 |
+| Check the request's `redirect_uri` against the document's `redirect_uris`, exactly | MUST | MCP; draft 4.5 |
+| Abort the authorization request if fetching fails | SHOULD | Draft 4.3 |
+| Cache the document, respecting HTTP cache headers, within its own lower and upper bounds | SHOULD (MAY for the bounds) | MCP; draft 4.4 |
+| Never cache error responses or invalid documents | MUST NOT | Draft 4.4 |
+| Guard against server-side request forgery when fetching | SHOULD | MCP; draft 6.5 |
+| Limit the response size (5 kilobytes recommended) | SHOULD | Draft 6.6 |
+| Show the `client_id`'s host name on the authorization screen | SHOULD | Draft 6.4 |
+| Clearly show the redirect URI's host name during authorization | MUST | MCP |
+| Warn about redirect URIs that are only `localhost` | SHOULD | MCP |
+
+Once the checks pass, the document is the registration: the server treats the client exactly as if it had been pre-registered with those values. The authorization code flow, PKCE and the token request continue as in the OAuth topic.
+
+<Diagram title="An authorization request with a metadata document">
+  <DiagramRow>
+    <DiagramNode title="1. Request" sub="browser to authorization server" items="client_id is an HTTPS URL" />
+    <DiagramArrow label="URL-shaped?" />
+    <DiagramNode title="2. Fetch" sub="authorization server to client's site" items="safe fetch, size limit, no redirects" />
+    <DiagramArrow />
+    <DiagramNode title="3. Validate" sub="authorization server" items="client_id matches, redirect URI listed, no secrets" />
+  </DiagramRow>
+  <DiagramArrow down label="then" />
+  <DiagramRow>
+    <DiagramNode title="4. Cache" sub="per HTTP headers" items="within the server's own bounds" />
+    <DiagramArrow />
+    <DiagramNode title="5. Consent" sub="the user" items="name, client host, redirect host, warnings" />
+    <DiagramArrow />
+    <DiagramNode title="6. Code" sub="to the redirect URI" items="then the normal token request" />
+  </DiagramRow>
+</Diagram>
+
+## Fetching a stranger's URL safely
+
+Step 2 is the dangerous one. The authorization server is about to make an HTTP request to a URL that an anonymous party typed into a browser. The risk is that a malicious client uses the authorization server to make requests to arbitrary URLs, such as private administration endpoints that only the authorization server can reach. The MCP specification says servers fetching metadata documents SHOULD consider this risk and points to the draft's section on it.
+
+That attack has a name: **server-side request forgery (SSRF)**. An authorization server usually sits inside a network with things the internet cannot reach: an admin panel on `10.0.0.5`, a database console on `localhost`, and in every major cloud, an **instance metadata service** on the link-local address `169.254.169.254` that hands out the machine's own credentials to anyone on the machine who asks. If Ben can make PhotoDrop's sign-in server fetch `https://169.254.169.254/...` or `https://10.0.0.5/admin`, the server becomes Ben's proxy into the private network, carrying its own network position and sometimes its own credentials.
+
+The draft says authorization servers SHOULD avoid fetching URLs that use private or loopback addresses, and SHOULD watch for non-HTTP schemes. In practice that means five defences:
+
+| Defence | What it stops |
+| --- | --- |
+| Accept only `https://` URLs that pass the client ID rules | `file:`, `ftp:`, odd schemes, credentials in URLs |
+| Resolve the host name and refuse if **any** address is internal (loopback, private, link-local, carrier-grade NAT, multicast, reserved) | Direct requests to internal services and cloud metadata |
+| Do that check **at connect time**, on the address actually used | **DNS rebinding**: a name that resolves to a public address when checked and to `10.0.0.5` a moment later when connected |
+| Do not follow redirects | A public URL that answers `302` to an internal one |
+| Short timeouts and a byte limit | Slow-drip responses and huge documents that tie up the server |
+
+The third row is the subtle one. A naive guard resolves the name, checks the address, and then lets `HttpClient` connect, which resolves the name **again**. An attacker who controls the DNS answers can return a harmless address to the first lookup and an internal one to the second. The fix is to check the exact address the socket connects to, and .NET gives a hook for precisely that.
+
+### SafeFetch.cs
+
+`SocketsHttpHandler.ConnectCallback` lets an application open the network connection itself. The handler calls it with the host and port, and uses whatever stream it returns. Checking addresses inside the callback means the check and the connection use the same lookup:
+
+```csharp
+using System.Net;
+using System.Net.Sockets;
+
+namespace ToyAuth;
+
+// An HTTP handler that refuses to connect to private, loopback, link-local and other internal addresses.
+// The check runs at connect time, on the address actually used, so a DNS answer cannot change in between.
+public static class SafeFetch
+{
+    public static SocketsHttpHandler CreateHandler(bool allowLoopbackForLab) => new()
+    {
+        AllowAutoRedirect = false,                 // a redirect could point anywhere
+        ConnectTimeout = TimeSpan.FromSeconds(3),
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        ConnectCallback = async (context, cancellationToken) =>
+        {
+            var addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, cancellationToken);
+            if (addresses.Length == 0 || addresses.Any(a => IsBlocked(a, allowLoopbackForLab)))
+            {
+                throw new HttpRequestException($"Refusing to connect to {context.DnsEndPoint.Host}: internal address.");
+            }
+
+            var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                await socket.ConnectAsync(addresses, context.DnsEndPoint.Port, cancellationToken);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        },
+    };
+
+    public static bool IsBlocked(IPAddress address, bool allowLoopbackForLab)
+    {
+        if (address.IsIPv4MappedToIPv6)
+        {
+            address = address.MapToIPv4();
+        }
+
+        if (IPAddress.IsLoopback(address))
+        {
+            return !allowLoopbackForLab;
+        }
+
+        if (address.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            return address.Equals(IPAddress.IPv6None)       // ::
+                || address.IsIPv6LinkLocal                  // fe80::/10
+                || address.IsIPv6SiteLocal                  // fec0::/10 (deprecated)
+                || address.IsIPv6UniqueLocal                // fc00::/7
+                || address.IsIPv6Multicast;
+        }
+
+        var b = address.GetAddressBytes();
+        return b[0] == 0                                    // 0.0.0.0/8
+            || b[0] == 10                                   // 10.0.0.0/8
+            || (b[0] == 100 && b[1] >= 64 && b[1] <= 127)   // 100.64.0.0/10 (carrier-grade NAT)
+            || (b[0] == 169 && b[1] == 254)                 // 169.254.0.0/16 (link-local, cloud metadata)
+            || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)    // 172.16.0.0/12
+            || (b[0] == 192 && b[1] == 168)                 // 192.168.0.0/16
+            || b[0] >= 224;                                 // multicast and reserved
+    }
+}
+```
+
+A few details:
+
+- **IPv4-mapped IPv6 addresses** such as `::ffff:10.0.0.5` are converted back to IPv4 before checking; otherwise they would slip past the IPv4 rules.
+- **`allowLoopbackForLab`** exists only because the lab serves the client's document from `localhost`. It must be `false` anywhere real. ToyAuth reads it from configuration, so it can be turned on in `appsettings.Development.json` and nowhere else.
+- **TLS still applies.** The handler returns a plain network stream; `HttpClient` performs the TLS handshake on top of it and checks the certificate against the host name as usual.
+- **This is not a complete SSRF defence** for a production service. Network-level controls (an egress proxy, firewall rules that stop the sign-in server reaching internal ranges at all) are the stronger layer; the code-level guard is the second one. The OWASP SSRF cheat sheet covers the full picture.
+
+## Caching, and its limits
+
+Fetching the document on every authorization request would be slow and would turn the authorization server into an amplifier: every request from Ben's script would cause a request to some victim's site. So the server caches. The draft gives the rules:
+
+- The server MAY cache, SHOULD respect HTTP cache headers (`Cache-Control: max-age=3600` means "fresh for an hour"), and MAY impose its own minimum and maximum lifetime.
+- It MUST NOT cache error responses, and MUST NOT cache invalid or malformed documents. A client whose document was broken for a minute must not stay broken for a day.
+
+ToyAuth's policy: honour `max-age`, but never less than one minute (so a hostile `no-store` cannot force a fetch per request) and never more than 24 hours (so a changed document is picked up within a day). With no header at all, five minutes.
+
+Caching has a cost too: when a client changes its redirect URIs, servers keep the old list until their cached copy expires. And the draft section 6.3 adds a security angle for confidential clients: if a client's `jwks_uri` or keys change between fetches, the server MAY treat it as a warning sign and revoke the client's tokens or consents.
+
+## The localhost problem
+
+The MCP specification gives a subsection to a weakness that metadata documents cannot fix by themselves. Many AI hosts are desktop applications, and desktop applications receive the authorization code on a **loopback** redirect URI such as `http://127.0.0.1:33418/callback` (OAuth Part 5). The document lists that URI, and the server checks the request against it. But nobody owns `127.0.0.1`. Any program on the user's computer can listen there.
+
+The attack takes three steps (the 2025-11-25 text spelled them out; the 2026-07-28 text states the weakness in one sentence and keeps the same three rules for servers):
+
+1. Ben's program, already running on Asha's computer, starts an authorization request using the **legitimate** assistant's metadata URL as its `client_id`.
+2. It listens on a loopback port that the document allows, and uses that address as its `redirect_uri`.
+3. Asha sees the real assistant's name on the consent screen, approves, and the code arrives at Ben's program. With PKCE, Ben's program chose its own verifier, so it can redeem the code.
+
+The authorization server sees the genuine document; the user sees the genuine name. Nothing looks wrong. For this reason the specification says authorization servers:
+
+- SHOULD display additional warnings for `localhost`-only redirect URIs;
+- MAY require additional attestation mechanisms (proof that the client software is genuine, such as the attestation-based client authentication work the draft mentions);
+- MUST clearly display the redirect URI's host name during authorization.
+
+The honest summary is that a URL-based identity protects web-hosted clients well (only the real site can receive codes at its HTTPS redirect URI) and desktop clients only partly. The warning is the defence that remains: a consent screen that says "the answer goes to a program on this computer" at least gives Asha a chance to ask whether she started one.
+
+## Trust policies
+
+Beyond the required checks, the specification says an authorization server MAY apply domain-based trust policies, and points to the draft's sections 6.4 and 6.8 for what they look like:
+
+| Policy | Fits |
+| --- | --- |
+| An **allowlist** of trusted client domains | A protected server that should only accept known hosts |
+| **Accept any** HTTPS `client_id` | An open server that wants maximum compatibility |
+| **Reputation checks** on unknown domains, such as domain age | Open servers that want to slow down throwaway domains |
+| Extra warnings for the first users of a new `client_id` (the draft's example: the first 100 users) | Catching a malicious client before it reaches many people |
+| Showing the `client_id` host and other client host names prominently | Every server; helps users notice phishing |
+
+Logos get special treatment in the draft (section 6.7): a server that shows `logo_uri` SHOULD fetch and cache the image itself, so that moderation can check it and the client cannot swap the image after approval. ToyAuth simply does not show logos.
+
+## Developing against metadata documents
+
+There is a practical snag for developers: the document must be served at a public HTTPS URL, but the app under development runs on a laptop. The draft (section 4.2) recommends that authorization servers that restrict redirect URIs offer a **Client ID Metadata Document Service**: a web service where developers get a stable URL for a development document, possibly marked as under development on consent screens.
+
+The lab uses a simpler route: the document is served by a tiny local app, and ToyAuth's loopback block is turned off in development only.
+
+## Adding metadata document support to ToyAuth
+
+ToyAuth's clients live in `Clients.All`, the dictionary from OAuth Part 12, and `/authorize` looks clients up there. The design below keeps that: before `/authorize` validates a request, a new service makes sure that a URL-shaped `client_id` has a fresh, validated entry in `Clients.All`, or no entry at all. Everything downstream (redirect URI checks, consent, codes, the token endpoint) then works unchanged.
+
+### ClientMetadataDocuments.cs
+
+```csharp
+using System.Collections.Concurrent;
+using System.Net.Http.Headers;
+using System.Text.Json;
+
+namespace ToyAuth;
+
+// Turns a URL-shaped client_id into an entry in Clients.All, by fetching and checking the document it names.
+public sealed class ClientMetadataDocuments(IHttpClientFactory httpClientFactory, ILogger<ClientMetadataDocuments> log)
+{
+    const int MaxDocumentBytes = 5 * 1024;                     // the draft's recommended ceiling
+    static readonly TimeSpan DefaultLifetime = TimeSpan.FromMinutes(5);
+    static readonly TimeSpan MinLifetime = TimeSpan.FromMinutes(1);
+    static readonly TimeSpan MaxLifetime = TimeSpan.FromHours(24);
+    static readonly string[] AllowedScopes = ["albums.read", "albums.write", "photos.read", "photos.write", "offline_access"];
+
+    // client_id -> when the copy in Clients.All must be fetched again
+    readonly ConcurrentDictionary<string, DateTimeOffset> _freshUntil = new();
+
+    public static bool IsUrlClientId(string? clientId) =>
+        clientId is not null && clientId.StartsWith("https://", StringComparison.Ordinal);
+
+    // Call before Part 12's validation. Afterwards Clients.All holds a fresh copy, or nothing.
+    public async Task EnsureLoadedAsync(string? clientId, CancellationToken cancellationToken)
+    {
+        if (!IsUrlClientId(clientId)) return;                  // pre-registered or dynamic: nothing to do
+        if (_freshUntil.TryGetValue(clientId!, out var until) && until > DateTimeOffset.UtcNow) return;
+
+        // Drop any stale copy first: a failed fetch must leave the client unknown, not half-trusted.
+        Clients.All.TryRemove(clientId!, out _);
+        _freshUntil.TryRemove(clientId!, out _);
+
+        var (client, lifetime) = await FetchAndValidateAsync(clientId!, cancellationToken);
+        if (client is null) return;                            // errors and invalid documents are never cached
+
+        Clients.All[clientId!] = client;
+        _freshUntil[clientId!] = DateTimeOffset.UtcNow + lifetime;
+    }
+
+    async Task<(Client?, TimeSpan)> FetchAndValidateAsync(string clientId, CancellationToken cancellationToken)
+    {
+        if (!IsValidClientIdUrl(clientId))
+        {
+            log.LogWarning("Rejected {ClientId}: not a valid client ID URL", clientId);
+            return (null, default);
+        }
+
+        try
+        {
+            var http = httpClientFactory.CreateClient("client-metadata");
+            using var response = await http.GetAsync(clientId, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            if (!response.IsSuccessStatusCode)
+            {
+                log.LogWarning("Fetching {ClientId} returned {Status}", clientId, (int)response.StatusCode);
+                return (null, default);
+            }
+
+            byte[]? body = await ReadLimitedAsync(response.Content, cancellationToken);
+            if (body is null)
+            {
+                log.LogWarning("Document at {ClientId} is over {Max} bytes", clientId, MaxDocumentBytes);
+                return (null, default);
+            }
+
+            Client? client = Validate(clientId, body);
+            return (client, CacheLifetime(response.Headers.CacheControl));
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            log.LogWarning("Could not fetch {ClientId}: {Message}", clientId, ex.Message);
+            return (null, default);
+        }
+    }
+
+    // Draft section 3: https, a path, no dot segments, no fragment, no user info. ToyAuth also refuses a query.
+    static bool IsValidClientIdUrl(string clientId) =>
+        Uri.TryCreate(clientId, UriKind.Absolute, out var uri)
+        && uri.Scheme == Uri.UriSchemeHttps
+        && uri.AbsolutePath.Length > 1
+        && uri.UserInfo.Length == 0
+        && uri.Query.Length == 0
+        && uri.Fragment.Length == 0
+        && uri.AbsoluteUri == clientId;     // parsing changed nothing: no dot segments, no odd encodings
+
+    static async Task<byte[]?> ReadLimitedAsync(HttpContent content, CancellationToken cancellationToken)
+    {
+        if (content.Headers.ContentLength > MaxDocumentBytes) return null;
+
+        await using var stream = await content.ReadAsStreamAsync(cancellationToken);
+        var buffer = new byte[MaxDocumentBytes + 1];
+        int total = 0, read;
+        while ((read = await stream.ReadAsync(buffer.AsMemory(total), cancellationToken)) > 0)
+        {
+            total += read;
+            if (total > MaxDocumentBytes) return null;         // the server lied about, or omitted, its length
+        }
+        return buffer[..total];
+    }
+
+    Client? Validate(string clientId, byte[] body)
+    {
+        JsonElement root;
+        try
+        {
+            root = JsonSerializer.Deserialize<JsonElement>(body);   // a standalone copy: nothing to dispose
+        }
+        catch (JsonException)
+        {
+            log.LogWarning("Document at {ClientId} is not valid JSON", clientId);
+            return null;
+        }
+        if (root.ValueKind != JsonValueKind.Object) return null;
+
+        // The document must name itself: client_id equal to the URL, character for character.
+        if (GetString(root, "client_id") != clientId)
+        {
+            log.LogWarning("client_id inside {ClientId} does not match its URL", clientId);
+            return null;
+        }
+
+        string? name = GetString(root, "client_name");
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            log.LogWarning("Document at {ClientId} has no client_name", clientId);
+            return null;
+        }
+
+        if (!root.TryGetProperty("redirect_uris", out var uris) || uris.ValueKind != JsonValueKind.Array
+            || uris.GetArrayLength() == 0 || uris.EnumerateArray().Any(u => u.ValueKind != JsonValueKind.String))
+        {
+            log.LogWarning("Document at {ClientId} has no usable redirect_uris", clientId);
+            return null;
+        }
+        string[] redirectUris = uris.EnumerateArray().Select(u => u.GetString()!).ToArray();
+        if (redirectUris.Any(u => !RedirectUriRules.IsAcceptable(u)))
+        {
+            log.LogWarning("Document at {ClientId} lists a redirect URI that is neither HTTPS nor loopback", clientId);
+            return null;
+        }
+
+        // A document anyone can read cannot carry a shared secret. ToyAuth accepts public clients only.
+        string authMethod = GetString(root, "token_endpoint_auth_method") ?? "none";
+        if (authMethod != "none" || root.TryGetProperty("client_secret", out _)
+            || root.TryGetProperty("client_secret_expires_at", out _))
+        {
+            log.LogWarning("Document at {ClientId} asks for {Method}; ToyAuth accepts public clients only", clientId, authMethod);
+            return null;
+        }
+
+        string trimmedName = name.Trim();
+        if (trimmedName.Length > 60) trimmedName = trimmedName[..60];
+        return new Client(clientId, trimmedName, redirectUris, IsPublic: true, SecretHash: null, AllowedScopes);
+    }
+
+    static string? GetString(JsonElement root, string property) =>
+        root.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    static TimeSpan CacheLifetime(CacheControlHeaderValue? cacheControl)
+    {
+        if (cacheControl is { NoStore: true } or { NoCache: true }) return MinLifetime;
+        TimeSpan requested = cacheControl?.MaxAge ?? DefaultLifetime;
+        return requested < MinLifetime ? MinLifetime : requested > MaxLifetime ? MaxLifetime : requested;
+    }
+}
+```
+
+How each duty from the table maps onto the code:
+
+- **URL rules.** `IsValidClientIdUrl` checks scheme, path, user info, query and fragment. The last line is a compact trick: `System.Uri` normalizes when it parses (it removes `.` and `..` segments, lowercases the host, decodes some escapes). If the normalized form differs from the original string at all, the URL was not in its plain form, and ToyAuth refuses it. That catches dot segments without parsing paths by hand.
+- **Size limit.** `ReadLimitedAsync` trusts neither the `Content-Length` header nor its absence: it reads at most 5 kilobytes plus one byte and gives up as soon as it sees the extra byte.
+- **Validation.** `client_id` must equal the URL with an ordinal comparison (C#'s `!=` on strings is ordinal). `client_name` and `redirect_uris` are required, each redirect URI must pass the same localhost-or-HTTPS rule as registration in Part 4, and anything involving a shared secret is refused. ToyAuth goes further than the draft and accepts only `none`, because it does not implement `private_key_jwt`.
+- **No caching of failures.** On any failure, the method returns before anything is stored, and the stale entry was already removed. The next request tries again.
+- **What the entry looks like.** A metadata-document client becomes an ordinary public `Client` with the URL as its id, so Part 12's code never needs to know where it came from.
+
+One limitation is deliberate and worth knowing: the document is only re-checked when `/authorize` sees the client again. A client that holds a refresh token keeps using its cached entry at the token endpoint. A production server would re-validate at the token endpoint too, and cap how long a cached registration can back a refresh token.
+
+### Showing the right things at consent
+
+The MCP specification requires the redirect URI's host name on the authorization screen, and the draft asks for the `client_id`'s host name too. A small helper produces the heading for Part 12's consent page:
+
+```csharp
+using System.Net;
+
+namespace ToyAuth;
+
+public static class ConsentHeader
+{
+    public static string Render(Client client, string redirectUri)
+    {
+        string Encode(string s) => WebUtility.HtmlEncode(s);
+
+        bool fromDocument = ClientMetadataDocuments.IsUrlClientId(client.ClientId);
+        string source = fromDocument ? $" <small>(published by {Encode(new Uri(client.ClientId).Host)})</small>" : "";
+        string redirectHost = new Uri(redirectUri).Host;
+        bool loopback = RedirectUriRules.IsLoopbackHost(redirectHost);
+
+        string warning = loopback
+            ? "<p><strong>The answer goes to a program on this computer (" + Encode(redirectHost) + "). " +
+              "Any program here could claim this name. Continue only if you started it yourself just now.</strong></p>"
+            : "";
+
+        return $"<h1>{Encode(client.Name)}{source} wants to</h1>" +
+               $"<p>After you decide, you return to <strong>{Encode(redirectHost)}</strong>.</p>{warning}";
+    }
+}
+```
+
+In `Authorize.cs`, in `ConsentPage`, replace the heading line `<h1>{Encode(request.Client.Name)} wants to</h1>` with `{ConsentHeader.Render(request.Client, request.RedirectUri)}`. Every value is HTML-encoded: the name comes from a stranger's document.
+
+### Wiring it in
+
+In `Program.cs`, after the other service registrations and before `builder.Build()`:
+
+```csharp
+builder.Services.AddSingleton<ClientMetadataDocuments>();
+
+bool allowLoopback = builder.Configuration.GetValue<bool>("ToyAuth:AllowLoopbackMetadataFetch");
+builder.Services.AddHttpClient("client-metadata", http =>
+    {
+        http.Timeout = TimeSpan.FromSeconds(5);
+        http.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+    })
+    .ConfigurePrimaryHttpMessageHandler(() => SafeFetch.CreateHandler(allowLoopback));
+```
+
+`AddHttpClient` registers a **named client** with `IHttpClientFactory`, which manages handler lifetimes so that connections are pooled properly; `ConfigurePrimaryHttpMessageHandler` swaps in the guarded handler. The 5-second overall timeout sits on top of the handler's 3-second connect timeout.
+
+Add the capability to the `metadata` object, next to Part 4's `registration_endpoint`, so clients know to send a URL (Part 3):
+
+```csharp
+client_id_metadata_document_supported = true,
+```
+
+Then, in **both** `/authorize` handlers (the `GET` that shows the sign-in page and the `POST` that handles the forms), load the document before Part 12's validation runs. The handlers become `async`, gain two parameters, the service and a cancellation token, and one line each:
+
+```csharp
+app.MapGet("/authorize", async (HttpRequest request, ClientMetadataDocuments documents, CancellationToken ct) =>
+{
+    var p = request.Query.ToDictionary(q => q.Key, q => q.Value.ToString());
+    await documents.EnsureLoadedAsync(p.GetValueOrDefault("client_id"), ct);   // new
+    var (authorizeRequest, failure) = Authorize.Validate(p);
+    return authorizeRequest is null ? failure! : Authorize.LoginPage(p);
+});
+
+app.MapPost("/authorize", async (HttpRequest request, ClientMetadataDocuments documents, CancellationToken ct) =>
+{
+    var form = await request.ReadFormAsync();
+    var p = form.ToDictionary(f => f.Key, f => f.Value.ToString());
+    await documents.EnsureLoadedAsync(p.GetValueOrDefault("client_id"), ct);   // new
+
+    // ... the rest of Part 12's POST handler, unchanged
+});
+```
+
+Finally, for the lab only, allow loopback fetches in `appsettings.Development.json`:
+
+```json
+{
+  "ToyAuth": {
+    "AllowLoopbackMetadataFetch": true
+  }
+}
+```
+
+### A local client to fetch from
+
+A second tiny app stands in for `assistant.example`. It serves the real document, plus an impostor document for the tests:
+
+```powershell
+dotnet new web -n AssistantMetadata -f net10.0
+```
+
+```csharp
+// Stands in for https://assistant.example: serves the AI assistant's client ID metadata document.
+var app = WebApplication.CreateBuilder(args).Build();
+
+const string ClientId = "https://localhost:7500/oauth/client-metadata.json";
+
+app.MapGet("/oauth/client-metadata.json", (HttpContext context) =>
+{
+    context.Response.Headers.CacheControl = "public, max-age=3600";
+    return Results.Json(new
+    {
+        client_id = ClientId,
+        client_name = "Example AI Assistant",
+        client_uri = "https://localhost:7500",
+        redirect_uris = new[] { "http://127.0.0.1:33418/callback", "http://localhost:33418/callback" },
+        grant_types = new[] { "authorization_code", "refresh_token" },
+        response_types = new[] { "code" },
+        token_endpoint_auth_method = "none",
+    });
+});
+
+// A document that lies about its own identity, for the validation test.
+app.MapGet("/oauth/impostor.json", () => Results.Json(new
+{
+    client_id = "https://printshop.example/oauth/client.json",
+    client_name = "PrintShop",
+    redirect_uris = new[] { "http://localhost:9999/callback" },
+}));
+
+app.Run("https://localhost:7500");
+```
+
+## Trying it
+
+With ToyAuth and AssistantMetadata both running, play the browser from PowerShell: first the authorization request (a complete one, since Part 12's validation still requires `response_type`, a PKCE challenge and an allowed scope), then the form post that picks Asha on the sign-in page, which answers with the consent page:
+
+```powershell
+$authorize = @{
+    response_type         = 'code'
+    client_id             = 'https://localhost:7500/oauth/client-metadata.json'
+    redirect_uri          = 'http://127.0.0.1:33418/callback'
+    scope                 = 'albums.read'
+    code_challenge        = 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM'
+    code_challenge_method = 'S256'
+    state                 = 's1'
+}
+Invoke-WebRequest -Uri 'https://localhost:7300/authorize' -Body $authorize -UseBasicParsing   # the sign-in page
+$login = $authorize + @{ step = 'login'; user = 'user-1042' }
+(Invoke-WebRequest -Method Post -Uri 'https://localhost:7300/authorize' -Body $login -UseBasicParsing).Content
+```
+
+The consent heading, from a client ToyAuth had never heard of a second earlier:
+
+```html
+<h1>Example AI Assistant <small>(published by localhost)</small> wants to</h1>
+<p>After you decide, you return to <strong>127.0.0.1</strong>.</p>
+<p><strong>The answer goes to a program on this computer (127.0.0.1). Any program here could claim this name. Continue only if you started it yourself just now.</strong></p>
+```
+
+Then the failures (the same request with one value changed), each of which ends on Part 12's error page with a 400, and leaves an explanation in ToyAuth's log:
+
+| `client_id` (and redirect) | Result | ToyAuth's log |
+| --- | --- | --- |
+| The real document, redirect `http://127.0.0.1:33418/other` | Redirect URI not registered | (the document was valid; that path was not listed) |
+| `https://localhost:7500/oauth/impostor.json` | Unknown client | `client_id inside ... does not match its URL` |
+| `https://localhost:7500/missing.json` | Unknown client | `Fetching ... returned 404` |
+| `https://169.254.169.254/latest/meta-data.json` | Unknown client | `Refusing to connect to 169.254.169.254: internal address.` |
+| `https://10.0.0.5/client.json` | Unknown client | `Refusing to connect to 10.0.0.5: internal address.` |
+| `https://localhost:7500/oauth/../oauth/client-metadata.json` | Unknown client | `not a valid client ID URL` |
+| The real document, with `AllowLoopbackMetadataFetch` set to `false` | Unknown client | `Refusing to connect to localhost: internal address.` |
+
+The last row is the reassuring one: with the lab switch off, the very same request that just succeeded is refused, because `localhost` is an internal address like any other.
+
+One request that might be expected to fail does not: the real document with redirect `http://127.0.0.1:4444/callback` reaches the sign-in page. Part 12 ignores the port of a `127.0.0.1` redirect URI, as RFC 8252 asks, because a native app picks a free port at run time. That is convenient, and it is also the localhost problem from earlier in this part in its plainest form: any program on the machine, on any port, can be the redirect target.
+
+## The order of preference
+
+With all three mechanisms now built, the specification's ordering makes sense. Clients that support all options SHOULD use, in order:
+
+1. **Pre-registered** client information, if they have it for this authorization server;
+2. a **client ID metadata document**, if the server's metadata says `client_id_metadata_document_supported`;
+3. **dynamic client registration**, if the metadata has a `registration_endpoint`;
+4. otherwise, **ask the user** to enter client information.
+
+| | Pre-registration | Metadata document | Dynamic registration |
+| --- | --- | --- | --- |
+| Needs prior contact between client and server | Yes | No | No |
+| Server-side state per client | Permanent record | Short-lived cache | Record per registration, needs cleanup |
+| Identity behind the client | Whatever the registration process checked | The domain serving the document | None |
+| Works for desktop hosts | Yes | Yes, with the localhost caveat | Yes |
+| Typical use | Known partners, enterprise deployments, identity platforms without the other two | Open ecosystems of MCP hosts and servers | Older clients and servers, backwards compatibility |
+| Survives a change of authorization server | No: credentials are bound to one issuer; a mismatch SHOULD be reported | Yes: the same URL works at any server | No: MUST register again |
+| MCP 2026-07-28 strength | Clients SHOULD support static client credentials | SHOULD | MAY, deprecated |
+
+Pre-registration comes first because it carries the most trust: someone deliberately set it up. Metadata documents come next because they give the server a verifiable domain without accumulating state. Dynamic registration is the fallback because it accumulates state and proves nothing, which is why 2026-07-28 deprecated it.
+
+The row about changing authorization servers comes from the **authorization server binding** rule added in 2026-07-28 (Part 4): stored credentials are keyed by the issuer that granted them and never reused elsewhere. A metadata document URL is the one client identity that needs no such care. Every authorization server resolves it by fetching the document, so a client can present the same URL to PhotoDrop's sign-in server today and to a different one tomorrow without registering again.
+
+The official C# SDK's client follows the same order: a `ClientId` in `ClientOAuthOptions` is used as is; otherwise, if `ClientMetadataDocumentUri` is set and the server advertises support, that URL becomes the `client_id` (after checking it is HTTPS with a path); otherwise it performs dynamic registration, and fails if there is no `registration_endpoint`.
+
+<Callout label="Watch out">The MCP specification, in both 2025-11-25 and 2026-07-28, pins version **-00** of the IETF draft. The draft has moved on since (later revisions exist on the IETF datatracker), and details may change before it becomes an RFC. When implementing for production, read the current draft and check what the MCP revision you target references.</Callout>
+
+## Common questions
+
+**Does the client still need to register anywhere?**
+No. Publishing the document is the registration. The client sends the document's URL as `client_id` in the authorization and token requests, and the authorization server fetches the rest.
+
+**Why must `client_id` inside the document match the URL exactly?**
+So that a document cannot claim to be a different client. Without the check, Ben could host a document on his own site that says it is PrintShop, list his own redirect URIs, and borrow PrintShop's identity. With it, only the site at a URL can speak for that URL.
+
+**Can a client with a metadata document have a secret?**
+Not a shared one: the document is public, and the draft forbids secret-based authentication methods and the secret fields. A client that needs to be confidential publishes a public key (`jwks_uri`) and uses `private_key_jwt`.
+
+**What stops someone typing another client's URL as their `client_id`?**
+The redirect URIs. Codes go only to a redirect URI listed in the real document. For HTTPS redirect URIs on the real client's site, an impostor cannot receive them. For `localhost` redirect URIs, any program on the user's machine can, which is why the server must show the redirect host and should warn.
+
+**Why is fetching a URL from a client dangerous?**
+Because it lets an anonymous caller choose where the authorization server sends requests, including internal addresses the caller cannot reach: admin panels, databases, cloud metadata services. Refuse internal addresses at connect time, refuse redirects, and limit time and size.
+
+**How long should the server cache a document?**
+As long as its `Cache-Control` header says, within bounds the server chooses: long enough that a flood of requests does not cause a flood of fetches, short enough that a changed document is picked up. ToyAuth uses one minute to 24 hours. Errors and invalid documents are never cached.
+
+**How can a client be developed locally if the document must be on a public HTTPS URL?**
+Use a development document service if the authorization server offers one (the draft recommends that servers do), or host the document anywhere public with HTTPS. In this lab, a local app serves it and ToyAuth's loopback block is disabled in development only.
+
+**Which should an authorization server support: metadata documents or dynamic registration?**
+For a new open deployment, metadata documents: the specification recommends them, has deprecated dynamic registration in their favour since 2026-07-28, and they leave less to clean up. Add dynamic registration only if you must serve clients that do not support metadata documents yet. For a closed deployment, pre-registration of the known clients may be all you need.
+
+## Further reading
+
+- [OAuth Client ID Metadata Document, draft 00](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-client-id-metadata-document-00), the version MCP references
+- [OAuth Client ID Metadata Document on the IETF datatracker](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/), for the latest revision
+- [MCP specification 2026-07-28: Client registration](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration), "Client ID Metadata Documents" and "Authorization Server Binding"
+- [MCP specification 2026-07-28: Security considerations](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/security-considerations), the metadata document risks
+- [MCP security best practices (2026-07-28)](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices)
+- [OWASP Server-Side Request Forgery Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)
+- [SocketsHttpHandler.ConnectCallback](https://learn.microsoft.com/en-us/dotnet/api/system.net.http.socketshttphandler.connectcallback)
+- [Make HTTP requests using IHttpClientFactory in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/http-requests)
+- [RFC 7591: OAuth 2.0 Dynamic Client Registration Protocol](https://datatracker.ietf.org/doc/html/rfc7591), for the client metadata field names
+- [MCP C# SDK on GitHub](https://github.com/modelcontextprotocol/csharp-sdk), `ClientOAuthOptions.ClientMetadataDocumentUri`

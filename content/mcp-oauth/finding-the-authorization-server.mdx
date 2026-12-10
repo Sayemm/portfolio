@@ -1,0 +1,347 @@
+---
+title: "Finding the authorization server: metadata, well-known URLs and issuer checks"
+date: 2026-12-10
+status: written
+minutes: 17
+order: 3
+lead: "The resource metadata named an issuer. This part turns that issuer into endpoints: RFC 8414 and OpenID Connect discovery, the exact order in which an MCP client must try the well-known URLs, why the issuer in the answer must match character for character, the PKCE check that makes a client refuse to continue, and what a client does when a server lists more than one authorization server. A small C# discovery console runs against ToyAuth and against Microsoft Entra, and both teach something."
+---
+
+At the end of Part 2, the client holds one useful string from the Protected Resource Metadata: an entry in `authorization_servers`, such as `https://login.photodrop.example`. That string is not an endpoint. Nobody signs in at `https://login.photodrop.example` itself. The client still needs the authorization endpoint for the browser, the token endpoint for the code exchange, and the answers to several yes-or-no questions: does this server support PKCE, can an unknown client register, does it accept client ID metadata documents?
+
+All of that lives in the authorization server's own metadata document. This part is about finding that document reliably and deciding whether to trust it.
+
+## The issuer identifier
+
+Each entry in `authorization_servers` is an **issuer identifier**, a term from RFC 8414. It is the URL that names one authorization server, with three rules: it uses the `https` scheme, and it has no query and no fragment. It may have a path.
+
+The issuer is also the value an authorization server writes into the `iss` claim of every token it issues (JWT topic, Part 3). So the same string connects three places: the resource metadata (which issuer to use), the authorization server's metadata (which issuer this is), and every access token (which issuer signed it). PhotoDrop.Mcp's `ValidIssuer` from Part 2 is the far end of that chain.
+
+Issuers with a path are common. A multi-tenant identity platform gives each tenant its own issuer on a shared host, such as `https://auth.example.com/tenant1`, and Microsoft Entra issuers look like `https://login.microsoftonline.com/` followed by a tenant id and `/v2.0`. The path is what makes discovery tricky.
+
+## Two formats for the same idea
+
+Two standards define an authorization server's metadata document, and they grew up side by side:
+
+| | RFC 8414: OAuth 2.0 Authorization Server Metadata | OpenID Connect Discovery 1.0 |
+| --- | --- | --- |
+| Published | 2018, by the IETF | 2014, by the OpenID Foundation |
+| Well-known suffix | `oauth-authorization-server` | `openid-configuration` |
+| For an issuer with a path | **Insert** the suffix before the path | **Append** the suffix after the path |
+| Written for | Any OAuth 2.0 authorization server | OpenID providers (OAuth plus sign-in) |
+| Fields | The OAuth fields | The same core fields, plus OpenID ones such as `userinfo_endpoint` and `id_token_signing_alg_values_supported` |
+
+RFC 8414 deliberately reused OpenID Connect's field names, so the two documents look almost identical. RFC 8414 section 5 even notes that the name `openid-configuration` does not really mean OpenID-only, and that for issuers **without** a path the two address rules give the same result. They only differ when the issuer has a path.
+
+The MCP specification accepts both. An MCP authorization server MUST provide **at least one** of them, and an MCP client MUST support **both**. OAuth Part 9 walks through the OpenID Connect discovery document field by field; this part concentrates on what an MCP client needs from either.
+
+### The fields an MCP client reads
+
+| Field | RFC 8414 | Why an MCP client needs it |
+| --- | --- | --- |
+| `issuer` | REQUIRED | To check the document belongs to the issuer it asked about |
+| `authorization_endpoint` | REQUIRED for the code flow | Where to send the browser |
+| `token_endpoint` | REQUIRED | Where to exchange the code, and later refresh |
+| `code_challenge_methods_supported` | OPTIONAL in RFC 8414, effectively required by MCP | No value means no PKCE; an MCP client must stop |
+| `client_id_metadata_document_supported` | Defined by the client ID metadata document draft | Whether a URL can be used as `client_id` (Part 5) |
+| `registration_endpoint` | OPTIONAL | Where to register dynamically, if allowed (Part 4) |
+| `scopes_supported` | RECOMMENDED | Scopes the server knows (informational for the client) |
+| `response_types_supported` | REQUIRED | Must include `code` |
+| `grant_types_supported` | OPTIONAL; default `authorization_code` and `implicit` | Whether `refresh_token` is supported |
+| `token_endpoint_auth_methods_supported` | OPTIONAL; default `client_secret_basic` | Whether a public client (`none`) is accepted |
+| `jwks_uri` | OPTIONAL | Where the signing keys are; the MCP **server** needs this, the client usually does not |
+| `authorization_response_iss_parameter_supported` | Defined by RFC 9207 | Whether the authorization response carries `iss` (see "Issuer checks") |
+
+## Where to look, and in what order
+
+Given an issuer, the client has to build the metadata URL. Because two formats exist and they disagree for issuers with a path, the MCP specification fixes an exact order. For an issuer **with** a path, such as `https://auth.example.com/tenant1`, a client MUST try:
+
+1. OAuth 2.0 metadata, suffix inserted: `https://auth.example.com/.well-known/oauth-authorization-server/tenant1`
+2. OpenID Connect discovery, suffix inserted: `https://auth.example.com/.well-known/openid-configuration/tenant1`
+3. OpenID Connect discovery, suffix appended: `https://auth.example.com/tenant1/.well-known/openid-configuration`
+
+For an issuer **without** a path, such as `https://login.photodrop.example`, a client MUST try:
+
+1. `https://login.photodrop.example/.well-known/oauth-authorization-server`
+2. `https://login.photodrop.example/.well-known/openid-configuration`
+
+The second form in the first list (OpenID Connect's suffix, but inserted) looks odd. It exists because RFC 8414 section 5 describes a transition period in which servers that used OpenID Connect's suffix should be reachable with RFC 8414's insertion rule too. Trying it costs one request and finds servers configured that way.
+
+As with resource metadata, when the issuer has a path, any trailing slash is removed before inserting (RFC 8414 section 3.1). The first document that returns successfully is the one to validate. Well-behaved clients treat a failed validation (an issuer that does not match, for example) as a reason to stop rather than to try the next URL, because a document that exists but disagrees about who it describes is a warning sign, not a missing file.
+
+## Hands-on: a discovery console
+
+A small console app makes the order, and the checks that follow, concrete. It takes an issuer on the command line, tries each URL in the specification's order, and validates the first document it finds.
+
+```powershell
+dotnet new console -n DiscoveryLab -f net10.0
+cd DiscoveryLab
+```
+
+Replace `Program.cs` with:
+
+```csharp
+using System.Text.Json;
+
+// Usage: dotnet run -- <issuer>
+string issuer = args.Length > 0 ? args[0] : "https://localhost:7300";
+using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+
+foreach (var url in Discovery.CandidateUrls(issuer))
+{
+    Console.WriteLine($"GET {url}");
+    using var response = await http.GetAsync(url);
+    Console.WriteLine($"    {(int)response.StatusCode} {response.StatusCode}");
+    if (!response.IsSuccessStatusCode) continue;
+
+    using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+    var metadata = document.RootElement;
+
+    // RFC 8414 section 3.3 (and OIDC Discovery 4.3): issuer must be identical to the one used to build the URL.
+    string? returnedIssuer = metadata.TryGetProperty("issuer", out var iss) ? iss.GetString() : null;
+    if (returnedIssuer != issuer)
+    {
+        Console.WriteLine($"    issuer mismatch: expected '{issuer}', got '{returnedIssuer}'. Not using this document.");
+        return 1;
+    }
+
+    // MCP: no code_challenge_methods_supported, or no S256 in it, means refuse to proceed.
+    var methods = metadata.TryGetProperty("code_challenge_methods_supported", out var m)
+        ? m.EnumerateArray().Select(x => x.GetString()).ToArray()
+        : [];
+    if (!methods.Contains("S256"))
+    {
+        Console.WriteLine("    no S256 in code_challenge_methods_supported: an MCP client must refuse to proceed.");
+        return 1;
+    }
+
+    Console.WriteLine($"    issuer OK, PKCE S256 OK");
+    Console.WriteLine($"    authorization_endpoint: {metadata.GetProperty("authorization_endpoint")}");
+    Console.WriteLine($"    token_endpoint:         {metadata.GetProperty("token_endpoint")}");
+    Console.WriteLine($"    client ID metadata documents: {(metadata.TryGetProperty("client_id_metadata_document_supported", out var c) && c.ValueKind == JsonValueKind.True ? "yes" : "no")}");
+    Console.WriteLine($"    dynamic registration:         {(metadata.TryGetProperty("registration_endpoint", out var r) ? r.GetString() : "no")}");
+    return 0;
+}
+
+Console.WriteLine("No metadata document found at any well-known URL.");
+return 1;
+
+static class Discovery
+{
+    // The order the MCP specification (2026-07-28) requires.
+    public static IEnumerable<string> CandidateUrls(string issuer)
+    {
+        var uri = new Uri(issuer);
+        string origin = uri.GetLeftPart(UriPartial.Authority);
+        string path = uri.AbsolutePath.TrimEnd('/');      // "" when the issuer has no path
+
+        if (path.Length == 0)
+        {
+            yield return $"{origin}/.well-known/oauth-authorization-server";
+            yield return $"{origin}/.well-known/openid-configuration";
+        }
+        else
+        {
+            yield return $"{origin}/.well-known/oauth-authorization-server{path}";   // RFC 8414: insert
+            yield return $"{origin}/.well-known/openid-configuration{path}";         // OIDC, inserted
+            yield return $"{origin}{path}/.well-known/openid-configuration";         // OIDC, appended
+        }
+    }
+}
+```
+
+The console is a teaching tool. A real client also needs timeouts per request, protection against being pointed at internal addresses (covered below), and caching.
+
+### Run 1: ToyAuth
+
+With ToyAuth from the OAuth topic running, and with the two metadata lines this topic adds in Parts 4 and 5 already in place (`registration_endpoint` and `client_id_metadata_document_supported`):
+
+```text
+> dotnet run -- https://localhost:7300
+GET https://localhost:7300/.well-known/oauth-authorization-server
+    200 OK
+    issuer OK, PKCE S256 OK
+    authorization_endpoint: https://localhost:7300/authorize
+    token_endpoint:         https://localhost:7300/token
+    client ID metadata documents: yes
+    dynamic registration:         https://localhost:7300/register
+```
+
+Before Parts 4 and 5, the last two lines say `no`, which is the correct answer for Part 12's ToyAuth: it knows only pre-registered clients.
+
+### Run 2: a trailing slash
+
+```text
+> dotnet run -- https://localhost:7300/
+GET https://localhost:7300/.well-known/oauth-authorization-server
+    200 OK
+    issuer mismatch: expected 'https://localhost:7300/', got 'https://localhost:7300'. Not using this document.
+```
+
+Same server, same document, one extra character in the configured issuer, and the check fails. That is deliberate: RFC 8414 asks for an **identical** value, not a similar one. When a resource server's metadata and its authorization server disagree about a trailing slash, the fix is to make the strings equal, not to loosen the comparison.
+
+### Run 3: Microsoft Entra, multi-tenant
+
+Microsoft Entra publishes OpenID Connect discovery (not RFC 8414) for issuers with a path. Try the multi-tenant "common" form:
+
+```text
+> dotnet run -- https://login.microsoftonline.com/common/v2.0
+GET https://login.microsoftonline.com/.well-known/oauth-authorization-server/common/v2.0
+    404 NotFound
+GET https://login.microsoftonline.com/.well-known/openid-configuration/common/v2.0
+    404 NotFound
+GET https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration
+    200 OK
+    issuer mismatch: expected 'https://login.microsoftonline.com/common/v2.0', got 'https://login.microsoftonline.com/{tenantid}/v2.0'. Not using this document.
+```
+
+Two lessons. First, the order works: the two inserted forms fail, and the appended OpenID Connect form succeeds, exactly as the specification's list intends. Second, the multi-tenant document returns a **template** issuer, `https://login.microsoftonline.com/{tenantid}/v2.0`, because tokens from it carry each user's own tenant in `iss`. A strict client must reject it. An MCP server backed by Entra therefore names a **specific tenant's** issuer in its resource metadata, never `common`.
+
+### Run 4: Microsoft Entra, one tenant
+
+A tenant-specific issuer (this is the publicly documented tenant that Microsoft personal accounts use; your own tenant id works the same way):
+
+```text
+> dotnet run -- https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0
+GET https://login.microsoftonline.com/.well-known/oauth-authorization-server/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0
+    404 NotFound
+GET https://login.microsoftonline.com/.well-known/openid-configuration/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0
+    404 NotFound
+GET https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0/.well-known/openid-configuration
+    200 OK
+    no S256 in code_challenge_methods_supported: an MCP client must refuse to proceed.
+```
+
+The issuer now matches. But at the time of writing, Entra's discovery document does not include `code_challenge_methods_supported`, even though Entra does support PKCE with `S256` (the Entra documentation for the authorization code flow describes `code_challenge_method=S256`). A client that follows the MCP specification to the letter refuses to continue. This is a real interoperability gap, not a bug in the console, and Part 10 shows how an Entra-backed deployment deals with it.
+
+## Issuer checks
+
+The first check in the console comes from RFC 8414 section 3.3: the `issuer` value returned MUST be **identical** to the issuer identifier used to build the URL, and if it is not, the client MUST NOT use the document. OpenID Connect Discovery section 4.3 has the same rule. The comparison is a plain string comparison: no lowercasing, no trailing-slash forgiveness, no Unicode normalization.
+
+The 2026-07-28 revision repeats this as an MCP rule in its own words, with an example: a document fetched from `https://attacker.example/.well-known/oauth-authorization-server` that claims `"issuer": "https://honest.example"` MUST be rejected. The 2025-11-25 revision relied on the RFCs without restating it; the behaviour required is the same.
+
+### Why so strict
+
+The issuer check is one half of the defence against the **mix-up attack** (OAuth Part 11). In a mix-up, a client that talks to two authorization servers is tricked into sending a code or token meant for one of them to the other. If metadata could claim any issuer, an attacker who controls one server could publish a document that names another server's issuer, and the client would associate the attacker's endpoints with an issuer it trusts.
+
+The other half happens later, in the browser step, and it is the biggest change to these rules in the 2026-07-28 revision.
+
+### The iss parameter in the authorization response (RFC 9207)
+
+The redirect that carries the code back to the client says nothing, by itself, about **which** authorization server sent it. A client that has sign-ins open with two servers, an honest one and one an attacker controls, can be tricked into taking a code from one and redeeming it at the other. RFC 9207, **OAuth 2.0 Authorization Server Issuer Identification**, closes that gap: the authorization server adds an `iss` parameter, holding its issuer identifier, to the redirect, next to `code` and `state`:
+
+```text
+http://127.0.0.1:33418/callback?code=SplxlOBeZQQYbYS6WxSbIA&state=Vq3tS8...&iss=https%3A%2F%2Flogin.photodrop.example
+```
+
+An authorization server that does this advertises it with `authorization_response_iss_parameter_supported: true` in its metadata. The 2026-07-28 revision turns RFC 9207 into MCP rules:
+
+- Authorization servers SHOULD include `iss` in authorization responses, **error responses included**, and if they do, they MUST set the metadata flag. The specification says a future revision is expected to make including `iss` a MUST.
+- Before sending the user to the browser, the client MUST **record** the `issuer` from the authorization server metadata it validated, alongside the PKCE verifier and `state` for that sign-in. The check below is only as good as that recorded value.
+- When the redirect arrives, the client MUST check `iss` **before** it sends the code to any token endpoint, following this table:
+
+| `authorization_response_iss_parameter_supported` | `iss` in the redirect | What the client does |
+| --- | --- | --- |
+| `true` | present | Compare with the recorded issuer; reject on any difference |
+| `true` | absent | Reject the response |
+| `false` or absent | present | Compare with the recorded issuer anyway; reject on any difference |
+| `false` or absent | absent | Proceed; there is nothing to check |
+
+- The comparison is a simple string comparison after URL-decoding the parameter: no case folding of the scheme or host, no dropping a default port, no trailing-slash or percent-encoding normalization.
+- On a mismatch, the client MUST NOT act on or display the `error`, `error_description` or `error_uri` fields of the response, because an attacker may have written them.
+
+The third row deserves a word. RFC 9207 itself only obliges a client to check when the flag is set; MCP goes further and checks any `iss` that is present, so that an authorization server which starts sending `iss` before it updates its metadata is still checked.
+
+<Callout label="Watch out">In 2025-11-25 none of this was an MCP rule: RFC 9207 was not among the standards that revision listed, and a client could ignore `iss` and still conform. A 2026-07-28 client rejects a response whose `iss` differs from the recorded issuer even by a trailing slash, so an authorization server whose `iss` and `issuer` values drift apart breaks sign-in for current clients while older clients carry on.</Callout>
+
+ToyAuth from OAuth Part 12 sends `iss`. The C# SDK's client applies the table above when it handles the browser step through `AuthorizationCallbackHandler`, which hands the SDK the whole response. The older `AuthorizationRedirectDelegate` callback, now marked obsolete, returns only the code, so the SDK cannot see `iss` and skips the check.
+
+The same strictness has to hold all the way along: the issuer in the resource metadata, the `issuer` in the authorization server metadata, `iss` in the redirect, and `iss` in the token. One string, four places.
+
+## The PKCE check
+
+The second check in the console is MCP's own. OAuth 2.1 requires PKCE, but neither OAuth 2.1 nor RFC 7636 gives a client a way to ask "do you support PKCE?". So the MCP specification makes the metadata the answer:
+
+- With **RFC 8414** metadata: if `code_challenge_methods_supported` is absent, the authorization server does not support PKCE (RFC 8414 says exactly that), and the MCP client MUST refuse to proceed.
+- With **OpenID Connect** discovery: OpenID Connect does not define that field at all, but providers commonly include it. MCP clients MUST check for it anyway and MUST refuse to proceed if it is absent.
+- And to close the loop: authorization servers that provide OpenID Connect discovery MUST include `code_challenge_methods_supported` to be MCP-compatible.
+
+The client MUST also use `S256` when technically capable, so it should look for `S256` in the list, not just for the field. Part 6 covers PKCE itself in the MCP setting.
+
+<NoteToSelf>"The server supports PKCE, so the field does not matter." For MCP it does. A spec-following client cannot know about support it cannot see, and it is required to stop. If you run the authorization server, publish the field. If you cannot change the authorization server, that is a deployment problem to solve, not a client to argue with.</NoteToSelf>
+
+## More than one authorization server
+
+`authorization_servers` is an array. A resource server might list several because it is moving from one identity platform to another, because different customers sign in through different providers, or because it accepts tokens from both a production and a partner authorization server.
+
+The MCP specification leaves the choice to the client and points to RFC 9728 section 7.6, which in turn says that secure selection "is out of scope" and application dependent. What the RFC does stress is the risk: if a client uses an **inappropriate** authorization server, an attacker may sit in the middle as a proxy to the genuine one without either side noticing. In practice:
+
+- A client uses an authorization server it already has a relationship with (pre-registered credentials, a cached token) if one is listed.
+- Otherwise it picks by its own policy, often simply the first entry.
+- If both lists are enumerable, RFC 9728 suggests cross-checking: the authorization server's metadata can carry a `protected_resources` array (RFC 9728 section 4), and the resource should appear in it.
+
+Whichever it picks, the 2026-07-28 revision adds a rule about memory: a client MUST keep **separate registration state** (client credentials and tokens) for each authorization server, and MUST NOT assume that credentials valid at one are accepted by another. A `client_id` is only meaningful to the server that issued it, as OAuth's core specification has always said; the new text makes MCP clients key what they store by the authorization server's issuer. Part 4 covers what that means for registered clients.
+
+The C# SDK's client exposes this choice as `ClientOAuthOptions.AuthServerSelector`, a function that receives the list and returns one entry. By default it returns the first. It refuses an answer that is not in the list.
+
+## The client fetches URLs a server chose
+
+Discovery means a client fetches URLs that a server it may not trust handed to it: first the resource metadata, then an authorization server's metadata. RFC 9728 section 7.7 calls out the danger: **server-side request forgery** (SSRF), where an attacker makes a program send requests to addresses of the attacker's choosing, typically internal ones the attacker cannot reach directly.
+
+For a desktop host this matters less: it can reach only what the user's machine can reach. For a client that runs on a server (a hosted AI agent platform, for instance), a malicious MCP server could name `http://169.254.169.254/...` or an internal admin address as its "authorization server" and use the client to probe the internal network. RFC 9728 recommends blocking requests to internal address ranges. Part 5 builds exactly that protection for the opposite direction, where the authorization server fetches URLs a client chose.
+
+## Caching
+
+Metadata changes rarely, and fetching it on every connection costs a round trip or several. Both RFCs say normal HTTP caching applies, so `Cache-Control: max-age=...` from the server should be honoured. A client that caches must still refetch when the resource server signals a change (RFC 9728 section 5.2, Part 2) and when a cached endpoint starts failing.
+
+## Opening the SDK's client
+
+The official C# SDK's client does all of this inside a class called `ClientOAuthProvider`. Reading its discovery code is a good check on the rules above:
+
+- `GetWellKnownAuthorizationServerMetadataUris` yields exactly the two or three URLs above, in the specification's order.
+- For each successful response, it requires `issuer` and compares it to the issuer it asked about with an ordinal, case-sensitive string comparison, citing RFC 8414 section 3.3. A mismatch is treated as a security signal: it stops instead of trying the next URL.
+- It then requires `code_challenge_methods_supported` to contain `S256`. If a document fails only this check, it tries the next well-known URL (an OpenID Connect document may include the field when the RFC 8414 one does not), and fails if none passes.
+- If no document is found at all, it fails, unless the application has opted into the 2025-03-26 legacy behaviour described in Part 1.
+
+## What ToyAuth already publishes
+
+ToyAuth from OAuth Part 12 serves the same document at both `/.well-known/oauth-authorization-server` and `/.well-known/openid-configuration`, with `issuer`, the endpoints, `jwks_uri` and `code_challenge_methods_supported: ["S256"]`. Run 1 above shows the console accepting it. Two lines are still missing for an MCP authorization server that wants to accept clients it has never met: a `registration_endpoint` (Part 4) and `client_id_metadata_document_supported` (Part 5).
+
+## Common questions
+
+**Which metadata format should an authorization server publish?**
+Either satisfies MCP, and serving the same document at both well-known URLs, as ToyAuth does, satisfies every client. If you publish OpenID Connect discovery, include `code_challenge_methods_supported`; MCP requires it.
+
+**Why does the order of URLs matter if the client tries them all anyway?**
+Because the first successful document is the one validated, and a validation failure stops the process. A fixed order means every client finds the same document for the same issuer, so a server owner can predict what clients see.
+
+**The issuer has a trailing slash in one place and not in the other. Does it matter?**
+Yes. The comparison is exact, so `https://login.photodrop.example/` and `https://login.photodrop.example` are different issuers. Pick one form and use it everywhere: resource metadata, authorization server metadata and the `iss` claim.
+
+**Why did Entra's `common` endpoint fail the issuer check?**
+Its discovery document is shared by all tenants and returns a template issuer containing `{tenantid}`. Tokens carry each user's real tenant in `iss`, so no single issuer matches. Use a tenant-specific issuer.
+
+**Entra supports PKCE. Why does the console say it does not?**
+Because the console, like a spec-following MCP client, can only go by the metadata, and Entra's discovery document does not list `code_challenge_methods_supported` at the time of writing. Part 10 covers how deployments on Entra handle this.
+
+**What does a client do with several authorization servers?**
+It chooses one: usually one it already has a relationship with, otherwise by its own policy, often the first. The specification leaves the choice to the client. The C# SDK exposes it as `AuthServerSelector`.
+
+**A sign-in fails only with newer clients, with an issuer mismatch after the browser step. Why?**
+The authorization server sends an `iss` in its redirect that is not exactly the `issuer` in its metadata, perhaps a trailing slash or a different host name behind a proxy. Since 2026-07-28, MCP clients compare the two before using the code; clients built for 2025-11-25 did not have to. Make the two values identical.
+
+**Does the MCP server need the authorization server's metadata too?**
+Yes, for a different reason: to find `jwks_uri` and download the keys that verify token signatures. ASP.NET Core's JWT bearer handler does this from its `Authority` setting, using the OpenID Connect discovery URL.
+
+## Further reading
+
+- [RFC 8414: OAuth 2.0 Authorization Server Metadata](https://datatracker.ietf.org/doc/html/rfc8414), sections 2, 3 and 5
+- [OpenID Connect Discovery 1.0](https://openid.net/specs/openid-connect-discovery-1_0.html)
+- [RFC 9207: OAuth 2.0 Authorization Server Issuer Identification](https://datatracker.ietf.org/doc/html/rfc9207)
+- [RFC 9728: OAuth 2.0 Protected Resource Metadata](https://datatracker.ietf.org/doc/html/rfc9728), sections 4, 7.6 and 7.7
+- [MCP specification 2026-07-28: Authorization server discovery](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/authorization-server-discovery)
+- [MCP specification 2026-07-28: Authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization), "Authorization Response Validation" for the `iss` rules
+- [MCP specification 2026-07-28: Security considerations](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/security-considerations), "Mix-Up Attacks"
+- [OpenID Connect on the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc)
+- [OWASP Server-Side Request Forgery Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)
+- [MCP C# SDK on GitHub](https://github.com/modelcontextprotocol/csharp-sdk), `src/ModelContextProtocol.Core/Authentication/ClientOAuthProvider.cs`

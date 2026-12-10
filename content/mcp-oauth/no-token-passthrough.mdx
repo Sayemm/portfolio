@@ -1,0 +1,228 @@
+---
+title: "No token passthrough: why the MCP server must not forward the token it received"
+date: 2026-12-10
+status: written
+minutes: 14
+order: 8
+lead: "PhotoDrop.Mcp gets its data from PhotoDrop.Api, and the obvious shortcut is to forward the caller's token. The MCP specification forbids exactly that. This part writes the shortcut, watches it fail, shows the 'fix' that makes it dangerous, explains the confused deputy problem behind the rule, walks through what breaks in rate limits, logs and audit, and sets up the alternatives that the next part builds."
+---
+
+So far PhotoDrop.Mcp has answered every tool call from its own in-memory data. A real MCP server rarely works that way. PhotoDrop already has a REST API, `https://api.photodrop.example` (in the lab, `https://localhost:7200`), with the albums, the photos, the business rules and the database behind them. The sensible design is for PhotoDrop.Mcp to be a thin layer: translate a tool call into an API call, and translate the answer back.
+
+That raises a question every MCP server behind an API must answer: **when PhotoDrop.Mcp calls PhotoDrop.Api on Asha's behalf, what credential does it send?**
+
+The token Asha's AI host sent is right there, in the `Authorization` header of the incoming request. Forwarding it is one line. This part is about why that line is forbidden.
+
+## The shortcut, written out
+
+Here is the tool as many first drafts write it. It copies the incoming bearer token onto the outgoing request:
+
+```csharp
+// Deliberately wrong, for the demonstration: forwards the MCP token unchanged.
+[McpServerTool(Name = "list_albums_passthrough", ReadOnly = true)]
+[Description("Demo only: forwards the incoming token to the API (forbidden pattern).")]
+public async Task<string> ListAlbumsPassthrough(CancellationToken ct)
+{
+    var incoming = accessor.HttpContext!.Request.Headers.Authorization.ToString()["Bearer ".Length..];
+
+    var client = httpClientFactory.CreateClient();
+    client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", incoming);
+
+    var response = await client.GetAsync("https://localhost:7200/albums", ct);
+    return $"{(int)response.StatusCode} {response.Headers.WwwAuthenticate}";
+}
+```
+
+PhotoDrop.Api is protected the same way as PhotoDrop.Mcp, with JWT bearer authentication and an audience check, its own canonical URI this time:
+
+```csharp
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        options.Authority = "https://localhost:7300";
+        options.MapInboundClaims = false;
+        options.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidIssuer = "https://localhost:7300",
+            ValidAudience = "https://localhost:7200",   // only tokens minted for this API
+            ValidTypes = ["at+jwt"],
+        };
+    });
+```
+
+With ToyAuth, PhotoDrop.Mcp and PhotoDrop.Api all running, Asha's host calls the tool with her perfectly valid MCP token:
+
+```powershell
+$readToken = Get-ToyAuthToken 'albums.read' $mcpResource
+Invoke-Tool $readToken 'list_albums_passthrough'
+```
+
+```text
+event: message
+data: {"result":{"content":[{"type":"text","text":"401 Bearer error="invalid_token", error_description="The audience '(null)' is invalid""}],"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"PhotoDrop.Mcp","version":"1.0.0.0"}}},"id":1,"jsonrpc":"2.0"}
+```
+
+The API said no. The token's `aud` is `https://localhost:7400/mcp`, and the API only accepts `https://localhost:7200`. (Ignore the "(null)": the error description does not echo the real value. [JWT Part 12](/notes/jwt/debugging-a-401) shows how to get the full story from the handler's events and logs.) Everything Part 6 built is working as designed: the token was bound to one server and is refused at another.
+
+## The "fix" that makes it dangerous
+
+Faced with that 401, there are two tempting ways to make the shortcut work:
+
+1. On PhotoDrop.Api, add the MCP server to the accepted audiences: `ValidAudiences = ["https://localhost:7200", "https://localhost:7400/mcp"]`.
+2. Or ask ToyAuth for tokens whose `aud` is an array containing both.
+
+Either way, the tool now returns Asha's albums, and the demo works. It is also exactly the setup the MCP specification forbids, and the rest of this part explains why. The short version: a token is a statement from the authorization server to **one** recipient. Once several services accept the same token, any of them, or anyone who steals the token from any of them, can use it at all of them.
+
+## What the specification says
+
+The MCP authorization specification (revision 2026-07-28, the current one, with the same rules as 2025-11-25 here) is unambiguous. In "Token Handling", on its main page:
+
+- MCP servers **MUST** only accept tokens that are valid for use with their own resources.
+- MCP servers **MUST NOT** accept or transit any other tokens.
+
+And in "Access Token Privilege Restriction", on its Security Considerations page:
+
+- If the MCP server makes requests to upstream APIs, it may act as an OAuth client to them. The access token used at the upstream API is a separate token, issued by the upstream authorization server.
+- The MCP server **MUST NOT** pass through the token it received from the MCP client.
+
+The MCP security best practices define the anti-pattern by name: "Token passthrough" is when an MCP server accepts tokens from an MCP client without validating that they were properly issued to the MCP server, and passes them through to the downstream API. They state that it is "explicitly forbidden in the authorization specification", and give the mitigation in one line: MCP servers **MUST NOT** accept any tokens that were not explicitly issued for the MCP server.
+
+Note the two halves. One is about **accepting**: the MCP server must reject tokens whose audience is not itself (Part 6). The other is about **forwarding**: even a token correctly issued to the MCP server must not be sent onwards. The shortcut above violates the second; the "fix" makes PhotoDrop.Api violate the first.
+
+## The confused deputy problem
+
+The name for what goes wrong comes from a classic paper in computer security. A **deputy** is a program that holds some authority and acts on requests from others. A **confused deputy** is one that is tricked into using its authority on behalf of someone who should not have it. The textbook example is a compiler that has permission to write to a billing file; a user asks it to write its output "to" that file, and the compiler, using its own permission rather than the user's, overwrites the bill.
+
+In token terms, a resource server is a deputy: it holds the data and acts on requests that carry tokens. The specification describes two ways an MCP server becomes confused:
+
+| Dimension | What happens | Specification's description |
+| --- | --- | --- |
+| **Audience validation failure** | The MCP server does not check that the token was meant for it, so it accepts tokens issued for other services | "This breaks a fundamental OAuth security boundary, allowing attackers to reuse legitimate tokens across different services than intended" |
+| **Token passthrough** | The MCP server forwards the unmodified token downstream | "The downstream API may incorrectly trust the token as if it came from the MCP server or assume the token was validated by the upstream API" |
+
+Microsoft's own token documentation uses the same words. Its page on access tokens says web APIs "must only accept tokens containing one of their AppId URIs as the `aud` claim", and that "validating and accepting tokens meant for another resource is an example of the confused deputy problem".
+
+<NoteToSelf>The MCP documents use "confused deputy" for a second, different attack as well: an MCP server that acts as an OAuth proxy to a third-party authorization server, uses one static client ID there, and lets clients register dynamically, can be tricked into skipping the user's consent. Dynamic registration is deprecated as of 2026-07-28, but the best practices note that the attack still applies to proxy servers that support it. That one is about consent, not audiences, and Part 11 covers its required protections. The idea is the same: a party with authority being steered into using it for someone else.</NoteToSelf>
+
+## Three ways it goes wrong for PhotoDrop
+
+Suppose PhotoDrop.Api has been "fixed" to accept both audiences, and PhotoDrop.Mcp forwards tokens. Three concrete failures follow.
+
+### 1. A token for the assistant works directly at the API
+
+Asha's host holds a token meant for PhotoDrop.Mcp. Because the API now accepts that audience, the host (or malware on Asha's laptop that steals the token from the host's storage) can skip the MCP server entirely and call `https://api.photodrop.example` directly. Everything PhotoDrop.Mcp enforces is bypassed:
+
+- the tool-level scope checks from Part 7 (the API may expose operations no tool offers);
+- the per-account rules and limits built into the tools in MCP Parts 10 and 11;
+- the MCP server's own rate limits and audit log.
+
+The specification calls this **security control circumvention**: controls that "depend on the token audience or other credential constraints" are bypassed when clients "obtain and use tokens directly with the downstream APIs".
+
+### 2. The MCP server becomes a proxy for stolen tokens
+
+Now turn it round. PrintShop holds tokens for PhotoDrop.Api, for thousands of users. If PhotoDrop.Mcp skipped its own audience check and forwarded whatever arrived, someone who stole a batch of PrintShop's tokens could replay them through PhotoDrop.Mcp, which would dutifully pass each one to the API. The best practices name this directly: if the MCP server passes tokens without validating their claims, "a malicious actor in possession of a stolen token can use the server as a proxy for data exfiltration".
+
+### 3. One stolen token, many doors
+
+The more services accept the same token, the worse a single leak is. The best practices put it as a trust boundary issue: "if the token is accepted by multiple services without proper validation, an attacker compromising one service can use the token to access other connected services". Tokens get logged by accident, captured in crash dumps, cached in places they should not be. Binding each token to one audience means a token leaked from the MCP server's logs is worthless at the API.
+
+## What breaks in rate limits, logs and audit
+
+Even with no attacker at all, passthrough quietly damages the operational side. Compare what PhotoDrop.Api sees in the two designs for the same tool call by Asha's assistant:
+
+| What the API sees | Token passed through | A new token for the API (Part 9) |
+| --- | --- | --- |
+| Audience | `https://localhost:7400/mcp` (someone else's) | `https://localhost:7200` (its own) |
+| `sub` | `user-1042` | `user-1042` |
+| `client_id` | `ai-host`: the AI host, a party the API has never dealt with | `photodrop-mcp`: the service actually calling it |
+| Who is acting | Unknown | Recorded in the token: `photodrop-mcp`, acting for `user-1042` |
+| Per-client rate limit | Applied to the AI host, mixed with any direct calls the host makes | Applied to the MCP server, a known and tunable client |
+| API log line | "Asha, via the AI host" (not true: the host never called the API) | "Asha, via PhotoDrop.Mcp" |
+
+The specification's risk list covers exactly these: **accountability and audit trail issues** ("the downstream Resource Server's logs may show requests that appear to come from a different source with a different identity, rather than the MCP server that is actually forwarding the tokens"), and the MCP server itself being "unable to identify or distinguish between MCP Clients when clients are calling with an upstream-issued access token which may be opaque to the MCP Server". When something goes wrong, an investigation needs to know which hop did what. Passthrough erases one hop from every record.
+
+The last risk on the list is about the future. An MCP server that starts as a "pure proxy" may later need its own controls, and "starting with proper token audience separation makes it easier to evolve the security model". Retrofitting audience separation after every downstream API has been taught to accept the MCP server's tokens is much harder than never doing it.
+
+## Audience as the defence
+
+The rule that makes all of this go away is simple: **every hop accepts only tokens addressed to itself, and every hop that calls onwards gets a new token addressed to the next hop.**
+
+<Diagram title="Each hop has its own token">
+  <DiagramRow>
+    <DiagramNode title="AI host" sub="client" items="token A: aud = MCP server" />
+    <DiagramArrow label="token A" />
+    <DiagramNode title="PhotoDrop.Mcp" sub="checks aud = itself" items="gets token B for the API" />
+    <DiagramArrow label="token B" />
+    <DiagramNode title="PhotoDrop.Api" sub="checks aud = itself" items="never sees token A" />
+  </DiagramRow>
+</Diagram>
+
+Token A never leaves the first hop. Token B is minted for the second hop and nothing else. A leak of either is contained to one service, each service's logs name its real caller, and each service's controls apply to every request it handles.
+
+Microsoft's guidance for its own platform says the same thing. The documentation for the on-behalf-of flow (Part 9) carries a warning: do not send access tokens that were issued to the middle tier "to anywhere except the intended audience for the token", and an application that receives a token meant for a different app "should instead reject the token". The Azure App Service documentation for MCP server authorization is just as direct: the token used for MCP server authorization "is meant to represent access to your MCP server, and not to a downstream resource", pass-through scenarios "create security vulnerabilities", and a server needing a downstream resource should "obtain a new token through the on-behalf-of flow or another mechanism for explicit delegation".
+
+## Checking a server for passthrough
+
+Passthrough rarely looks as obvious as the demo tool. It hides in helpers and infrastructure. When reviewing an MCP server, look for:
+
+| Where | What to look for |
+| --- | --- |
+| Tool code | Reading `Request.Headers.Authorization` and putting it on an outgoing request |
+| HTTP client setup | A `DelegatingHandler` that copies the incoming `Authorization` header to every outgoing call "for convenience" |
+| Reverse proxies | A proxy route (for example, YARP) in front of a downstream API that forwards headers unchanged |
+| Downstream APIs | `ValidAudiences` lists containing the MCP server's URI, `ValidateAudience = false`, or tokens requested with several audiences |
+| Configuration | Comments like "temporarily accept both audiences" |
+
+And two tests worth automating, both of which the lab already runs:
+
+1. **Inbound:** present the MCP server with a valid token issued for another resource. It must answer 401. (Part 6 showed PhotoDrop.Mcp doing so.)
+2. **Outbound:** call a tool that reaches the API and check, at the API, that the token it received has the API's audience and names the MCP server as the caller. PhotoDrop.Api logs exactly that, as Part 9 shows.
+
+<Callout label="Watch out">Never log tokens to check this. Log claims instead (`aud`, `sub`, `client_id`, the `jti` identifier), or a hash of the token. A token in a log file is a credential in a log file, and the MCP specification lists "tokens cached or logged on the server" as a theft risk.</Callout>
+
+## The alternatives
+
+If the MCP server may not forward the token, it needs some other credential for the downstream call. There are three general patterns, and they differ in what the downstream API can know and verify about the user.
+
+| Pattern | How the MCP server calls the API | What the API can verify | Trade-off |
+| --- | --- | --- | --- |
+| **Token exchange (delegation)** | Sends the incoming token to the authorization server and receives a new token for the API, naming the user and the MCP server as the actor | The user, the acting service, the scopes, all signed by the authorization server | Needs an authorization server that supports an exchange (RFC 8693, or a provider's equivalent such as Entra's on-behalf-of flow); one extra call, easily cached |
+| **The server's own identity** | Authenticates as itself (client credentials) and passes the user's identity as data, for example a header | Only that the caller is the MCP server. The user is an assertion the API must trust the MCP server for | Simple, but the API cannot check the user independently; the MCP server must be trusted to have authenticated and authorized correctly, and the design must never let a machine act as a person ([Customer identity Part 13](/notes/customer-identity/machine-callers)) |
+| **No separate API hop** | The MCP server reads the data store directly, with the same per-account rules the API would apply | Not applicable: there is only one resource | Removes the problem, at the cost of duplicating business rules the API already owns |
+
+The first pattern keeps the user's identity cryptographically intact all the way down, which is why the specification mentions the MCP server acting "as an OAuth client" with "a separate token, issued by the upstream authorization server". It is the subject of the next part: RFC 8693 token exchange added to ToyAuth, and Microsoft Entra's on-behalf-of flow as the same idea in a real product.
+
+## Common questions
+
+**The MCP server and the API belong to the same company. Is passthrough still forbidden?**
+Yes. The rule is about tokens and audiences, not ownership. Two services of the same company are still two resource servers with different controls, logs and risks, and a token accepted by both can be replayed between them.
+
+**What if the API validates the forwarded token properly anyway?**
+Then it rejects it, as the demo showed, because the audience is wrong. The only way passthrough "works" is by weakening the API's audience check, which is the problem.
+
+**Is forwarding the token to the authorization server for an exchange also passthrough?**
+No. Sending the token to the authorization server that issued it, as the subject of a token exchange, is a defined part of OAuth (RFC 8693). The token goes back to its issuer, not on to another resource, and what comes back is a new token for the API.
+
+**Can PhotoDrop.Mcp just ask for a token with both audiences from the start?**
+That is the same problem in a different place: one token valid at two services. Resource indicators (Part 6) exist so each token names one resource. The MCP specification requires the client to name the MCP server, and only the MCP server.
+
+**Why does the passthrough demo say the audience is "(null)"?**
+The short error description in the `WWW-Authenticate` header does not echo the rejected value, so it prints a placeholder. The real `aud` value was `https://localhost:7400/mcp`. JWT Part 12 shows how to read the full reason from the JWT bearer events and the IdentityModel logs in development.
+
+**Does an API gateway in front of the MCP server change any of this?**
+No. A gateway that validates the token and then forwards it to the MCP server is fine if the token's audience is the MCP server, since the gateway is in front of the resource the token is for. A gateway or MCP server that forwards the token on to a different API is passthrough. MCP Part 12 discusses gateways.
+
+**Is the server's own identity pattern wrong?**
+Not wrong, but weaker: the downstream API learns about the user only from the MCP server's word. It can be appropriate when the API fully trusts the MCP server and the MCP server enforces every user-level rule. It must never become a way for a machine to act as an arbitrary person.
+
+## Further reading
+
+- [MCP specification 2026-07-28: Authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization): Token Handling
+- [MCP specification 2026-07-28: Authorization Security Considerations](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/security-considerations): Token Audience Binding and Validation, Access Token Privilege Restriction
+- [MCP Security Best Practices (2026-07-28)](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices): Token Passthrough, Confused Deputy Problem
+- [Confused deputy problem (Wikipedia)](https://en.wikipedia.org/wiki/Confused_deputy_problem)
+- [Access tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens): audience validation and the confused deputy
+- [Microsoft identity platform and OAuth 2.0 On-Behalf-Of flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-on-behalf-of-flow): the warning about sending middle-tier tokens onwards
+- [Configure MCP server authorization in Azure App Service](https://learn.microsoft.com/en-us/azure/app-service/configure-authentication-mcp): the caution against pass-through
+- [RFC 8707: Resource Indicators for OAuth 2.0](https://datatracker.ietf.org/doc/html/rfc8707)
+- [RFC 9068: JWT Profile for OAuth 2.0 Access Tokens](https://datatracker.ietf.org/doc/html/rfc9068)

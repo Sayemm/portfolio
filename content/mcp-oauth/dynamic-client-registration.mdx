@@ -1,0 +1,586 @@
+---
+title: "Dynamic client registration: letting unknown clients introduce themselves"
+date: 2026-12-10
+status: written
+minutes: 23
+order: 4
+lead: "An authorization server only issues codes to clients it knows, and an MCP server meets AI hosts nobody registered in advance. RFC 7591 lets a client register itself with one POST. MCP's 2026-07-28 revision deprecates it in favour of client ID metadata documents, but it remains in wide use. This part covers why MCP needed it, what deprecated means, the request, response and errors field by field, a /register endpoint added to ToyAuth and exercised from PowerShell, the real risks of open registration and the controls for each, the rules 2026-07-28 added for clients that still use it, and when to switch it off."
+---
+
+Every OAuth flow in the OAuth topic began with an assumption that was easy to miss: the client was already **registered**. PrintShop's developers had visited PhotoDrop's developer portal, entered PrintShop's name and redirect URI, and received a `client_id` (and, as a confidential client, a secret). ToyAuth from OAuth Part 12 keeps such clients in its in-memory `Clients` dictionary. When a request arrives with a `client_id` that is not in that dictionary, the authorization server shows an error page, and nothing else happens.
+
+That assumption breaks for MCP. This part covers the oldest answer to the problem, **dynamic client registration**, now deprecated in MCP, and Part 5 the newer one that replaces it.
+
+## The problem: clients nobody registered
+
+Think about who connects to PhotoDrop's MCP server. Asha uses one AI assistant on her laptop; Ben uses a different one in his browser; a developer tries a command-line agent released last week. None of their vendors has ever talked to PhotoDrop. And PhotoDrop is one of thousands of MCP servers those hosts might connect to.
+
+Pre-registration means every host vendor registering with every authorization server, or every user registering their own host by hand. With N hosts and M authorization servers, that is N times M manual registrations, and it has to happen before the first connection. It does not scale, and it defeats the point of a protocol whose promise is "give the host a URL and it works".
+
+RFC 7591, **OAuth 2.0 Dynamic Client Registration Protocol**, published in 2015, removes the manual step: the client sends its own registration details to a **registration endpoint** and receives a `client_id` in the response, with no human involved.
+
+## Where MCP stands today
+
+The MCP specification's position on dynamic registration has moved in every revision:
+
+| Revision | Dynamic client registration |
+| --- | --- |
+| 2025-03-26 | Clients and authorization servers SHOULD support it |
+| 2025-06-18 | SHOULD support it |
+| 2025-11-25 | **MAY** support it, "for backwards compatibility with earlier versions of the MCP authorization spec" |
+| 2026-07-28 | Still MAY, but formally **Deprecated** in favour of client ID metadata documents |
+
+**Deprecated** has a precise meaning in MCP. Since the 2026-07-28 revision, the project follows a feature lifecycle policy with three states: Active, Deprecated and Removed. A deprecated feature stays in the specification and keeps working, but new implementations should not adopt it, and it is listed in the specification's registry of deprecated features. It must stay for at least twelve months after the revision that deprecated it before it becomes eligible for removal. For dynamic registration, the specification gives the reason it is kept at all: backwards compatibility with authorization servers that do not support client ID metadata documents.
+
+<Callout label="Why it matters">Deprecated does not mean broken or forbidden. A 2026-07-28 client may still register dynamically, and many will, because plenty of authorization servers offer a `registration_endpoint` and no metadata document support. What changes is the advice for anything new: an authorization server built today should support metadata documents first, and a client should only fall back to registration when it has no better choice.</Callout>
+
+The specification lists three ways for a client to obtain a client identity, and the order a client supporting all of them SHOULD follow. The order is the same in 2025-11-25 and 2026-07-28:
+
+1. Use **pre-registered** client information for this authorization server, if the client has it.
+2. Use a **client ID metadata document**, if the authorization server's metadata says `client_id_metadata_document_supported` (Part 5).
+3. Use **dynamic client registration** as a fallback, if the metadata has a `registration_endpoint`.
+4. Otherwise, prompt the user to enter client information.
+
+So dynamic registration is the third choice, and on its way out. It is still worth understanding fully: many authorization servers and clients built for earlier revisions use it and will for years, and the risks it raises (strangers creating clients on your server) shaped the design of its replacement.
+
+## The request
+
+Registration is one HTTPS `POST` with a JSON body to the `registration_endpoint` from the authorization server metadata (Part 3). RFC 7591 calls the body's fields **client metadata**. An AI assistant registering with PhotoDrop's sign-in server might send:
+
+```http
+POST /register HTTP/1.1
+Host: login.photodrop.example
+Content-Type: application/json
+
+{
+  "client_name": "Example AI Assistant",
+  "redirect_uris": ["http://127.0.0.1:33418/callback"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none",
+  "application_type": "native",
+  "scope": "albums.read photos.read"
+}
+```
+
+The fields RFC 7591 section 2 defines, with their defaults:
+
+| Field | Meaning | Default if omitted |
+| --- | --- | --- |
+| `redirect_uris` | Where codes may be sent; required in practice for the code flow | none |
+| `token_endpoint_auth_method` | How the client will authenticate at the token endpoint: `none` (a public client), `client_secret_basic`, `client_secret_post`, or a registered extension such as `private_key_jwt` | **`client_secret_basic`** |
+| `grant_types` | Grants it will use, such as `authorization_code`, `refresh_token` | `authorization_code` |
+| `response_types` | Response types at the authorization endpoint | `code` |
+| `client_name` | Name to show the user; RECOMMENDED | the server MAY show the raw `client_id` |
+| `client_uri` | The client's home page | none |
+| `logo_uri` | A logo to show the user | none |
+| `scope` | Scopes it may request | the server MAY assign a default set |
+| `contacts` | Email addresses of the people responsible | none |
+| `tos_uri`, `policy_uri` | Terms of service, privacy policy | none |
+| `jwks_uri`, `jwks` | Public keys, for `private_key_jwt` client authentication | none |
+| `software_id`, `software_version` | A stable identifier for the client software across all its installs, and its version | none |
+| `software_statement` | A signed JWT vouching for these values (see below) | none |
+
+Two rules about this list matter for every implementation:
+
+- **Unknown fields are ignored.** RFC 7591 says the server MUST ignore client metadata it does not understand. Clients often send extra fields. The request above includes one: `application_type`, a field from OpenID Connect's registration specification, which MCP clients now MUST send (see "Two rules added in 2026-07-28" below). An authorization server that does not speak OpenID Connect, such as ToyAuth, simply ignores it.
+- **The default auth method is not "public".** A client that leaves out `token_endpoint_auth_method` is asking to be a confidential client with a secret sent in the HTTP Basic header. A desktop or command-line host that cannot keep a secret should send `"token_endpoint_auth_method": "none"` explicitly.
+
+<NoteToSelf>"Registering gives the client a secret, so the client is now trusted." A secret from an open registration endpoint proves only that the same program that registered is calling again. Anyone can register, so anyone can have a secret. For an installed app the secret also sits on every user's disk. Identity comes from somewhere else: the user's consent, PKCE binding the code to the client instance, and for metadata documents in Part 5, the domain that publishes the document.</NoteToSelf>
+
+## The response
+
+On success the server answers **`201 Created`** with the registered client:
+
+```http
+HTTP/1.1 201 Created
+Content-Type: application/json
+
+{
+  "client_id": "dyn_vQ9n2s0lXrFkPz7eJw3c1A",
+  "client_id_issued_at": 1796929216,
+  "client_name": "Example AI Assistant",
+  "redirect_uris": ["http://127.0.0.1:33418/callback"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none",
+  "scope": "albums.read photos.read"
+}
+```
+
+| Field | Rule |
+| --- | --- |
+| `client_id` | REQUIRED. SHOULD NOT be valid for any other registered client |
+| `client_secret` | OPTIONAL; issued to confidential clients. MUST be unique per `client_id` |
+| `client_id_issued_at` | OPTIONAL; seconds since 1970-01-01 UTC |
+| `client_secret_expires_at` | REQUIRED if a secret is issued; seconds since 1970, or `0` for "never expires" |
+| Everything else | The server MUST return **all** registered metadata, including values it changed or added |
+
+That last rule is subtle and useful. RFC 7591 lets the authorization server **reject or replace** any requested value with one it finds suitable. A client asking for a scope the server does not offer may get a narrower `scope` back; a `logo_uri` may silently disappear. The response is the record of what was actually registered, so a careful client reads it rather than assuming its request was accepted.
+
+Notice also what the client did **not** get to choose: the `client_id` itself. RFC 7591 forbids clients from creating their own identifiers, partly for privacy: a client-chosen id could be used to track one installation across colluding authorization servers.
+
+## Errors
+
+A failed registration returns **`400 Bad Request`** with a JSON body containing `error` and optionally `error_description`:
+
+| `error` | Meaning |
+| --- | --- |
+| `invalid_redirect_uri` | One or more redirect URIs are not acceptable |
+| `invalid_client_metadata` | Some other metadata value is invalid or not allowed |
+| `invalid_software_statement` | The software statement is malformed or its signature fails |
+| `unapproved_software_statement` | The software statement is valid but not trusted by this server |
+
+```json
+{
+  "error": "invalid_redirect_uri",
+  "error_description": "Not an HTTPS or loopback URI: http://evil.example/cb"
+}
+```
+
+## Open and protected registration
+
+RFC 7591 allows two modes, and the difference is just whether the registration request needs a credential of its own:
+
+| Mode | How it works | Fits |
+| --- | --- | --- |
+| **Open** | Anyone may `POST` to the endpoint | Public ecosystems where clients cannot be known in advance: the original MCP case |
+| **Protected** | The request needs an **initial access token** in the `Authorization` header, obtained out of band (from a developer portal, say) | Organisations that want self-service registration only for approved developers |
+
+A third mechanism adds trust without closing registration: a **software statement**, a JWT signed by a party the authorization server trusts (often the software's publisher), carrying values such as `software_id`, `client_name` and `redirect_uris`. If the server trusts the signer, values in the statement take precedence over the plain JSON. RFC 7591 is careful to add that a statement is still not enough on its own to identify a piece of software, and that the server must look at the whole request.
+
+For the open MCP case, protected registration defeats the purpose (a host cannot obtain an initial access token from a server it has never heard of). That is the core tension: the openness that makes dynamic registration useful is exactly what makes it risky. The C# SDK's client supports both: `DynamicClientRegistrationOptions.InitialAccessToken` sends one when configured.
+
+RFC 7592, a companion experimental RFC, adds a management API (read, update, delete a registration with a registration access token). It is rarely implemented and MCP does not mention it.
+
+## Adding /register to ToyAuth
+
+ToyAuth from OAuth Part 12 stores clients in `Clients.All`, a `ConcurrentDictionary<string, Client>` keyed by `client_id`, where each `Client` record holds the id, a display name, the redirect URIs, whether it is public, the secret's SHA-256 hash and the allowed scopes. The registration endpoint adds entries to that same dictionary at runtime, so `/authorize` and `/token` work with dynamic clients without any change to their lookup code. (A concurrent dictionary matters now: registrations arrive on many threads at once, while `/authorize` reads from it.)
+
+Three new pieces: a shared rule for redirect URIs, the endpoint itself, and a cleanup service. Then four lines of wiring.
+
+### RedirectUriRules.cs
+
+The MCP specification says all redirect URIs MUST be either `localhost` or HTTPS. Part 5 reuses this rule for metadata documents.
+
+```csharp
+using System.Net;
+
+namespace ToyAuth;
+
+public static class RedirectUriRules
+{
+    // MCP: every redirect URI is either localhost or HTTPS. No fragments, ever.
+    public static bool IsAcceptable(string value)
+    {
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Fragment.Length > 0)
+        {
+            return false;
+        }
+
+        if (uri.Scheme == Uri.UriSchemeHttps)
+        {
+            return true;
+        }
+
+        return uri.Scheme == Uri.UriSchemeHttp && IsLoopbackHost(uri.Host);
+    }
+
+    public static bool IsLoopbackHost(string host) =>
+        host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+        (IPAddress.TryParse(host.Trim('[', ']'), out var ip) && IPAddress.IsLoopback(ip));
+}
+```
+
+`IPAddress.IsLoopback` accepts the whole `127.0.0.0/8` range and IPv6 `::1`; IPv6 hosts arrive in square brackets inside a URI, hence the `Trim`.
+
+### Registration.cs
+
+```csharp
+using System.Buffers.Text;
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Serialization;
+
+namespace ToyAuth;
+
+// What RFC 7591 lets a client send. Unknown fields are ignored by System.Text.Json, as the RFC requires.
+public sealed record RegistrationRequest(
+    [property: JsonPropertyName("redirect_uris")] string[]? RedirectUris,
+    [property: JsonPropertyName("token_endpoint_auth_method")] string? TokenEndpointAuthMethod,
+    [property: JsonPropertyName("grant_types")] string[]? GrantTypes,
+    [property: JsonPropertyName("response_types")] string[]? ResponseTypes,
+    [property: JsonPropertyName("client_name")] string? ClientName,
+    [property: JsonPropertyName("client_uri")] string? ClientUri,
+    [property: JsonPropertyName("logo_uri")] string? LogoUri,
+    [property: JsonPropertyName("scope")] string? Scope);
+
+// Bookkeeping for dynamically registered clients, kept beside Part 12's Clients.All.
+public sealed class DynamicRegistration
+{
+    public required DateTimeOffset RegisteredAt { get; init; }
+    public DateTimeOffset? LastUsedAt { get; set; }
+}
+
+public static class DynamicRegistrations
+{
+    public static readonly ConcurrentDictionary<string, DynamicRegistration> All = new();
+
+    public static void MarkUsed(string clientId)
+    {
+        if (All.TryGetValue(clientId, out var registration))
+        {
+            registration.LastUsedAt = DateTimeOffset.UtcNow;
+        }
+    }
+}
+
+public static class RegistrationEndpoint
+{
+    const int MaxDynamicClients = 500;
+    static readonly string[] SupportedScopes = ["albums.read", "albums.write", "photos.read", "photos.write", "offline_access"];
+    static readonly string[] AllowedGrantTypes = ["authorization_code", "refresh_token"];
+    static readonly string[] AllowedAuthMethods = ["none", "client_secret_basic", "client_secret_post"];
+
+    public static IResult Handle(RegistrationRequest request, ILogger<RegistrationRequest> log)
+    {
+        // 1. Redirect URIs: required for the authorization code flow, and each must be safe.
+        if (request.RedirectUris is not { Length: > 0 } redirectUris)
+            return Error("invalid_redirect_uri", "At least one redirect URI is required.");
+
+        if (redirectUris.FirstOrDefault(uri => !RedirectUriRules.IsAcceptable(uri)) is { } badUri)
+            return Error("invalid_redirect_uri", $"Not an HTTPS or loopback URI: {badUri}");
+
+        // 2. Fill in the RFC 7591 defaults, then check what ToyAuth is willing to register.
+        string[] grantTypes = request.GrantTypes ?? ["authorization_code"];
+        string[] responseTypes = request.ResponseTypes ?? ["code"];
+        string authMethod = request.TokenEndpointAuthMethod ?? "client_secret_basic";
+
+        if (grantTypes.Except(AllowedGrantTypes).Any())
+            return Error("invalid_client_metadata", "Only authorization_code and refresh_token can be registered.");
+
+        if (!responseTypes.SequenceEqual(["code"]))
+            return Error("invalid_client_metadata", "Only the code response type is supported.");
+
+        if (!AllowedAuthMethods.Contains(authMethod))
+            return Error("invalid_client_metadata", $"Unsupported token_endpoint_auth_method: {authMethod}");
+
+        // 3. Scope: keep only scopes ToyAuth knows; none requested means the default set.
+        string[] scopes = request.Scope is null
+            ? SupportedScopes
+            : request.Scope.Split(' ', StringSplitOptions.RemoveEmptyEntries).Intersect(SupportedScopes).ToArray();
+
+        // 4. Self-asserted display data: trim the name; logo_uri and client_uri are not kept.
+        string name = (request.ClientName ?? "").Trim();
+        if (name.Length > 60) name = name[..60];
+        if (name.Length == 0) name = "Unnamed application";
+
+        // 5. A ceiling, so a flood of registrations cannot fill memory.
+        if (DynamicRegistrations.All.Count >= MaxDynamicClients)
+            return Results.Json(new { error = "temporarily_unavailable" },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+
+        // 6. Issue the identifier, and a secret only for confidential clients. Store the secret's hash.
+        string clientId = "dyn_" + Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(16));
+        bool isPublic = authMethod == "none";
+        string? secret = isPublic ? null : Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
+        var now = DateTimeOffset.UtcNow;
+
+        Clients.All[clientId] = new Client(clientId, name, redirectUris, isPublic,
+            secret is null ? null : Secrets.Hash(secret), scopes);
+        DynamicRegistrations.All[clientId] = new DynamicRegistration { RegisteredAt = now };
+        log.LogInformation("Registered {ClientId} ({Name}) for {RedirectUris}", clientId, name, redirectUris);
+
+        // 7. 201 Created, echoing what was actually registered (which may differ from the request).
+        var response = new Dictionary<string, object>
+        {
+            ["client_id"] = clientId,
+            ["client_id_issued_at"] = now.ToUnixTimeSeconds(),
+            ["client_name"] = name,
+            ["redirect_uris"] = redirectUris,
+            ["grant_types"] = grantTypes,
+            ["response_types"] = responseTypes,
+            ["token_endpoint_auth_method"] = authMethod,
+            ["scope"] = string.Join(' ', scopes),
+        };
+        if (secret is not null)
+        {
+            response["client_secret"] = secret;
+            response["client_secret_expires_at"] = 0;     // 0 means "never expires"
+        }
+        return Results.Json(response, statusCode: StatusCodes.Status201Created);
+    }
+
+    static IResult Error(string code, string description) =>
+        Results.Json(new { error = code, error_description = description },
+            statusCode: StatusCodes.Status400BadRequest);
+}
+```
+
+Step by step:
+
+1. **Redirect URIs.** RFC 7591 section 5 says servers MUST require redirect URIs for redirect-based grants, and limits them to HTTPS sites, localhost HTTP, or app-specific schemes. MCP is stricter (localhost or HTTPS only), and ToyAuth follows MCP.
+2. **Defaults, then policy.** The RFC defaults are filled in first, so that a client omitting `token_endpoint_auth_method` really is registered as `client_secret_basic`. ToyAuth refuses `client_credentials` through open registration: RFC 7591 notes a server MAY refuse to register user-delegated and machine grants together, and letting strangers create machine clients that need no user at all is the riskiest thing an open endpoint could do.
+3. **Scope.** Unknown scopes are dropped rather than rejected; the response shows the narrowed set. This is the "reject or replace" freedom in action.
+4. **Display data.** `client_name` is trimmed and capped. `logo_uri` and `client_uri` are accepted in the request (unknown or unwanted fields must not cause failure) but not stored, so ToyAuth never displays a stranger's image or link. The response omits them, which tells the client they were not registered.
+5. **A ceiling.** At most 500 dynamic clients. Past that, `503` with `temporarily_unavailable` until the janitor frees space.
+6. **Identifiers and secrets.** 16 random bytes make an unguessable `client_id`; 32 random bytes a secret (Cryptography, [Randomness](/notes/cryptography/randomness)). Only the secret's SHA-256 hash is stored, through Part 12's own `Secrets.Hash`, so `/token` verifies it exactly as it verifies PrintShop's. A single fast hash is enough for a long random value; passwords chosen by people would need a slow one (Cryptography, [Hashing passwords](/notes/cryptography/hashing-passwords)).
+7. **201 with everything registered**, including `client_secret_expires_at: 0` whenever a secret is issued, as the RFC requires.
+
+### RegistrationJanitor.cs
+
+Open registration creates clients that are used once and never again: a host that registers on every launch, a developer testing, a script. Without cleanup they pile up forever. A `BackgroundService` (ASP.NET Core's base class for long-running work inside the app) removes them:
+
+```csharp
+namespace ToyAuth;
+
+// Removes dynamic registrations that were never used, or have not been used for a long time.
+public sealed class RegistrationJanitor(ILogger<RegistrationJanitor> log) : BackgroundService
+{
+    static readonly TimeSpan NeverUsedLimit = TimeSpan.FromHours(24);
+    static readonly TimeSpan IdleLimit = TimeSpan.FromDays(30);
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(10));
+        while (await timer.WaitForNextTickAsync(stoppingToken))
+        {
+            var now = DateTimeOffset.UtcNow;
+            foreach (var (clientId, registration) in DynamicRegistrations.All)
+            {
+                bool stale = registration.LastUsedAt is { } lastUsed
+                    ? now - lastUsed > IdleLimit
+                    : now - registration.RegisteredAt > NeverUsedLimit;
+
+                if (stale)
+                {
+                    Clients.All.TryRemove(clientId, out _);
+                    DynamicRegistrations.All.TryRemove(clientId, out _);
+                    log.LogInformation("Removed unused dynamic client {ClientId}", clientId);
+                }
+            }
+        }
+    }
+}
+```
+
+Enumerating a `ConcurrentDictionary` while removing from it is safe: the enumerator never throws, it just may or may not see changes made during the loop.
+
+### Wiring it into ToyAuth
+
+In Part 12's `Program.cs`, add `using System.Threading.RateLimiting;` next to the other `using` lines at the top, then register the services right after `builder.Services.AddSingleton<TokenIssuer>();`:
+
+```csharp
+builder.Services.AddHostedService<RegistrationJanitor>();
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy("register", context => RateLimitPartition.GetFixedWindowLimiter(
+        partitionKey: context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        factory: _ => new FixedWindowRateLimiterOptions { PermitLimit = 5, Window = TimeSpan.FromMinutes(1) }));
+});
+```
+
+Directly after `var app = builder.Build();`, turn on the rate limiter and map the endpoint:
+
+```csharp
+app.UseRateLimiter();
+app.MapPost("/register", RegistrationEndpoint.Handle).RequireRateLimiting("register");
+```
+
+Add one line to the `metadata` object, after `authorization_response_iss_parameter_supported`, so clients can discover the endpoint (Part 3):
+
+```csharp
+registration_endpoint = $"{Issuer}/register",
+```
+
+And in `TokenEndpoint.cs`, in `RedeemCode`, just before the final `return Tokens(...)` (the code has passed every check by then), record that the client was used, so the janitor keeps it:
+
+```csharp
+DynamicRegistrations.MarkUsed(client.ClientId);
+```
+
+The rate limiter is ASP.NET Core's built-in one: a **fixed window** limiter allows `PermitLimit` requests per `Window`, and `partitionKey` gives every client IP address its own window. Five registrations per minute per address is plenty for honest hosts and slows a flood down.
+
+## Trying it
+
+With ToyAuth running, register a public client from PowerShell:
+
+```powershell
+$body = @{
+    client_name                = 'Example AI Assistant'
+    redirect_uris              = @('http://127.0.0.1:33418/callback')
+    grant_types                = @('authorization_code', 'refresh_token')
+    response_types             = @('code')
+    token_endpoint_auth_method = 'none'
+    logo_uri                   = 'https://evil.example/logo.png'
+    software_id                = 'example-assistant'
+} | ConvertTo-Json
+
+Invoke-RestMethod -Method Post -Uri https://localhost:7300/register -ContentType 'application/json' -Body $body
+```
+
+```json
+{"client_id":"dyn_BhcwBJ7EDekeE2A71SHXSc","client_id_issued_at":1796929216,"client_name":"Example AI Assistant","redirect_uris":["http://127.0.0.1:33418/callback"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none","scope":"albums.read albums.write photos.read photos.write offline_access"}
+```
+
+No secret (a public client), no `logo_uri` (dropped), `software_id` ignored, and the full default scope set because none was requested. Now the defaults, with a scope ToyAuth does not know:
+
+```powershell
+$body = '{"redirect_uris":["https://printshop.example/callback"],"scope":"albums.read admin"}'
+Invoke-RestMethod -Method Post -Uri https://localhost:7300/register -ContentType 'application/json' -Body $body |
+    ConvertTo-Json -Compress
+```
+
+```json
+{"client_id":"dyn_PKRFw1Efq0iGPcHSsR-Kjw","client_id_issued_at":1796929978,"client_name":"Unnamed application","redirect_uris":["https://printshop.example/callback"],"grant_types":["authorization_code"],"response_types":["code"],"token_endpoint_auth_method":"client_secret_basic","scope":"albums.read","client_secret":"6g8KmF8VDnHCfr8i-3M7C6HfYja0vcdA__KSx4zejwk","client_secret_expires_at":0}
+```
+
+Omitting the auth method made it a confidential client with a secret, and `admin` vanished from the scope. (`Invoke-RestMethod` is used here rather than `curl.exe` because Windows PowerShell 5.1 mangles double quotes inside arguments passed to native programs, which breaks inline JSON.)
+
+The refusals:
+
+```text
+redirect_uris ["http://evil.example/cb"]
+  -> 400 {"error":"invalid_redirect_uri","error_description":"Not an HTTPS or loopback URI: http://evil.example/cb"}
+
+grant_types ["client_credentials"]
+  -> 400 {"error":"invalid_client_metadata","error_description":"Only authorization_code and refresh_token can be registered."}
+
+three more registrations from the same address within a minute
+  -> 201 429 429
+```
+
+The registered `client_id` now works at `/authorize` exactly like a pre-registered one: the authorization endpoint finds it in `Clients.All` and checks the redirect URI against the registered list: an exact match, except that Part 12 ignores the port of a `127.0.0.1` or `[::1]` redirect, as RFC 8252 asks for native apps.
+
+### Or with a .http file
+
+```http
+@toyauth = https://localhost:7300
+
+### Register a public client
+POST {{toyauth}}/register
+Content-Type: application/json
+
+{
+  "client_name": "Example AI Assistant",
+  "redirect_uris": ["http://127.0.0.1:33418/callback"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "token_endpoint_auth_method": "none"
+}
+```
+
+## Two rules added in 2026-07-28
+
+The revision that deprecated dynamic registration also tightened it for the clients that still use it. Both rules fix failures that appeared in practice.
+
+### application_type
+
+OpenID Connect has its own version of dynamic registration, **OpenID Connect Dynamic Client Registration 1.0**, which builds on the same ideas and adds fields. One of them is `application_type`, with two values:
+
+- `native` for an application installed on the user's device, whose redirect URIs are typically `http://localhost` or `http://127.0.0.1` addresses or a custom scheme;
+- `web` for an application served from a web server, whose redirect URIs must be HTTPS and must not use `localhost`.
+
+The default, when the field is left out, is `web`. That default is the trap. A desktop AI host that registers with an OpenID Connect provider without the field is registered as a web application, and the provider may then refuse its `http://127.0.0.1:33418/callback` redirect URI, because a web application must not redirect to localhost. The host sent nothing wrong in RFC 7591 terms, yet registration fails.
+
+So the 2026-07-28 revision says:
+
+- MCP clients MUST specify an appropriate `application_type` when they register dynamically.
+- Desktop applications, mobile apps, command-line tools and locally hosted web applications reached through `localhost` SHOULD use `native`; browser-based applications served from a remote host SHOULD use `web`.
+- Clients MUST be prepared for registration to fail because of redirect URI constraints. They SHOULD show the user or developer a meaningful error, and MAY retry with an adjusted `application_type` or with redirect URIs that meet the server's rules.
+
+An authorization server that does not implement OpenID Connect registration ignores the field, as RFC 7591 requires for any field it does not understand. That is why sending it is safe everywhere. In 2025-11-25 the field was not mentioned at all.
+
+### Credentials belong to one authorization server
+
+A `client_id` means something only to the authorization server that issued it; OAuth's core specification has always said so. But a client that stores its registration and later connects to the same MCP server again can fall into a trap: if the MCP server has since moved to a different authorization server (its resource metadata names a new one), the stored `client_id` is meaningless there, or worse, refers to someone else's client.
+
+The 2026-07-28 revision calls this **authorization server binding**:
+
+- A client that uses pre-registered credentials, or stores credentials it obtained by dynamic registration, MUST associate them with the authorization server that issued them, **keyed by that server's `issuer`**, not by the MCP server's URL.
+- When the authorization server changes, which the client sees in updated resource metadata, the client MUST NOT reuse credentials from the old one, and MUST register again with the new one.
+- For pre-registered credentials, which cannot simply be re-created, the client SHOULD show an error rather than silently trying them against the wrong server.
+
+Client IDs that are metadata document URLs (Part 5) are the exception: they are portable across authorization servers, because each server fetches the document itself. No re-registration is needed.
+
+<NoteToSelf>"Store the registration under the MCP server's URL, since that is what the user typed." That is the bug this rule exists to prevent. Two MCP servers may share one authorization server, and one MCP server may change authorization servers. The key is the issuer; the MCP server's URL only tells you which issuer to look up.</NoteToSelf>
+
+## What the C# SDK's client sends
+
+When an MCP client built with the official C# SDK finds a `registration_endpoint` and has neither a pre-registered client ID nor a usable metadata document, it registers with:
+
+- `redirect_uris`: the one redirect URI configured in `ClientOAuthOptions.RedirectUri`;
+- `grant_types`: `authorization_code` and `refresh_token`; `response_types`: `code`;
+- `token_endpoint_auth_method`: `client_secret_post`;
+- `client_name` and `client_uri` from `DynamicClientRegistrationOptions`;
+- `scope`, chosen with the scope selection rules (Part 7);
+- `application_type`: `native` for loopback or custom-scheme redirect URIs, `web` otherwise, as 2026-07-28 requires.
+
+It then uses whatever comes back: the `client_id`, the `client_secret` if one was issued, and the registered auth method. `DynamicClientRegistrationOptions.ResponseDelegate` lets the application store the registration, so that the next launch reuses it instead of registering again. Store it keyed by the authorization server's issuer, as the binding rule above requires.
+
+## The risks, and what to do about each
+
+| Risk | What happens | Controls |
+| --- | --- | --- |
+| **Unbounded registrations** | A script registers millions of clients; storage and memory grow until the server falls over | Rate limit per source, a global ceiling, a cap on request size, cleanup of unused clients |
+| **Spoofed names and logos** | A rogue client registers as "PhotoDrop Official" with PhotoDrop's logo, so its consent screen looks trustworthy | Treat all metadata as self-asserted (RFC 7591 MUST); do not show stranger-supplied logos; mark dynamic clients as unverified on the consent screen; warn when the name resembles a known client |
+| **Dangerous URLs** | `policy_uri` or `tos_uri` links to a malicious download, shown on the consent screen | Do not display them, or only when their host matches the redirect URIs' host (RFC 7591 says servers SHOULD check that) |
+| **Impersonating known software** | A rogue client reuses a known `software_id` with its own redirect URIs | RFC 7591: treat a duplicate `software_id` and `software_version` with different redirect URIs as suspect, and consider rejecting it |
+| **Dead clients** | Public clients that register on every launch leave thousands of one-use registrations | Expire never-used clients quickly and idle ones eventually; encourage clients to persist their registration |
+| **Machine clients for strangers** | Open registration of `client_credentials` clients lets anyone get tokens with no user present | Refuse it on the open endpoint |
+| **Consent fatigue** | Each re-registration is a new client to the server, so the user is asked to consent again and again | Persist registrations in the client; consider grouping consent by verified `software_id` |
+
+RFC 7591 section 5 sums up the stance: unless values come from a trusted software statement, the server MUST treat all client metadata as **self-asserted**, and MUST look at the whole request when deciding whether to honour it. In plain words: a dynamically registered client is a stranger who has written their own name badge.
+
+<Callout label="Why it matters">Most of these risks land on the user's consent screen. With open registration, the consent screen is where a user decides whether to trust a stranger, using information the stranger wrote. Whatever the server shows there should be either verified or clearly labelled as unverified.</Callout>
+
+## When to switch it off
+
+Dynamic registration is a MAY, and deprecated. Leave it out, or close it, when:
+
+- **The set of clients is known.** An internal MCP server used by two approved hosts is better served by pre-registering those two.
+- **Client ID metadata documents are available.** They solve the same problem without creating state on the server, which is why the specification has preferred them since 2025-11-25 and deprecated dynamic registration in their favour in 2026-07-28 (Part 5).
+- **The authorization server is a shared corporate identity platform.** Opening self-registration on the platform that signs in every employee to every application is a much bigger decision than it looks. Microsoft Entra, for example, does not offer RFC 7591 registration; Part 10 shows how MCP deployments on Entra work around it, either with pre-registered client IDs or with a registration layer placed in front.
+- **You cannot staff the controls.** Rate limits, cleanup, abuse monitoring and consent design are ongoing work. An unwatched open registration endpoint is a liability.
+
+## Common questions
+
+**Is dynamic client registration required by MCP?**
+No. In revision 2026-07-28 it is a MAY for both clients and authorization servers, and formally deprecated: kept for backwards compatibility with authorization servers that do not support client ID metadata documents, for at least twelve months, before it can be removed. It was a MAY without the deprecation in 2025-11-25, and a SHOULD in the two revisions before that, which is why so many existing implementations support it.
+
+**If it is deprecated, why build it into ToyAuth?**
+Because clients and servers that use it will be around for years, and understanding it is the fastest way to understand what metadata documents improve on. For a new authorization server, support metadata documents first and add registration only for older clients.
+
+**Registration works with ToyAuth but fails with an OpenID Connect provider because of the redirect URI. Why?**
+Probably a missing `application_type`. Left out, it defaults to `web` under OpenID Connect, and a web client may not use a `localhost` redirect URI. Send `native` from a desktop or command-line host; 2026-07-28 makes sending the field a MUST.
+
+**Why does the response repeat everything the client sent?**
+RFC 7591 requires the server to return all registered metadata, because it may have changed or dropped some values. The response is the authoritative record; read it rather than assuming your request was accepted as sent.
+
+**Should a desktop AI host ask for a client secret?**
+No. Anyone can install the host and read the secret, and anyone can register, so the secret proves little. Register as a public client (`token_endpoint_auth_method: none`) and rely on PKCE. The C# SDK's client asks for `client_secret_post` by default; that works, but it is a convention, not extra security.
+
+**Does a registered client stay registered forever?**
+Only if the server keeps it. RFC 7591 itself notes that servers MAY expire registrations, and an open endpoint should. ToyAuth drops clients never used within 24 hours and clients idle for 30 days.
+
+**What is a software statement?**
+A JWT signed by a party the authorization server trusts, usually the software's publisher, that carries registration values. If the server trusts the signer, those values override the plain JSON. It adds trust to an open endpoint without requiring an initial access token per developer.
+
+**Can the client choose its own `client_id`?**
+No. RFC 7591 forbids it; the server always assigns the identifier. Part 5's metadata documents are different: there the identifier is a URL the client controls, and the server verifies it by fetching it.
+
+**Why does a registration fail with `invalid_redirect_uri` for an `http` address?**
+MCP allows only HTTPS redirect URIs, or HTTP on `localhost` or a loopback IP address. `http://` to any other host is refused, because the code would travel unencrypted across a network.
+
+## Further reading
+
+- [RFC 7591: OAuth 2.0 Dynamic Client Registration Protocol](https://datatracker.ietf.org/doc/html/rfc7591), sections 2, 3 and 5
+- [RFC 7592: OAuth 2.0 Dynamic Client Registration Management Protocol](https://datatracker.ietf.org/doc/html/rfc7592)
+- [MCP specification 2026-07-28: Client registration](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration), "Dynamic Client Registration" and "Authorization Server Binding"
+- [MCP specification 2026-07-28: Deprecated features](https://modelcontextprotocol.io/specification/2026-07-28/deprecated)
+- [OpenID Connect Dynamic Client Registration 1.0](https://openid.net/specs/openid-connect-registration-1_0.html), section 2 for `application_type`
+- [IANA OAuth Parameters registry](https://www.iana.org/assignments/oauth-parameters/oauth-parameters.xhtml), the full list of client metadata names
+- [Rate limiting middleware in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/performance/rate-limit)
+- [Background tasks with hosted services in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/host/hosted-services)
+- [MCP C# SDK on GitHub](https://github.com/modelcontextprotocol/csharp-sdk), `ClientOAuthProvider.cs` and `DynamicClientRegistrationOptions.cs`

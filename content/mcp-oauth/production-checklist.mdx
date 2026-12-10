@@ -1,0 +1,412 @@
+---
+title: "The production checklist: everything an authorized MCP server needs before real users"
+date: 2026-12-10
+status: written
+minutes: 21
+order: 11
+lead: "A server that passes the lab is not yet ready for strangers' AI assistants. This last part works through the MCP security best practices that apply once real users arrive (state handle hijacking, SSRF in clients, authorization URL validation, token storage, per-client consent for proxy servers, and mix-up attacks), adds audit records, per-user rate limits and 401/403 monitoring to PhotoDrop.Mcp, and ends with the full checklist of the topic, grouped by component."
+---
+
+Part 10 ran the whole design on one machine and moved it to Microsoft Entra. Everything worked. This part asks the other question: what can still go wrong once the server is on the internet, used by many people through many different AI hosts?
+
+The source for most of it is the MCP **Security Best Practices** document that accompanies the authorization specification and its Security Considerations page (all for the current revision, 2026-07-28). It lists attacks seen in real MCP deployments, each with mitigations, several of them normative (**MUST** and **SHOULD**). Some apply to MCP servers, some to MCP clients, and some to authorization servers; the checklist at the end sorts them by component.
+
+## State handles, not sessions
+
+Since 2026-07-28, MCP has no protocol-level sessions. A server that needs state across several calls (a draft album being assembled over several tool calls, say) mints an explicit **state handle**, returns it in a tool result, and receives it back as an ordinary tool argument. That is convenient, and dangerous if the handle is treated as proof of identity.
+
+The best practices call the attack **state handle hijacking**: an attacker obtains or guesses a handle and calls the server's tools with it, and a server that does not check whether the handle belongs to the caller operates on the original user's state. The mitigations:
+
+| Rule | Level |
+| --- | --- |
+| MCP servers that implement authorization verify all inbound requests | **MUST** |
+| MCP servers do not treat possession of a state handle as authentication | **MUST NOT** |
+| Handles are secure and non-deterministic, generated with a secure random number generator, never sequential; expiring them also helps | **SHOULD** |
+| Handles are bound server-side to the authenticated user, for example by keying stored state as `<user_id>:<handle>` with the user ID taken from the verified token, and a handle presented by anyone else is rejected | **SHOULD** |
+
+PhotoDrop.Mcp already satisfies the first two by design. `RequireAuthorization()` on the endpoint means every request is authenticated from its own `Authorization` header, which the specification requires on every HTTP request anyway. If a future tool needs a handle, the stored state is keyed by the user and the handle together, the user taken from the validated token:
+
+```csharp
+// The user part comes from the validated token, never from anything the client sends.
+var userId = context.User.FindFirst("sub")!.Value;
+var handle = Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(32));   // returned to the client
+var stateKey = $"{userId}:{handle}";                                         // used for storage
+```
+
+Even if an attacker guesses a handle, the lookup uses their own user ID, so it finds nothing.
+
+**Older hosts and session IDs.** In 2025-11-25 and earlier, the Streamable HTTP transport let a server assign a session through the `Mcp-Session-Id` header, and the best practices of that revision described the same attack as session hijacking, including a variant where an event queued under a stolen session ID is delivered to the real client. The rules were the same in substance: never use sessions for authentication, generate session IDs securely, and bind them to the user as `<user_id>:<session_id>`. A server that only speaks the current revision **SHOULD** ignore an `Mcp-Session-Id` header from an older client and not mint or echo session IDs; a server that also serves older clients follows the older revision's rules for them. PhotoDrop.Mcp's `Stateless = true` setting (Part 10) means it never issues session IDs to either kind of host.
+
+## SSRF in MCP clients
+
+**Server-side request forgery (SSRF)** is an attack where someone makes a program send HTTP requests to destinations of the attacker's choosing, typically internal ones it can reach but the attacker cannot. MCP creates an unusual opening for it: during discovery, the **client** fetches URLs that the **server** supplies. A malicious MCP server can put an internal address in:
+
+1. the `resource_metadata` URL in its `WWW-Authenticate` header;
+2. the `authorization_servers` list in its Protected Resource Metadata;
+3. the endpoints in the authorization server metadata (`token_endpoint`, `authorization_endpoint` and others).
+
+If the MCP client runs on a server, for example an AI platform's backend connecting to user-supplied MCP servers, those fetches come from inside the platform's network. The best practices list the targets: internal IP addresses, cloud metadata endpoints at `169.254.169.254`, local services such as a Redis instance on `localhost`, DNS rebinding (a domain that resolves to a safe address when checked and an internal one when used), and redirect chains that start somewhere harmless.
+
+The mitigations, all for MCP clients deployed on servers, which **MUST** consider SSRF:
+
+| Mitigation | Level | Detail |
+| --- | --- | --- |
+| Enforce HTTPS | **SHOULD** | Reject `http://` except loopback during development, with an explicit opt-out for testing |
+| Block private IP ranges | **SHOULD** | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, loopback, link-local `169.254.0.0/16` (including cloud metadata), private IPv6 ranges |
+| Validate redirect targets | **SHOULD** | Apply the same rules to every redirect hop; consider disabling automatic redirects |
+| Use an egress proxy | **SHOULD** consider | Route discovery requests through a proxy that blocks internal destinations |
+| Mind DNS timing | Advice | Pin DNS results between check and use; combine checks |
+
+The document adds a warning worth taking literally: avoid implementing IP validation by hand, because attackers use encodings (octal, hex, IPv4-mapped IPv6) that custom parsers miss. For a .NET client, the parts that are safe to do in code are the simple ones: insist on HTTPS, and stop `HttpClient` from following redirects on its own so each hop can be checked:
+
+```csharp
+var discoveryClient = new HttpClient(new SocketsHttpHandler
+{
+    AllowAutoRedirect = false,                       // validate every hop yourself
+    ConnectTimeout = TimeSpan.FromSeconds(5),
+});
+
+static bool IsAcceptableDiscoveryUrl(Uri url) =>
+    url.Scheme == Uri.UriSchemeHttps;                // plus network-level controls for address ranges
+```
+
+Address-range blocking is better enforced by the network: an egress proxy or firewall rule that the discovery traffic must pass through. The [OWASP SSRF Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html) covers the options.
+
+Authorization servers face the same risk from the other side. One that supports client ID metadata documents (Part 5) fetches a URL supplied by an unknown client, and the specification says such servers **SHOULD** consider SSRF risks when doing so.
+
+## Authorization URL validation in clients
+
+A related attack targets how a client **opens** the authorization URL. A malicious server can advertise an `authorization_endpoint` that is not a web address at all, such as a `javascript:` URL, or one containing characters a shell would interpret. A client that passes it to a browser API or a shell command can be made to run the attacker's code.
+
+The rules for MCP clients:
+
+- **MUST** only allow `http://` and `https://` schemes for authorization URLs, with `http://` acceptable only for loopback during development;
+- **MUST** reject `javascript:`, `data:`, `file:`, `vbscript:` and other dangerous schemes, and **SHOULD** use allowlists rather than blocklists;
+- **MUST NOT** use shell commands (the document names `cmd.exe`, `sh` and PowerShell) to open URLs, and **SHOULD** use platform-specific, non-shell mechanisms;
+- **MUST** sanitize and validate all URLs received from MCP servers;
+- web-based clients **SHOULD** use a Content Security Policy that prevents inline script execution.
+
+For anyone building a host, this is a reminder that every URL in discovery is attacker-controlled input until validated, exactly like a form field.
+
+## Token storage
+
+The specification's "Token Theft" section is short and firm: attackers who obtain tokens stored by the client, or tokens "cached or logged on the server", can make requests that look legitimate. Clients and servers **MUST** implement secure token storage and follow OAuth best practices. Authorization servers **SHOULD** issue short-lived access tokens, and for public clients **MUST** rotate refresh tokens.
+
+For PhotoDrop the concrete consequences are:
+
+| Where tokens live | What to do |
+| --- | --- |
+| The host (MCP client) | The host's job: OS-protected storage for refresh tokens, as [JWT Part 8](/notes/jwt/where-the-client-keeps-the-token) described for desktop and mobile apps |
+| PhotoDrop.Mcp, incoming tokens | Never stored or logged. Logs record claims (`sub`, `client_id`, `jti`), not the token |
+| PhotoDrop.Mcp, exchanged tokens | Cached only until shortly before expiry, keyed by user, scope and a hash of the incoming token (Part 9); in production, a distributed cache with access limited to the server |
+| Client credentials of the MCP server | A certificate or a secret in a secret store, never in configuration files or source control |
+| ToyAuth or the real authorization server | Short access token lifetimes (ToyAuth: 10 minutes, 5 for exchanged tokens); refresh token rotation for public clients |
+
+[JWT Part 9](/notes/jwt/lifetimes-refresh-and-revocation) covers lifetimes, rotation and revocation in depth.
+
+## Consent for proxy servers: the confused deputy, second form
+
+Part 8 met the confused deputy in its token form. The best practices document also describes a consent form, which applies to one specific architecture: an **MCP proxy server**, defined as an MCP server "that connects MCP clients to third-party APIs", acting as a single OAuth client to the third-party API. That is exactly what the "registration layer in front" from Part 10 becomes.
+
+### The attack
+
+The attack needs all of these conditions at once:
+
+- the proxy uses a **static client ID** with the third-party authorization server (one client ID for all its users);
+- the proxy lets MCP clients **dynamically register**, each getting its own client ID at the proxy;
+- the third-party authorization server sets a **consent cookie** after the first approval;
+- the proxy does not ask for **per-client consent** before forwarding to the third party.
+
+Dynamic registration is deprecated as of 2026-07-28, but the best practices point out that the attack "still applies to MCP proxy servers that support it", and a proxy that keeps registration for older hosts has to defend against it.
+
+Then: Asha connects her assistant through the proxy once, legitimately, and the third-party server remembers her consent in a cookie. Later an attacker registers a new client at the proxy, with a redirect URI on the attacker's site, and sends Asha a link that starts an authorization at the proxy. Her browser goes to the third-party server, which sees the cookie and skips the consent screen. The code comes back to the proxy, which issues its own code and redirects it to the attacker's redirect URI. The attacker exchanges it and now acts as Asha. Nobody showed her a screen naming the attacker's client.
+
+### The required protections
+
+The specification states that MCP proxy servers using static client IDs **MUST** obtain user consent for each dynamically registered client before forwarding to third-party authorization servers. The best practices spell out what that means:
+
+| Area | MCP proxy servers **MUST** |
+| --- | --- |
+| Per-client consent storage | Keep a registry of approved `client_id` values per user; check it **before** starting the third-party flow; store decisions securely (server-side, or server-specific cookies) |
+| Consent page | Name the requesting MCP client; show the third-party scopes requested; show the registered `redirect_uri`; protect against CSRF; prevent framing with `frame-ancestors` or `X-Frame-Options: DENY` |
+| Consent cookies, if used | Use the `__Host-` prefix; set `Secure`, `HttpOnly` and `SameSite=Lax`; sign them or use server-side sessions; bind them to the specific `client_id` |
+| Redirect URIs | Match exactly against the registered value (no patterns or wildcards); reject changed URIs without re-registration |
+| `state` | Generate it with a secure random generator; store it **only after** consent is approved, immediately before redirecting to the third party; validate it exactly at the callback; make it single-use with a short expiry (for example, 10 minutes) |
+
+The `state` timing rule is subtle and worth reading twice: setting the state cookie before the user approves the proxy's own consent screen "renders the consent screen ineffective", because an attacker's crafted request would carry valid state.
+
+If PhotoDrop ever builds such a layer, this table is its acceptance test. If it does not, the table is still a useful reminder that consent belongs to a (user, client) pair, never to a user alone.
+
+## Communication security and redirects
+
+Several smaller rules from the specification complete the picture:
+
+- all authorization server endpoints **MUST** be served over HTTPS;
+- all redirect URIs **MUST** be either `localhost` or HTTPS;
+- MCP clients **MUST** have redirect URIs registered, and authorization servers **MUST** validate exact redirect URIs against pre-registered values;
+- MCP clients **SHOULD** use and verify `state`, discarding results without it or with a mismatch;
+- authorization servers **SHOULD** only redirect automatically to trusted redirect URIs.
+
+For client ID metadata documents, authorization servers **MUST** clearly display the redirect URI hostname during authorization and **SHOULD** show extra warnings for `localhost`-only redirect URIs, because anyone can claim a well-known client's metadata URL and listen on a local port (Part 5).
+
+## Mix-up attacks between authorization servers
+
+An AI host talks to many authorization servers over its lifetime, one or more per MCP server. If an attacker controls one of them, it can try to get the host to send it a code or token that an honest authorization server issued: a mix-up attack. Part 6 covered the defence, which the current revision added (it was not in 2025-11-25):
+
+- the host records the authorization server's `issuer` from its validated metadata before redirecting, alongside the PKCE verifier and `state`;
+- authorization servers **SHOULD** send `iss` in every authorization response, error responses included, and **MUST** advertise `authorization_response_iss_parameter_supported` when they do;
+- the host **MUST** compare a present `iss` with the recorded issuer, exactly, before the code goes to any token endpoint, and reject a response that lacks `iss` from a server that advertised it;
+- on a mismatch, the host **MUST NOT** act on or display the error fields.
+
+The best practices are blunt about what does not help: PKCE alone does not stop it, because the host would send the verifier to the attacker's token endpoint, and resource indicators do not help when the attacker's server intercepts requests before they reach the honest one. The defence also depends on honest authorization servers emitting `iss`, which is the operational point for PhotoDrop: whatever authorization server it uses in production should send and advertise `iss`, so that hosts can protect the codes issued for PhotoDrop users.
+
+A related client rule from the same revision closes a similar gap for registration: stored client credentials are keyed by the authorization server's `issuer`, are never reused with a different authorization server, and are replaced by a fresh registration when the Protected Resource Metadata points somewhere new (Part 10).
+
+## Local MCP servers
+
+One section of the best practices is about servers that run on the user's own machine. They are outside this topic's HTTP focus, but two points connect to it. Clients offering one-click setup of local servers **MUST** show the exact command and require explicit approval before running it. And servers intended to run locally **SHOULD** prevent use by other processes on the machine: use the `stdio` transport, or, if they use HTTP, require an authorization token or use restricted IPC mechanisms. A local HTTP server with no authorization is reachable by any web page through DNS rebinding.
+
+## Audit: who did what, through whom
+
+[MCP Part 14](/notes/mcp/running-it-in-production) built an audit log of every tool call with an SDK filter. With authorization in place, each record can say much more, because the token says much more. A useful audit record for PhotoDrop.Mcp:
+
+| Field | From | Why |
+| --- | --- | --- |
+| Time and correlation ID | The request | Joins the MCP server's record with the API's and the authorization server's |
+| User (`sub`) | The validated token | Whose data was touched |
+| Client (`client_id` or `azp`) | The validated token | Which host or app made the call |
+| Tool and outcome | The MCP request and result | What was done |
+| Scopes held | The token's `scope` (or `scp`) | What was allowed at the time |
+| Downstream actor | The exchanged token's `act` (at the API) | Proves the API call came through the MCP server |
+| Never | The token itself | A token in a log is a credential in a log |
+
+Three kinds of event deserve their own records, because they are what an investigation asks about first:
+
+- **Scope elevation**: every 403 `insufficient_scope` challenge, and the scopes in the next token for the same user and client. The best practices ask servers to log elevation events with correlation IDs.
+- **Token exchanges**: at the authorization server, each exchange (who asked, for whom, for which target, which scopes were granted or dropped).
+- **Rejections**: 401s and 403s with their reason (no token, wrong audience, expired, insufficient scope), aggregated rather than logged one by one at high volume.
+
+## Rate limits per user and per client
+
+MCP Part 14 argued for limits at every layer. With identity in the token, the MCP server can limit per user **and** per client, so one runaway assistant cannot exhaust a user's allowance in other hosts, and one user cannot starve everyone else. ASP.NET Core's built-in rate limiter partitions by any key; the key comes from the validated token, never from anything the caller chooses:
+
+```csharp
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.RateLimiting;
+
+public static class ProductionExtensions
+{
+    // Per-user limit: partition by the token's subject (and client), never by anything the caller chooses.
+    public static IServiceCollection AddPerUserRateLimit(this IServiceCollection services) =>
+        services.AddRateLimiter(options =>
+        {
+            options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+            options.AddPolicy("per-user", context =>
+            {
+                var sub = context.User.FindFirst("sub")?.Value;
+                var clientId = context.User.FindFirst("client_id")?.Value;
+                var key = sub is null ? "anonymous" : $"{sub}|{clientId}";
+                return RateLimitPartition.GetFixedWindowLimiter(key, _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = 60,
+                    Window = TimeSpan.FromMinutes(1),
+                    QueueLimit = 0,
+                });
+            });
+        });
+}
+```
+
+Registered and applied to the MCP endpoint, after authentication so that `context.User` is filled in:
+
+```csharp
+builder.Services.AddPerUserRateLimit();
+
+app.UseAuthentication();
+app.UseAuthorization();
+app.UseMiddleware<ToolScopeMiddleware>();
+app.UseRateLimiter();
+
+app.MapMcp("/mcp").RequireAuthorization().RequireRateLimiting("per-user");
+```
+
+In the lab, a script that sent 62 `tools/list` requests with one token, right after the end-to-end run from Part 10 had used six requests in the same minute, got:
+
+```text
+200 x 54, 429 x 8
+```
+
+Sixty permitted in the window, then `429 Too Many Requests`. A 429 response should tell a well-behaved client when to try again; the rate limiter's `OnRejected` callback is the place to add a `Retry-After` header.
+
+Two more limits matter for an authorized MCP server specifically:
+
+- **At the authorization server**: rate-limit sign-in, token and exchange endpoints per client and per user, and, if dynamic registration is enabled, registrations (Part 4 discussed unbounded registrations).
+- **On token exchange**: the cache in `DownstreamTokenProvider` already keeps exchanges to one per user, scope and incoming token. Without it, every tool call would cost an extra call to the authorization server.
+
+## Monitoring 401 and 403
+
+Authorization failures are the earliest signal of most problems in this topic. Counting them by reason, and watching for changes, turns them into an alarm:
+
+| Pattern | Likely meaning |
+| --- | --- |
+| A sudden rise in 401s across all users | The authorization server's keys rotated and the server has not refreshed them, the issuer configuration changed, or clocks drifted |
+| Many 401s from one client | A host with a bug, or someone replaying expired or foreign tokens |
+| 401s with wrong-audience reasons | A client requesting tokens without the correct `resource`, or someone trying tokens from another service |
+| A rise in 403 `insufficient_scope` for one tool | A new tool or changed scope mapping; or hosts that do not support step-up |
+| Repeated 403s for the same user and tool | A step-up loop: the user declined, and the host keeps asking |
+| 429s concentrated on one user and client | A runaway agent |
+
+.NET's metrics API makes the counting cheap. A counter with the status and a coarse reason as tags:
+
+```csharp
+using System.Diagnostics.Metrics;
+
+// Counts 401 and 403 responses so they can be charted and alerted on.
+public sealed class AuthFailureMetrics
+{
+    private readonly Counter<long> _failures;
+
+    public AuthFailureMetrics(IMeterFactory meterFactory)
+    {
+        var meter = meterFactory.Create("PhotoDrop.Mcp.Auth");
+        _failures = meter.CreateCounter<long>("photodrop.mcp.auth_failures", description: "401 and 403 responses");
+    }
+
+    public void Record(int statusCode, string reason) =>
+        _failures.Add(1, new KeyValuePair<string, object?>("status", statusCode),
+                         new KeyValuePair<string, object?>("reason", reason));
+}
+```
+
+And a tiny piece of middleware, registered first so that it sees every response, including the 401s from the challenge scheme and the 403s from `ToolScopeMiddleware`:
+
+```csharp
+builder.Services.AddSingleton<AuthFailureMetrics>();
+
+var app = builder.Build();
+
+app.Use(async (context, next) =>
+{
+    await next();
+    if (context.Response.StatusCode is 401 or 403)
+    {
+        var reason = context.Response.Headers.WWWAuthenticate.ToString() switch
+        {
+            var h when h.Contains("insufficient_scope") => "insufficient_scope",
+            var h when h.Contains("invalid_token") => "invalid_token",
+            _ => "no_or_rejected_token",
+        };
+        context.RequestServices.GetRequiredService<AuthFailureMetrics>().Record(context.Response.StatusCode, reason);
+    }
+});
+```
+
+The tags are deliberately coarse: a status and a reason category, never user IDs or token contents, which would make the metric huge and leak data into the monitoring system. OpenTelemetry exporters, such as the Azure Monitor one MCP Part 14 pointed to, pick up any meter you tell them about, and an alert on the rate of `invalid_token` or `insufficient_scope` is then a dashboard setting.
+
+## The full checklist
+
+Everything this topic built, grouped by the component that owns it. The "Part" column points to where each item is explained.
+
+### Authorization server
+
+| Check | Part |
+| --- | --- |
+| Publishes RFC 8414 metadata or OpenID Connect discovery, including `code_challenge_methods_supported` with `S256` | 3, 6 |
+| Requires PKCE with `S256` for the authorization code flow | 6 |
+| Sends `iss` in every authorization response, errors included, and advertises `authorization_response_iss_parameter_supported` | 6, 11 |
+| Accepts the `resource` parameter, rejects unknown resources with `invalid_target`, and requires the token request to match the authorization request | 6 |
+| Puts the resource in the token's `aud`, one audience per token | 6 |
+| Supports how hosts identify themselves: pre-registration and client ID metadata documents, plus the deprecated dynamic registration only if older hosts need it, each with its risks handled | 4, 5, 10 |
+| When fetching client ID metadata documents: validates `client_id` and redirect URIs, guards against SSRF, shows the redirect hostname, warns on `localhost`-only redirects | 5, 11 |
+| Validates redirect URIs exactly; serves every endpoint over HTTPS | 11 |
+| Grants a subset of requested scopes when appropriate, and says so in the response | 7 |
+| Token exchange or on-behalf-of: only confidential clients, only subject tokens addressed to the exchanging client, only listed targets, scopes never widened, short lifetimes, `act` recorded | 9 |
+| Short-lived access tokens; refresh token rotation for public clients | 11 |
+
+### MCP server
+
+| Check | Part |
+| --- | --- |
+| Serves Protected Resource Metadata with `resource`, `authorization_servers` and a minimal `scopes_supported` | 2, 7 |
+| Answers unauthenticated requests with 401 and `WWW-Authenticate: Bearer resource_metadata="..."`, plus a `scope` hint | 2, 7 |
+| Validates every token: signature, issuer, lifetime, type, and audience equal to its canonical URI | 6 |
+| Answers valid-but-insufficient tokens with 403 `insufficient_scope`, naming every scope the operation needs in one challenge, plus the metadata URL | 7 |
+| Accounts for scope hierarchies when checking a token; keeps `offline_access` out of challenges and `scopes_supported` | 7 |
+| Maps every tool to its scopes; still applies per-account rules inside each tool | 7 |
+| Never forwards the incoming token; obtains a new token for each downstream API | 8, 9 |
+| Verifies every request; never treats a state handle (or, for older hosts, a session ID) as authentication; binds stored state to the user from the token | 11 |
+| Validates the `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers against the body (the SDK does this) | 6 |
+| Never logs or stores incoming tokens; caches exchanged tokens safely | 9, 11 |
+| Audits tool calls, scope elevations and rejections with user, client and correlation ID | 11 |
+| Rate-limits per user and client; counts 401, 403 and 429 by reason and alerts on changes | 11 |
+
+### MCP client (AI host)
+
+| Check | Part |
+| --- | --- |
+| Parses `WWW-Authenticate` on 401; uses `resource_metadata`, else tries the well-known URLs in order | 2 |
+| Tries the authorization server metadata URLs in the specified order, including path insertion and appending | 3, 10 |
+| Refuses to proceed if `code_challenge_methods_supported` is absent; uses `S256` | 6 |
+| Records the authorization server's `issuer` before redirecting and validates `iss` exactly before redeeming the code; never shows error details from a mismatched response | 6, 11 |
+| Sends `resource` with the canonical server URI in both authorization and token requests | 6 |
+| Prefers pre-registration, then client ID metadata documents, then (deprecated) dynamic registration with an `application_type`; keys stored client credentials by issuer and never reuses them with another authorization server | 4, 5, 10 |
+| Selects scopes from the challenge, else `scopes_supported`, else none | 7 |
+| Steps up on 403 `insufficient_scope` with the union of previously requested and challenged scopes, with retry limits | 7 |
+| Asks for `offline_access` only if the authorization server lists it, and copes without a refresh token | 7 |
+| Sends tokens only in the `Authorization` header, on every request, never in the URL | 6 |
+| Uses and verifies `state`; uses only registered redirect URIs | 11 |
+| Validates every discovery URL (HTTPS, schemes, redirects) and never opens URLs through a shell; considers SSRF when running on a server | 11 |
+| Stores tokens securely | 11 |
+
+### Downstream API
+
+| Check | Part |
+| --- | --- |
+| Accepts only tokens whose audience is itself; never adds the MCP server's audience "to make it work" | 8 |
+| Reads the actor (`act`, or the calling application in Entra) for audit, and for access rules if needed | 9 |
+| Enforces its own scope and per-account rules, rather than trusting that the MCP server did | 8 |
+
+### If you build an MCP proxy
+
+| Check | Part |
+| --- | --- |
+| Per-user registry of approved client IDs, checked before forwarding to the third party (needed while the proxy supports dynamic registration, deprecated or not) | 11 |
+| Consent page naming the client, scopes and redirect URI; CSRF protection; no framing | 11 |
+| `__Host-` consent cookies bound to the client ID; exact redirect URI matching; `state` stored only after consent, single-use, short-lived | 11 |
+
+## Common questions
+
+**Which of these items are about the MCP server, and which are someone else's job?**
+The checklist sorts them. An MCP server team owns its own section and the downstream API's, and must choose an authorization server that satisfies its section. Client-side items matter when building a host, and when choosing which hosts to support.
+
+**Is stateless mode required for security?**
+The current protocol is stateless anyway: 2026-07-28 removed protocol sessions. The security requirement is that every request is verified and that nothing a client holds, a state handle now or a session ID with older hosts, ever stands in for authentication. Any stored state is bound to the authenticated user.
+
+**Why should a server worry about SSRF rules written for clients?**
+Because many MCP servers also act as clients: to downstream APIs, and, in a proxy, to third-party authorization servers. And an authorization server that fetches client ID metadata documents faces the same risk from the other direction.
+
+**What should happen when a rate limit is hit?**
+A 429 response, ideally with a `Retry-After` header, so a well-behaved client, or a model reading the error, can back off. The limit should be keyed on identity from the token so it affects only the offending user and client.
+
+**Should 401s and 403s be logged individually?**
+Aggregate them as metrics for alerting, and log a sample with reasons for investigation. Logging every rejection in full can flood the logs during an attack, which is exactly when they need to be readable.
+
+**How often should this checklist be revisited?**
+Whenever the specification has a new revision, the SDK or identity provider changes, or a new tool or downstream API is added. MCP is moving quickly: the step from 2025-11-25 to 2026-07-28 alone removed sessions, added the issuer check, moved scope accumulation to clients and deprecated dynamic registration. The specification's changelog page lists each revision's changes.
+
+**Is there anything here that ToyAuth should be used for in production?**
+No. ToyAuth exists to make these rules visible. The checklist's authorization server section is what to look for in a production identity provider, or in a properly engineered authorization server of your own.
+
+## Further reading
+
+- [MCP Security Best Practices (2026-07-28)](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices)
+- [MCP specification 2026-07-28: Authorization Security Considerations](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/security-considerations)
+- [MCP specification 2026-07-28: Key Changes](https://modelcontextprotocol.io/specification/2026-07-28/changelog)
+- [MCP Security Best Practices (2025-11-25)](https://modelcontextprotocol.io/docs/2025-11-25/tutorials/security/security_best_practices): Session Hijacking, for servers that still serve older hosts
+- [RFC 9207: OAuth 2.0 Authorization Server Issuer Identification](https://datatracker.ietf.org/doc/html/rfc9207)
+- [OAuth 2.1 draft (draft-ietf-oauth-v2-1-13)](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1-13): Security Considerations
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://datatracker.ietf.org/doc/html/rfc9700)
+- [RFC 9728: OAuth 2.0 Protected Resource Metadata](https://datatracker.ietf.org/doc/html/rfc9728): Security Considerations
+- [OWASP Server-Side Request Forgery Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)
+- [Rate limiting middleware in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/performance/rate-limit)
+- [Microsoft.Identity.Web: token cache overview](https://learn.microsoft.com/en-us/entra/msidweb/authentication/token-cache-overview)

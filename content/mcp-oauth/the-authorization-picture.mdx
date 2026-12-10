@@ -1,0 +1,399 @@
+---
+title: "The authorization picture: roles, revisions and the whole journey"
+date: 2026-12-10
+status: written
+minutes: 19
+order: 1
+lead: "Before any single step, the whole map: which revision of the MCP specification the rules come from and how they changed, why authorization applies only to HTTP, how MCP's three parties map onto OAuth's roles, what each party must do, and every request from a bare server address to a tool call, with the standard behind each one."
+---
+
+MCP Part 9 compressed the journey from a server address to a tool call into seven steps. This part spreads the same journey out on the table and labels every piece: which party does it, which standard defines it, and whether the MCP specification says **MUST**, **SHOULD** or **MAY**. The later parts then zoom into one piece each.
+
+Nothing here is new code. The hands-on section at the end reuses the HelloMcpHttp server from MCP Part 9 to look at the first two requests of the journey with your own eyes.
+
+## Which specification, exactly
+
+The MCP specification is not one document that changes quietly. It is published in **revisions**, each named by its release date, and each revision is frozen once published. Since the 2026-07-28 revision, every request names the revision it speaks in an `MCP-Protocol-Version` header and in its `_meta`, as MCP Part 5 showed; older revisions agreed on one during an `initialize` handshake.
+
+Four revisions contain an authorization section, and they differ in ways that matter when a client and a server do not connect:
+
+| Revision | What the authorization section said | Why it matters today |
+| --- | --- | --- |
+| **2025-03-26** | The first version. The MCP server's own origin was treated as the authorization server: clients looked for metadata there and, if none existed, used fixed paths `/authorize`, `/token` and `/register` on the server's host. Dynamic client registration was a SHOULD | Old clients still try those fixed paths. Old servers sometimes issue their own tokens |
+| **2025-06-18** | The MCP server became purely a **resource server**. Servers MUST publish Protected Resource Metadata (RFC 9728) naming a separate authorization server. Clients MUST send the `resource` parameter (RFC 8707). Dynamic registration was still a SHOULD | This is the shape every later revision keeps |
+| **2025-11-25** | Adds **client ID metadata documents** as the recommended way for unknown clients to identify themselves (SHOULD), demotes dynamic registration to MAY "for backwards compatibility", accepts OpenID Connect discovery as well as RFC 8414, makes the `WWW-Authenticate` pointer one of two discovery mechanisms with a well-known fallback, and adds the `scope` hint and the step-up flow | Many servers and clients in use today were built against it |
+| **2026-07-28** | Marks dynamic registration **Deprecated** (still a MAY, kept for authorization servers without metadata document support). Makes clients **validate the RFC 9207 `iss` parameter** in the authorization response, and asks authorization servers to send it (SHOULD). Requires dynamically registering clients to send `application_type`. Binds client credentials to the authorization server that issued them. Replaces the three "approaches" to scope in a step-up challenge with one rule: the client asks for the union of old and new scopes. Adds guidance on refresh tokens and `offline_access`. Splits the section into four pages | **The current revision, and the one this topic targets** |
+
+This topic follows **2026-07-28** throughout. When a rule is quoted, it is quoted from that revision. Where 2025-11-25 said something different, the part that teaches the rule says so, because servers and clients built against it are common.
+
+<Callout label="Watch out">Advice written about MCP authorization in 2025 is often about one of the older revisions. "MCP requires dynamic client registration" and "the MCP server hosts `/authorize`" were both reasonable readings of an older revision and are wrong for the current one. Check the date before you trust a blog post, including this one.</Callout>
+
+The official C# SDK shows the history in its code. Version 2 of its client follows 2026-07-28: it validates `iss`, sends `application_type` when it registers, and prefers metadata documents to dynamic registration. It also has an opt-in switch, `ModelContextProtocol.Authentication.AllowLegacyOAuthMetadataFallback`, that turns on the 2025-03-26 behaviour of guessing `/authorize`, `/token` and `/register` on the server's own host. It is off unless an application deliberately enables it.
+
+## Authorization is optional, and only for HTTP
+
+The specification opens its authorization section with three sentences that decide whether any of this topic applies to a given server. Authorization is **OPTIONAL** for MCP implementations. When it is supported:
+
+- implementations using an **HTTP-based transport SHOULD** conform to the authorization specification;
+- implementations using the **stdio transport SHOULD NOT** follow it, and instead retrieve credentials from the environment;
+- implementations using any **other transport MUST** follow established security practices for their protocol.
+
+### Why stdio is different
+
+MCP Part 4 showed what the stdio transport is: the host starts the server as a child process on the same machine and talks to it through standard input and output. There is no network between them, no URL, and no stranger who could connect.
+
+The server process runs as the user who started the host. So the question OAuth answers ("is this request really on behalf of Asha?") is already answered by the operating system: it is Asha's process, started from Asha's session. What a stdio server still needs is credentials for whatever it calls next, and the specification's answer is to take them from the environment: an environment variable the host's configuration sets, a credential file in the user's profile, the Windows Credential Manager, or a developer sign-in such as the Azure CLI's.
+
+<NoteToSelf>"A stdio server should have OAuth too, to be safe." No: there is no resource server on the network to protect. The risk with a stdio server is a leaked credential in its environment or configuration file, not an unauthenticated caller. Protect the credential; do not wrap a local process in a sign-in flow.</NoteToSelf>
+
+### What "HTTP-based" covers
+
+The HTTP transport from MCP Part 5 (often called Streamable HTTP) is the one in practice. Every request to the MCP endpoint, including the very first one, travels as an HTTP request, so every request can carry an `Authorization` header and every response can be a 401. That is what makes the OAuth machinery fit.
+
+## Three parties, four OAuth roles
+
+OAuth has four roles, built up in OAuth Part 2: the **resource owner** (the person whose data it is), the **client** (the application asking for access), the **authorization server** (which signs the person in and issues tokens) and the **resource server** (which holds the data and checks tokens). MCP maps its own parties onto those roles directly:
+
+| OAuth role | MCP party | PhotoDrop example | Its one job |
+| --- | --- | --- | --- |
+| Resource owner | The user | Asha Rahman | Says yes or no on the consent screen |
+| Client | The **MCP client** | The MCP client inside an AI assistant | Gets a token and sends it on every request |
+| Authorization server | A separate **authorization server** | `https://login.photodrop.example` | Signs Asha in, asks for consent, issues tokens |
+| Resource server | The **MCP server** | `https://mcp.photodrop.example/mcp` | Checks every token, then runs tools |
+
+Three details in that table are easy to get wrong.
+
+**The OAuth client is the MCP client, not the host.** MCP Part 1 separated the **host** (the application the person uses, such as an AI assistant) from the **MCP clients** inside it, one per server connection. The specification says an MCP client "acts as an OAuth 2.1 client". In practice a host usually shares one client identity across its connections, but the token it gets for PhotoDrop is for PhotoDrop alone.
+
+**The MCP server never issues tokens.** It is a resource server and nothing more. The specification describes the authorization server as the party "responsible for interacting with the user (if necessary) and issuing access tokens for use at the MCP server".
+
+**The authorization server may live anywhere.** The specification says it "may be hosted with the resource server or a separate entity". PhotoDrop could serve its sign-in pages from the same machine as its MCP server; what matters is that, logically, the two jobs are separate and the MCP server's metadata names the authorization server explicitly.
+
+### Why the separation became a rule
+
+In the 2025-03-26 revision a server could act as its own authorization server, and many early servers did: they implemented `/authorize` and `/token` next to `/mcp`. The 2025-06-18 revision ended that, for reasons OAuth has always given:
+
+- **Sign-in is a specialist job.** Passwords, multi-factor authentication, passkeys, account recovery, lockout, consent records: an organisation already has a system that does these well, and every MCP server reimplementing them would do them badly.
+- **One sign-in, many resources.** PhotoDrop's API, web app and MCP server should all trust tokens from one authorization server, not three separate ones.
+- **Smaller attack surface.** A server that only validates tokens has no password database and no signing key to lose.
+
+## What each party must do
+
+Gathering every MUST from the 2026-07-28 authorization pages by party gives three short lists. Each later part takes one or two rows and explains them in full.
+
+### The MCP server (resource server)
+
+| Rule | Strength | Part |
+| --- | --- | --- |
+| Implement Protected Resource Metadata (RFC 9728), with at least one entry in `authorization_servers` | MUST | 2 |
+| Advertise the metadata either in the `WWW-Authenticate` header of a 401, or at a well-known URL | MUST (one of the two) | 2 |
+| Include a `scope` parameter in that `WWW-Authenticate` header | SHOULD | 2, 7 |
+| Validate access tokens as OAuth 2.1 section 5.2 describes, including that they were issued specifically for this server (audience) | MUST | 6 |
+| Answer invalid or expired tokens with 401 | MUST | 2 |
+| Answer insufficient scope with 403 `insufficient_scope` | SHOULD | 7 |
+| Never accept or pass through any other token, and never forward the token it received to an upstream API | MUST NOT | 8 |
+| Leave `offline_access` out of the challenge's `scope` and out of `scopes_supported`; refresh tokens are the client's business, not the resource's | SHOULD NOT | 2 |
+
+### The MCP client (OAuth client)
+
+| Rule | Strength | Part |
+| --- | --- | --- |
+| Use Protected Resource Metadata to find the authorization server; support both the header and the well-known fallback | MUST | 2 |
+| Support both RFC 8414 and OpenID Connect discovery, trying the well-known URLs in a fixed order | MUST | 3 |
+| Support client ID metadata documents | SHOULD | 5 |
+| Support dynamic client registration (deprecated); when using it, send `application_type` | MAY; MUST | 4 |
+| Key stored client credentials by the authorization server's issuer, and never reuse them with another one | MUST | 3, 4 |
+| Use PKCE, with `S256` when technically capable, and refuse to proceed if the metadata shows no PKCE support | MUST | 3, 6 |
+| Record the expected issuer with the PKCE verifier, and check the `iss` parameter of the authorization response against it before using the code | MUST | 3 |
+| Send the `resource` parameter in both the authorization and the token request, set to the server's canonical URI | MUST | 6 |
+| Send the token in the `Authorization: Bearer` header on every request, never in the query string | MUST | 2 |
+| Only send a server tokens issued by that server's authorization server | MUST | 6 |
+| Use and check `state` | SHOULD | 6 |
+
+### The authorization server
+
+| Rule | Strength | Part |
+| --- | --- | --- |
+| Implement OAuth 2.1 with appropriate protections for public and confidential clients | MUST | OAuth topic |
+| Publish RFC 8414 metadata or OpenID Connect discovery (at least one) | MUST | 3 |
+| If publishing OpenID Connect discovery, include `code_challenge_methods_supported` | MUST | 3 |
+| Support client ID metadata documents | SHOULD | 5 |
+| Support dynamic client registration (deprecated) | MAY | 4 |
+| Include `iss` in authorization responses (RFC 9207), and advertise it in metadata when it does | SHOULD; MUST | 3 |
+| Serve every endpoint over HTTPS; accept only redirect URIs that are `localhost` or HTTPS | MUST | 4, 5 |
+| Match redirect URIs exactly against registered values | MUST | 4, 5 |
+| Issue short-lived access tokens; rotate refresh tokens for public clients | SHOULD; MUST | 11 |
+
+<Callout label="Why it matters">Notice where the weight falls. The MCP server's list is short: publish one document, point to it, check tokens properly, never forward them. Most of the work, and most of the variation between products, sits with the client and the authorization server. That is why an MCP server owner usually spends more time on "why can this host not connect to the identity provider?" than on the server's own code.</Callout>
+
+## The whole journey on one page
+
+Here is the full sequence for the first connection, with PhotoDrop's addresses. A client that already holds a valid token skips straight to the last step; one that holds an expired token and a refresh token skips to a refresh.
+
+<Diagram title="Discovery: from an address to an authorization server">
+  <DiagramRow>
+    <DiagramNode title="1. Try" sub="client to MCP server" items="POST /mcp without a token" />
+    <DiagramArrow label="401" />
+    <DiagramNode title="2. Read the pointer" sub="WWW-Authenticate" items="resource_metadata URL, maybe scope" />
+    <DiagramArrow />
+    <DiagramNode title="3. Resource metadata" sub="client to MCP server" items="authorization_servers, scopes_supported" />
+  </DiagramRow>
+  <DiagramArrow down label="then" />
+  <DiagramRow>
+    <DiagramNode title="4. Server metadata" sub="client to authorization server" items="endpoints, PKCE methods, registration options" />
+  </DiagramRow>
+</Diagram>
+
+<Diagram title="Registration, sign-in and use">
+  <DiagramRow>
+    <DiagramNode title="5. Identify itself" sub="one of three ways" items="pre-registered id, metadata document URL, or POST /register" />
+    <DiagramArrow />
+    <DiagramNode title="6. Authorize" sub="browser to authorization server" items="PKCE challenge, resource, scope, state" />
+    <DiagramArrow />
+    <DiagramNode title="7. Sign in and consent" sub="the user" items="code returned to the redirect URI" />
+  </DiagramRow>
+  <DiagramArrow down label="then" />
+  <DiagramRow>
+    <DiagramNode title="8. Token request" sub="client to authorization server" items="code, verifier, resource" />
+    <DiagramArrow />
+    <DiagramNode title="9. Access token" sub="aud is the MCP server" items="plus a refresh token" />
+    <DiagramArrow />
+    <DiagramNode title="10. Call tools" sub="client to MCP server" items="Authorization: Bearer on every request" />
+  </DiagramRow>
+</Diagram>
+
+### Step by step, as HTTP
+
+The same ten steps as the messages on the wire, shortened. Each later part shows its step in full.
+
+**Step 1: try without a token.** The client sends its first MCP request, here `tools/list`, with no `Authorization` header. The `MCP-Protocol-Version` and `Mcp-Method` headers and the `_meta` block are the 2026-07-28 request shape from MCP Part 5; the `_meta` contents are shortened.
+
+```http
+POST /mcp HTTP/1.1
+Host: mcp.photodrop.example
+Content-Type: application/json
+Accept: application/json, text/event-stream
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: tools/list
+
+{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", ... }}}
+```
+
+**Step 2: the 401 and its pointer.**
+
+```http
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer resource_metadata="https://mcp.photodrop.example/.well-known/oauth-protected-resource/mcp",
+                         scope="albums.read photos.read"
+```
+
+**Step 3: the Protected Resource Metadata.**
+
+```http
+GET /.well-known/oauth-protected-resource/mcp HTTP/1.1
+Host: mcp.photodrop.example
+```
+
+```json
+{
+  "resource": "https://mcp.photodrop.example/mcp",
+  "authorization_servers": ["https://login.photodrop.example"],
+  "scopes_supported": ["albums.read", "photos.read"],
+  "bearer_methods_supported": ["header"]
+}
+```
+
+**Step 4: the authorization server's metadata.**
+
+```http
+GET /.well-known/oauth-authorization-server HTTP/1.1
+Host: login.photodrop.example
+```
+
+```json
+{
+  "issuer": "https://login.photodrop.example",
+  "authorization_endpoint": "https://login.photodrop.example/authorize",
+  "token_endpoint": "https://login.photodrop.example/token",
+  "code_challenge_methods_supported": ["S256"],
+  "client_id_metadata_document_supported": true,
+  "registration_endpoint": "https://login.photodrop.example/register"
+}
+```
+
+**Step 5: identify itself.** In order of preference: a client ID the client already holds for this authorization server; its client ID metadata document URL, if the metadata says `client_id_metadata_document_supported`; a `POST /register` if there is a `registration_endpoint`; and as a last resort, asking the user to type client details in.
+
+**Steps 6 and 7: the browser.** The client opens the browser at the authorization endpoint. Line breaks added for reading:
+
+```text
+https://login.photodrop.example/authorize
+  ?response_type=code
+  &client_id=https%3A%2F%2Fassistant.example%2Foauth%2Fclient-metadata.json
+  &redirect_uri=http%3A%2F%2F127.0.0.1%3A33418%2Fcallback
+  &scope=albums.read%20photos.read
+  &state=Vq3tS8...
+  &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+  &code_challenge_method=S256
+  &resource=https%3A%2F%2Fmcp.photodrop.example%2Fmcp
+```
+
+Asha signs in and consents; the browser is redirected to `http://127.0.0.1:33418/callback?code=...&state=...&iss=https%3A%2F%2Flogin.photodrop.example`, where the client is listening. Before it uses the code, the client checks `state`, and checks that `iss` names the authorization server it started with (Part 3).
+
+**Steps 8 and 9: the token request and response.**
+
+```http
+POST /token HTTP/1.1
+Host: login.photodrop.example
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code&code=SplxlOBeZQQYbYS6WxSbIA
+&redirect_uri=http%3A%2F%2F127.0.0.1%3A33418%2Fcallback
+&client_id=https%3A%2F%2Fassistant.example%2Foauth%2Fclient-metadata.json
+&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
+&resource=https%3A%2F%2Fmcp.photodrop.example%2Fmcp
+```
+
+```json
+{
+  "access_token": "eyJhbGciOiJSUzI1NiIsImtpZCI6InBob3RvZHJvcC0yMDI2LTEyIn0...",
+  "token_type": "Bearer",
+  "expires_in": 3600,
+  "refresh_token": "8xLOxBtZp8",
+  "scope": "albums.read photos.read"
+}
+```
+
+Inside the access token, `aud` is `https://mcp.photodrop.example/mcp`: the value of `resource`.
+
+**Step 10: every MCP request from now on.**
+
+```http
+POST /mcp HTTP/1.1
+Host: mcp.photodrop.example
+Authorization: Bearer eyJhbGciOiJSUzI1NiIsImtpZCI6InBob3RvZHJvcC0yMDI2LTEyIn0...
+Content-Type: application/json
+Accept: application/json, text/event-stream
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: tools/list
+
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{ ... }}}
+```
+
+The specification is explicit that authorization MUST be included in **every** HTTP request from client to server. In 2026-07-28 there is no protocol session left to lean on, so this follows naturally; the 2025-11-25 text added "even if they are part of the same logical session", because an `Mcp-Session-Id` header existed then and was sometimes mistaken for a credential.
+
+### Which standard each step comes from
+
+| Step | What happens | Defined by | MCP strength |
+| --- | --- | --- | --- |
+| 1-2 | 401 with `WWW-Authenticate` and `resource_metadata` | RFC 6750 (bearer tokens, the header), RFC 9728 section 5 (the `resource_metadata` parameter) | MUST support (one of two mechanisms) |
+| 2 | `scope` in the challenge | RFC 6750 section 3 | SHOULD |
+| 3 | Protected Resource Metadata | RFC 9728 | MUST |
+| 4 | Authorization server metadata | RFC 8414, or OpenID Connect Discovery 1.0 | MUST (at least one) |
+| 5 | Client identification | Pre-registration (OAuth core); client ID metadata documents (IETF draft); RFC 7591 dynamic registration | SHOULD for metadata documents, MAY (deprecated) for registration |
+| 6-7 | Authorization request, sign-in, consent, code | OAuth 2.1 (draft 13), section 4.1 | MUST |
+| 7 | `iss` in the authorization response | RFC 9207 | SHOULD send; MUST check |
+| 6, 8 | PKCE `code_challenge` and `code_verifier` | RFC 7636, as required by OAuth 2.1 | MUST, with `S256` |
+| 6, 8 | `resource` parameter | RFC 8707 | MUST |
+| 9 | Access token with the MCP server as audience | OAuth 2.1; RFC 8707; RFC 9068 for JWT access tokens | MUST validate |
+| 10 | Bearer token in the header | OAuth 2.1 section 5.1.1 (from RFC 6750) | MUST |
+
+OAuth 2.1 deserves a word. It is not yet an RFC: the specification pins **draft 13** of it. OAuth 2.1 is OAuth 2.0 with the lessons of a decade folded in: PKCE required, the implicit and password grants removed, exact redirect URI matching. The OAuth topic's Part 11 covers it.
+
+## When it goes wrong: the three status codes
+
+The specification gives each kind of failure its own status code:
+
+| Status | Meaning in MCP | Typical cause | What the client does |
+| --- | --- | --- | --- |
+| **401 Unauthorized** | "Authorization required, or this token is invalid" | No token, expired token, bad signature, wrong audience | Discover (first time), refresh, or sign in again |
+| **403 Forbidden** | "Valid token, but not enough permission" | Missing scope for this tool | Step-up: ask for more scope (Part 7) |
+| **400 Bad Request** | "The authorization request itself is malformed" | Missing or broken parameters | Fix the request; nothing to retry |
+
+The difference between 401 and 403 is the one to remember. A 401 means "who is this?"; a 403 means "known caller, and the answer is no". A server that answers missing scope with 401 sends clients into a loop of signing in again and getting the same token.
+
+## Rules that apply everywhere
+
+A few rules in the specification are not tied to one step:
+
+- **HTTPS everywhere on the authorization side.** All authorization server endpoints MUST be served over HTTPS.
+- **Redirect URIs are `localhost` or HTTPS.** Nothing else. A desktop host that receives the code on `http://127.0.0.1:33418/callback` is fine; `http://assistant.example/callback` is not.
+- **Tokens never in URLs.** Access tokens MUST NOT be included in the query string; URLs end up in logs, browser history and proxy caches.
+- **Secure token storage.** Clients and servers MUST store tokens securely; a token in a log file is a stolen token. The JWT topic's [Part 8](/notes/jwt/where-the-client-keeps-the-token) covers where a client keeps one.
+- **Short-lived access tokens, rotated refresh tokens.** Authorization servers SHOULD issue short-lived access tokens and MUST rotate refresh tokens issued to public clients.
+
+## Hands-on: watch steps 1 to 3
+
+MCP Part 9 built HelloMcpHttp, protected by the SDK's test authorization server, at `http://localhost:5000/mcp`. Start it (the test authorization server does not need to be running for these two requests), then make the first request of the journey with `curl.exe`. The `-i` switch prints the response headers. The body is an empty JSON object, because the server rejects the request before it reads the body:
+
+```powershell
+curl.exe -i -X POST http://localhost:5000/mcp `
+  -H "Content-Type: application/json" `
+  -H "Accept: application/json, text/event-stream" `
+  -d "{}"
+```
+
+The response has no body, a 401 status and one header that matters:
+
+```text
+HTTP/1.1 401 Unauthorized
+Content-Length: 0
+WWW-Authenticate: Bearer resource_metadata="http://localhost:5000/.well-known/oauth-protected-resource/mcp"
+```
+
+Copy the `resource_metadata` value and fetch it:
+
+```powershell
+curl.exe -s http://localhost:5000/.well-known/oauth-protected-resource/mcp
+```
+
+```json
+{"resource":"http://localhost:5000/mcp","authorization_servers":["https://localhost:7029"],"bearer_methods_supported":["header"],"scopes_supported":["mcp:tools"]}
+```
+
+Three things to notice, each the subject of a later part:
+
+1. The metadata URL is the server's URL with `/.well-known/oauth-protected-resource` **inserted** between the host and the path `/mcp`. Part 2 explains the rule.
+2. There is no `scope` in the challenge. The SDK writes only `resource_metadata`; the specification says a server SHOULD add `scope`. Part 2 adds it by hand.
+3. The server is on plain `http://`. That was acceptable for a laptop demo in MCP Part 9, but the authorization server endpoints MUST be HTTPS, and a production MCP server is HTTPS too. From Part 2 on, PhotoDrop.Mcp runs on `https://localhost:7400`.
+
+If you prefer Edge DevTools to the command line, open `http://localhost:5000/.well-known/oauth-protected-resource/mcp` in Edge with the **Network** tab open, then select the request: the **Headers** pane shows the request and response headers, and **Response** shows the JSON.
+
+## Common questions
+
+**Is the MCP server an OAuth client or a resource server?**
+A resource server, toward the MCP clients that call it. If it later calls another API, it becomes a client of that API's authorization server too, with a separate token. Parts 8 and 9 cover that second role. The two roles never share a token.
+
+**Can the MCP server and the authorization server be the same application?**
+They can share a machine or even a process; the specification allows the authorization server to be "hosted with the resource server". What must stay separate is the logic: the MCP server's metadata names an authorization server, and the MCP server validates tokens like any resource server would.
+
+**Does a stdio server need any of this?**
+No. The specification says stdio implementations SHOULD NOT follow it and should take credentials from the environment, because the server is a local process started by the user's own host.
+
+**Why does the first request fail on purpose?**
+Because the client knows nothing but the URL. The 401 is the cheapest way for the server to say "authentication needed, and here is where to start". The specification also lets a client find the metadata at a well-known URL without a failed request first; Part 2 covers both.
+
+**Is OAuth 2.1 a finished standard?**
+Not yet. The MCP specification references OAuth 2.1 draft 13, an IETF draft that consolidates OAuth 2.0 and its security updates. The rules MCP takes from it (PKCE, exact redirect matching, no implicit grant) are stable and widely implemented.
+
+**What is the difference between 401 and 403 here?**
+401 means the server could not accept the token at all: missing, expired, forged or for another audience. 403 means the token is fine but lacks a permission the request needs. Clients react differently: a 401 leads to signing in or refreshing, a 403 to asking for more scope.
+
+**Does every request really need the token, even after the first one succeeded?**
+Yes. The specification says authorization MUST be included in every HTTP request from client to server. The server remembers nothing between requests, and under older revisions a session id identified a conversation but proved nothing about who was speaking.
+
+**A server or client was built for 2025-11-25. Will it work with a 2026-07-28 peer?**
+Usually, for authorization. The discovery documents, PKCE, the `resource` parameter and the token checks are the same. The differences are on the edges: a 2026-07-28 client rejects an authorization response whose `iss` does not match, an older client may still use dynamic registration where a metadata document would do, and the scopes a client asks for on step-up may differ. The changes are listed in the revision table at the top of this part and explained in the part that teaches each rule.
+
+## Further reading
+
+- [MCP specification 2026-07-28: Authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization), the current revision, with its three sub-pages on discovery, client registration and security considerations
+- [MCP specification 2026-07-28: Key changes](https://modelcontextprotocol.io/specification/2026-07-28/changelog)
+- [MCP specification 2025-11-25: Authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization), the previous revision
+- [MCP specification 2025-06-18: Authorization](https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization)
+- [MCP specification 2025-03-26: Authorization](https://modelcontextprotocol.io/specification/2025-03-26/basic/authorization), the first revision with authorization
+- [RFC 9207: OAuth 2.0 Authorization Server Issuer Identification](https://datatracker.ietf.org/doc/html/rfc9207)
+- [OAuth 2.1, draft 13](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1-13)
+- [RFC 9728: OAuth 2.0 Protected Resource Metadata](https://datatracker.ietf.org/doc/html/rfc9728)
+- [RFC 8414: OAuth 2.0 Authorization Server Metadata](https://datatracker.ietf.org/doc/html/rfc8414)
+- [RFC 8707: Resource Indicators for OAuth 2.0](https://datatracker.ietf.org/doc/html/rfc8707)
+- [RFC 6750: The OAuth 2.0 Authorization Framework: Bearer Token Usage](https://datatracker.ietf.org/doc/html/rfc6750)

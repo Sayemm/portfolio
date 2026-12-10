@@ -1,0 +1,632 @@
+---
+title: "Token exchange and on-behalf-of: a new token for the next hop"
+date: 2026-12-10
+status: written
+minutes: 21
+order: 9
+lead: "When an MCP server needs to call another API for the user, it trades the token it received for a new one addressed to that API. This part teaches RFC 8693 token exchange field by field (subject and actor tokens, token types, delegation versus impersonation, the act claim), adds an exchange endpoint to ToyAuth with a real policy behind it, has PhotoDrop.Mcp call PhotoDrop.Api with an exchanged token, and then shows Microsoft Entra's on-behalf-of flow, the same idea in a product, with Microsoft.Identity.Web."
+---
+
+Part 8 ended with a rule and a gap. The rule: PhotoDrop.Mcp must not forward Asha's token to PhotoDrop.Api. The gap: it still needs to call the API, as Asha, with something the API will accept.
+
+The cleanest answer keeps the user's identity signed and verifiable at every hop. PhotoDrop.Mcp goes back to the authorization server and asks, in effect, for a swap: here is the token Asha's assistant sent; the caller is PhotoDrop.Mcp; please issue a token for PhotoDrop.Api, for Asha, with no more than she already allowed. The authorization server checks all of that and, if its policy agrees, issues a new token: audience PhotoDrop.Api, subject Asha, and a note saying PhotoDrop.Mcp is the one acting.
+
+That request is a **token exchange**. OAuth standardizes it in RFC 8693, "OAuth 2.0 Token Exchange". Microsoft Entra offers the same idea under the name **on-behalf-of** (OBO). This part builds the standard version into ToyAuth first, so every field is visible, then maps it onto Entra.
+
+<Diagram title="Token exchange between two hops">
+  <DiagramRow>
+    <DiagramNode title="AI host" sub="token A" items="aud = MCP server, sub = Asha" />
+    <DiagramArrow label="tool call" />
+    <DiagramNode title="PhotoDrop.Mcp" sub="validates token A" items="authenticates as itself" />
+    <DiagramArrow label="exchange A" />
+    <DiagramNode title="Authorization server" sub="checks policy" items="issues token B" />
+  </DiagramRow>
+  <DiagramArrow down label="token B" />
+  <DiagramRow>
+    <DiagramNode title="PhotoDrop.Api" sub="validates token B" items="aud = API, sub = Asha, act = PhotoDrop.Mcp" />
+  </DiagramRow>
+</Diagram>
+
+## The request
+
+A token exchange is an ordinary `POST` to the authorization server's token endpoint, with a new grant type. RFC 8693 defines these parameters:
+
+| Parameter | Status | Meaning |
+| --- | --- | --- |
+| `grant_type` | Required | `urn:ietf:params:oauth:grant-type:token-exchange` |
+| `subject_token` | Required | "A security token that represents the identity of the party on behalf of whom the request is being made": here, the token the MCP server received |
+| `subject_token_type` | Required | What kind of token `subject_token` is (see the next table) |
+| `resource` | Optional | A URI for "the target service or resource where the client intends to use the requested security token" |
+| `audience` | Optional | "The logical name of the target service", for targets identified by name rather than URI |
+| `scope` | Optional | The scopes wanted on the new token |
+| `requested_token_type` | Optional | What kind of token the client wants back |
+| `actor_token` | Optional | "A security token that represents the identity of the acting party" |
+| `actor_token_type` | Conditional | Required when `actor_token` is present, and must not be sent otherwise |
+
+The client making the exchange (PhotoDrop.Mcp) authenticates to the token endpoint in the usual way for a confidential client, as [OAuth Part 5](/notes/oauth/clients-public-and-confidential) described: a client secret in the lab, a certificate or `private_key_jwt` in production. RFC 8693 leaves the supported client authentication methods, and whether to allow unauthenticated clients, to the authorization server; for an MCP server calling an API, requiring authentication is the only sensible choice, because the exchange is only as trustworthy as the party asking for it.
+
+### Token type identifiers
+
+Token exchange is not limited to OAuth access tokens; it can exchange ID tokens, SAML assertions, or any JWT. The `*_token_type` parameters say which. RFC 8693 registers these identifiers:
+
+| Identifier | Means |
+| --- | --- |
+| `urn:ietf:params:oauth:token-type:access_token` | An OAuth 2.0 access token issued by the given authorization server |
+| `urn:ietf:params:oauth:token-type:refresh_token` | An OAuth 2.0 refresh token issued by the given authorization server |
+| `urn:ietf:params:oauth:token-type:id_token` | An OpenID Connect ID token |
+| `urn:ietf:params:oauth:token-type:saml1` and `...:saml2` | A Base64URL-encoded SAML 1.1 or 2.0 assertion |
+| `urn:ietf:params:oauth:token-type:jwt` | A JWT |
+
+For MCP, the subject token is an access token and so is the requested one.
+
+### `resource`, `audience` and `scope`
+
+Three parameters describe the target, and they combine:
+
+- **`resource`** is a URI, the same idea as RFC 8707's resource indicator from Part 6. PhotoDrop.Mcp sends `resource=https://localhost:7200`.
+- **`audience`** is a logical name, useful when the target is known by a name the authorization server understands rather than a URL.
+- **`scope`** narrows what the new token allows at that target.
+
+The RFC lets the authorization server decide how to combine them; when it cannot issue a token for the requested target, the error code is `invalid_target`.
+
+## The response
+
+A successful exchange returns JSON much like any token response, with one extra field:
+
+| Field | Status | Meaning |
+| --- | --- | --- |
+| `access_token` | Required | The new token. (The name is historical: it holds whatever was issued.) |
+| `issued_token_type` | Required | The identifier of what was actually issued |
+| `token_type` | Required | How to use it, normally `Bearer`; `N_A` if the issued token is not an access token |
+| `expires_in` | Recommended | Lifetime in seconds |
+| `scope` | Optional if identical to what was requested | The granted scope |
+| `refresh_token` | Optional | Usually not issued: the RFC notes a refresh token "will typically not be issued" when exchanging one temporary credential for another |
+
+That last point matters for design. The exchanged token is short-lived and tied to the subject token. When it expires, the MCP server exchanges again, using whatever fresh token the host sends next, rather than holding a long-lived credential of its own for Asha.
+
+## Delegation and impersonation
+
+RFC 8693 distinguishes two meanings an exchanged token can have. This distinction is the heart of the standard.
+
+| | Impersonation | Delegation |
+| --- | --- | --- |
+| RFC 8693 wording | "When principal A impersonates principal B, A is given all the rights that B has within some defined rights context" | "Principal A still has its own identity separate from B", acting as B's agent |
+| What the token says | "This is Asha" | "This is Asha, and PhotoDrop.Mcp is acting for her" |
+| Can the API tell a service is involved? | No | Yes |
+| Audit line | "Asha listed her albums" | "PhotoDrop.Mcp listed Asha's albums on her behalf" |
+
+Impersonation is indistinguishable, at the API, from Asha calling directly. Delegation keeps both identities, which is what Part 8's audit table asked for. PhotoDrop uses delegation.
+
+### The `act` claim
+
+Delegation is expressed in a JWT with the `act` (actor) claim, defined by RFC 8693: it "provides a means within a JWT to express that delegation has occurred". Its value is a JSON object whose `sub` identifies the actor:
+
+```json
+{
+  "aud": "https://localhost:7200",
+  "iss": "https://localhost:7300",
+  "sub": "user-1042",
+  "scope": "albums.read",
+  "client_id": "photodrop-mcp",
+  "act": { "sub": "photodrop-mcp" }
+}
+```
+
+Read it as: the subject is `user-1042` (Asha); the party currently acting for her is `photodrop-mcp`.
+
+Chains of delegation nest. If PhotoDrop.Api in turn exchanged this token to call a thumbnail service, the new token might say that the current actor is PhotoDrop.Api, and the actor before it was PhotoDrop.Mcp:
+
+```json
+{
+  "sub": "user-1042",
+  "act": {
+    "sub": "https://localhost:7200",
+    "act": { "sub": "photodrop-mcp" }
+  }
+}
+```
+
+The RFC is specific about how to use this: for access control, the consumer of a token **MUST** only consider the token's top-level claims and the **current** actor (the outermost `act`); prior actors in nested `act` claims are informational, useful for audit, and not for access decisions.
+
+### `may_act`
+
+RFC 8693 also defines a `may_act` claim, placed in a subject token to say in advance which party is allowed to act for the subject. An authorization server can use it as one input when deciding whether to allow an exchange. ToyAuth does not use it; it keeps its rules in its own configuration, below.
+
+### When `actor_token` is used
+
+In PhotoDrop's exchange, the actor is the client making the request, already identified by its client authentication, so no `actor_token` is needed. The `actor_token` parameter exists for cases where the acting party proves its identity with a separate token, for example a workload credential issued by some other system. When it is present, the authorization server validates it too, and typically uses its subject in the `act` claim.
+
+## The policy is the hard part
+
+RFC 8693 defines the message format. It does not say who may exchange what; that is left to the deployment. An authorization server that exchanged any valid token for any target would recreate the passthrough problem with extra steps. ToyAuth's policy, and the questions any real authorization server must answer:
+
+| Question | ToyAuth's answer |
+| --- | --- |
+| Who may exchange tokens? | Only confidential clients with an explicit exchange policy: `photodrop-mcp` |
+| Which subject tokens are acceptable? | Only access tokens ToyAuth issued, valid now, whose audience is the exchanging client's **own** resource (`https://localhost:7400/mcp` for `photodrop-mcp`) |
+| Which targets may be requested? | Only those listed for that client: `https://localhost:7200` |
+| Which scopes? | The intersection of what was requested, what the subject token carries, and what the client may hold. Never more than the user granted |
+| How long does the new token live? | Five minutes, shorter than ordinary access tokens |
+| Refresh token? | No |
+
+The second row is the one that makes exchange safe in an MCP setting. PhotoDrop.Mcp may only exchange tokens that were issued **to PhotoDrop.Mcp**. A token PrintShop received for the API, or one stolen from anywhere else, cannot be laundered through PhotoDrop.Mcp, because its audience is wrong. It is the audience rule from Part 6, applied by the authorization server.
+
+## Adding token exchange to ToyAuth
+
+As in Part 6, these snippets show only what is added to ToyAuth from OAuth Part 12, and they assume Part 6's `ResourceIndicator` class is in place. Everything else, including client authentication, comes from Part 12 unchanged.
+
+### 1. Register PhotoDrop.Mcp as a confidential client
+
+PhotoDrop.Mcp needs an entry in `Clients.All` in `Model.cs`, the dictionary of `Client` records from OAuth Part 12. It never runs the authorization code flow, so it has no redirect URIs; it has a secret, stored as a hash with Part 12's `Secrets.Hash`, and the scopes it may ever hold:
+
+```csharp
+// MCP OAuth Part 9: PhotoDrop.Mcp, which only ever exchanges tokens.
+["photodrop-mcp"] = new Client(
+    ClientId: "photodrop-mcp",
+    Name: "PhotoDrop MCP server",
+    RedirectUris: [],
+    IsPublic: false,
+    SecretHash: Secrets.Hash("mcp-demo-secret-change-me"),
+    AllowedScopes: ["albums.read", "albums.write"]),
+```
+
+A single SHA-256 is enough for a long random secret, as Part 12 explains; a real system would rather give the MCP server a certificate or a federated credential (OAuth Part 5) than a secret at all.
+
+### 2. The exchange policy and the handler
+
+A new file, `TokenExchange.cs`, holds the policy table from the previous section and the handler that applies it step by step:
+
+```csharp
+using System.Text.Json;
+
+namespace ToyAuth;
+
+// Which subject tokens a client may exchange, and for which targets.
+public sealed record ExchangePolicy(string AcceptedSubjectAudience, string[] AllowedTargets);
+
+public static class TokenExchange
+{
+    public const string GrantType = "urn:ietf:params:oauth:grant-type:token-exchange";
+    const string AccessTokenType = "urn:ietf:params:oauth:token-type:access_token";
+
+    static readonly Dictionary<string, ExchangePolicy> Policies = new()
+    {
+        ["photodrop-mcp"] = new(AcceptedSubjectAudience: "https://localhost:7400/mcp",
+                                AllowedTargets: ["https://localhost:7200"]),
+    };
+
+    // RFC 8693. TokenEndpoint.Handle has already authenticated the client.
+    public static IResult Handle(Client client, IFormCollection form, TokenIssuer issuer)
+    {
+        // 1. Only a confidential client with a policy may exchange.
+        if (client.IsPublic)
+            return TokenEndpoint.Error("unauthorized_client", "Public clients cannot exchange tokens.");
+        if (!Policies.TryGetValue(client.ClientId, out var policy))
+            return TokenEndpoint.Error("unauthorized_client", "This client may not exchange tokens.");
+
+        // 2. Only access tokens are accepted as the subject token here.
+        if (form["subject_token_type"] != AccessTokenType)
+            return TokenEndpoint.Error("invalid_request", "subject_token_type must be an access token.");
+
+        // 3. A token ToyAuth issued (signature, type, issuer, expiry, not revoked) ...
+        if (issuer.ReadValidAccessToken(form["subject_token"].ToString()) is not JsonElement subjectToken
+            // ... and issued to the exchanging client's own resource.
+            || subjectToken.GetProperty("aud").GetString() != policy.AcceptedSubjectAudience)
+            return TokenEndpoint.Error("invalid_request", "subject_token is not valid.");
+
+        string subject = subjectToken.GetProperty("sub").GetString()!;
+        string[] subjectScopes = subjectToken.GetProperty("scope").GetString()!.Split(' ');
+
+        // 4. The target must be one this client may obtain tokens for.
+        string? target = ResourceIndicator.Normalize(form["resource"].ToString());
+        if (target is null || !policy.AllowedTargets.Contains(target))
+            return TokenEndpoint.Error("invalid_target", "This client may not obtain tokens for that resource.");
+
+        // 5. Scopes: never more than the user granted, never more than the client may hold.
+        string[] requested = form["scope"].ToString().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (requested.Length == 0) requested = subjectScopes;
+        string[] granted = requested.Where(s => subjectScopes.Contains(s) && client.AllowedScopes.Contains(s)).ToArray();
+        if (granted.Length == 0)
+            return TokenEndpoint.Error("invalid_scope", "No requested scope can be granted.");
+
+        // 6. A short-lived delegated token naming both the user and the actor. No refresh token.
+        return Results.Json(new Dictionary<string, object>
+        {
+            ["access_token"] = issuer.IssueDelegatedToken(subject, target, granted, client.ClientId, actor: client.ClientId),
+            ["issued_token_type"] = AccessTokenType,
+            ["token_type"] = "Bearer",
+            ["expires_in"] = (int)TokenIssuer.DelegatedTokenLifetime.TotalSeconds,
+            ["scope"] = string.Join(' ', granted),
+        });
+    }
+}
+```
+
+Step 3 reuses `ReadValidAccessToken`, the validator Part 12 wrote for ToyAuth's own `/userinfo` and `/introspect`: it checks the signature with ToyAuth's key, the `at+jwt` type, the issuer, the expiry and the revocation list. The one check it does not make is the audience, and here the audience is the whole point: not ToyAuth itself, but the exchanging client's resource. ToyAuth is asking "was this token issued to the service now asking to exchange it?". The error codes follow the RFC: `invalid_request` for a bad subject token, `invalid_target` for a target the client may not have.
+
+### 3. A new branch in `/token`
+
+Part 12's `TokenEndpoint.Handle` authenticates the client first (with `client_secret_basic` or `client_secret_post`), then dispatches on `grant_type`. One more case routes the exchange grant to the new handler:
+
+```csharp
+return form["grant_type"].ToString() switch
+{
+    "authorization_code" => RedeemCode(client, form, issuer),
+    "refresh_token" => Refresh(client, form, issuer),
+    "client_credentials" => ClientCredentials(client, form, issuer),
+    TokenExchange.GrantType => TokenExchange.Handle(client, form, issuer),   // new
+    _ => Error("unsupported_grant_type", "Use authorization_code, refresh_token or client_credentials."),
+};
+```
+
+Because authentication happens before the switch, a wrong secret never reaches the exchange handler: it ends in Part 12's `invalid_client` with a 401.
+
+### 4. `TokenIssuer` learns about actors
+
+`IssueAccessToken(subject, audience, scopes, clientId)` keeps its signature. In `TokenIssuer.cs`, add a lifetime next to `AccessTokenLifetime` and a second public method, built like `IssueAccessToken` with one more claim:
+
+```csharp
+public static readonly TimeSpan DelegatedTokenLifetime = TimeSpan.FromMinutes(5);
+
+// Token exchange (RFC 8693): an access token that also names the party acting for the user.
+public string IssueDelegatedToken(string subject, string audience, string[] scopes, string clientId, string actor)
+{
+    var now = DateTimeOffset.UtcNow;
+    var payload = new Dictionary<string, object>
+    {
+        ["iss"] = Issuer,
+        ["sub"] = subject,
+        ["aud"] = audience,
+        ["client_id"] = clientId,
+        ["scope"] = string.Join(' ', scopes),
+        ["iat"] = now.ToUnixTimeSeconds(),
+        ["exp"] = now.Add(DelegatedTokenLifetime).ToUnixTimeSeconds(),
+        ["jti"] = Guid.NewGuid().ToString("N"),
+        ["act"] = new Dictionary<string, object> { ["sub"] = actor },
+    };
+    return Sign("at+jwt", payload);
+}
+```
+
+A nested dictionary becomes a nested JSON object in the payload, which is exactly the shape of `act`. `Sign` is Part 12's private method, so the delegated token gets the same header, key and `kid` as every other access token.
+
+### 5. Advertise it
+
+Finally, ToyAuth's `metadata` object in `Program.cs` adds the new grant to `grant_types_supported`, so clients and tools can see it is available:
+
+```csharp
+grant_types_supported = new[] { "authorization_code", "refresh_token", "client_credentials",
+                                "urn:ietf:params:oauth:grant-type:token-exchange" },
+```
+
+## PhotoDrop.Mcp calls PhotoDrop.Api
+
+On the MCP server side, one small service does the exchange and caches the result:
+
+```csharp
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Serialization;
+
+namespace PhotoDrop.Mcp;
+
+// Exchanges the token the MCP server received for a new token meant for PhotoDrop.Api (RFC 8693).
+public sealed class DownstreamTokenProvider(IHttpClientFactory httpClientFactory, IConfiguration config)
+{
+    private readonly ConcurrentDictionary<string, (string Token, DateTimeOffset ExpiresAt)> _cache = new();
+
+    public async Task<string> GetTokenForApiAsync(string incomingToken, string userId, string scope, CancellationToken ct)
+    {
+        // Key on the user, the scope and a hash of the incoming token (never the token itself).
+        var tokenHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(incomingToken)));
+        var cacheKey = $"{userId}|{scope}|{tokenHash}";
+        if (_cache.TryGetValue(cacheKey, out var cached) && cached.ExpiresAt > DateTimeOffset.UtcNow.AddSeconds(30))
+            return cached.Token;
+
+        var http = httpClientFactory.CreateClient();
+        var response = await http.PostAsync("https://localhost:7300/token", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["grant_type"] = "urn:ietf:params:oauth:grant-type:token-exchange",
+            ["subject_token"] = incomingToken,
+            ["subject_token_type"] = "urn:ietf:params:oauth:token-type:access_token",
+            ["requested_token_type"] = "urn:ietf:params:oauth:token-type:access_token",
+            ["resource"] = "https://localhost:7200",
+            ["scope"] = scope,
+            ["client_id"] = "photodrop-mcp",
+            ["client_secret"] = config["ToyAuth:ClientSecret"] ?? "mcp-demo-secret-change-me",
+        }), ct);
+
+        if (!response.IsSuccessStatusCode)
+            throw new InvalidOperationException($"Token exchange failed: {await response.Content.ReadAsStringAsync(ct)}");
+
+        var body = (await response.Content.ReadFromJsonAsync<ExchangeResponse>(ct))!;
+        _cache[cacheKey] = (body.AccessToken, DateTimeOffset.UtcNow.AddSeconds(body.ExpiresIn));
+        return body.AccessToken;
+    }
+
+    private sealed record ExchangeResponse(
+        [property: JsonPropertyName("access_token")] string AccessToken,
+        [property: JsonPropertyName("issued_token_type")] string IssuedTokenType,
+        [property: JsonPropertyName("expires_in")] int ExpiresIn);
+}
+```
+
+The details worth noticing:
+
+- **The cache key includes a hash of the incoming token.** Two different incoming tokens for the same user get separate entries, so a token with fewer scopes never picks up a cached result from one with more. Hashing means the cache never holds the incoming token itself.
+- **Expiry with a margin.** A cached token is reused only if it has at least 30 seconds left, so it does not expire on its way to the API.
+- **The secret comes from configuration.** The fallback string is for the lab only; in production it would come from a secret store, or the client would authenticate with a certificate instead.
+
+It is registered as a singleton next to an `HttpClient` factory:
+
+```csharp
+builder.Services.AddHttpClient();
+builder.Services.AddSingleton<DownstreamTokenProvider>();
+```
+
+The tool now asks for a token for the API and uses it, instead of forwarding:
+
+```csharp
+[McpServerToolType]
+public sealed class AlbumTools(IHttpContextAccessor accessor, IHttpClientFactory httpClientFactory, DownstreamTokenProvider tokens)
+{
+    [McpServerTool(Name = "list_albums", ReadOnly = true)]
+    [Description("Lists the signed-in PhotoDrop user's albums.")]
+    public async Task<string> ListAlbums(CancellationToken ct)
+    {
+        var http = accessor.HttpContext!;
+        var userId = http.User.FindFirst("sub")!.Value;
+        var incoming = http.Request.Headers.Authorization.ToString()["Bearer ".Length..];
+
+        var apiToken = await tokens.GetTokenForApiAsync(incoming, userId, "albums.read", ct);
+
+        var client = httpClientFactory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiToken);
+        return await client.GetStringAsync("https://localhost:7200/albums", ct);
+    }
+}
+```
+
+The incoming token is read from the header only to be handed to the authorization server, its issuer. It never goes to the API.
+
+## PhotoDrop.Api sees who is acting
+
+PhotoDrop.Api's validation from Part 8 needs no change: the exchanged token has the API's audience. The endpoint can now also read the actor, and log it:
+
+```csharp
+app.MapGet("/albums", (ClaimsPrincipal user, ILogger<Program> log) =>
+{
+    var subject = user.FindFirstValue("sub")!;
+    var actor = ActorOf(user);
+    log.LogInformation("GET /albums for {Subject} via {Actor} (client {ClientId})",
+        subject, actor ?? "(direct)", user.FindFirstValue("client_id"));
+    return albums.TryGetValue(subject, out var list) ? Results.Ok(list) : Results.Ok(Array.Empty<string>());
+}).RequireAuthorization("albums.read");
+
+static string? ActorOf(ClaimsPrincipal user)
+{
+    var act = user.FindFirstValue("act");
+    if (act is null) return null;
+    using var doc = JsonDocument.Parse(act);
+    return doc.RootElement.GetProperty("sub").GetString();
+}
+```
+
+With `MapInboundClaims = false`, the JWT bearer handler turns the `act` object into a single claim whose value is the JSON text, so `ActorOf` parses it. The `albums.read` policy checks the token's `scope` claim, as in JWT Part 11.
+
+## Running it
+
+With ToyAuth, PhotoDrop.Api and PhotoDrop.Mcp running, the lab script from Part 6 signs Asha in for the MCP server and calls the tool:
+
+```powershell
+$readToken = Get-ToyAuthToken 'albums.read' $mcpResource
+Invoke-Tool $readToken 'list_albums'
+```
+
+```text
+event: message
+data: {"result":{"content":[{"type":"text","text":"["Lisbon 2026","Garden"]"}],"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"PhotoDrop.Mcp","version":"1.0.0.0"}}},"id":1,"jsonrpc":"2.0"}
+```
+
+And PhotoDrop.Api's console shows who really called it:
+
+```text
+info: Program[0]
+      GET /albums for user-1042 via photodrop-mcp (client photodrop-mcp)
+```
+
+To see the exchanged token itself, the script can make the exchange directly, as PhotoDrop.Mcp does, asking for more than Asha granted:
+
+```powershell
+$exchanged = Invoke-RestMethod -Method Post -Uri "$toyAuth/token" -Body @{
+    grant_type = 'urn:ietf:params:oauth:grant-type:token-exchange'; client_id = 'photodrop-mcp'
+    client_secret = 'mcp-demo-secret-change-me'
+    subject_token = $readToken; subject_token_type = 'urn:ietf:params:oauth:token-type:access_token'
+    requested_token_type = 'urn:ietf:params:oauth:token-type:access_token'
+    resource = 'https://localhost:7200'; scope = 'albums.read albums.write'
+}
+$exchanged | Format-List issued_token_type, token_type, expires_in, scope
+ConvertFrom-Base64Url $exchanged.access_token.Split('.')[1]
+```
+
+```text
+issued_token_type : urn:ietf:params:oauth:token-type:access_token
+token_type        : Bearer
+expires_in        : 300
+scope             : albums.read
+
+{"iss":"https://localhost:7300","sub":"user-1042","aud":"https://localhost:7200","client_id":"photodrop-mcp","scope":"albums.read","iat":1796929113,"exp":1796929413,"jti":"9c5b50bf2e8046c5af2a32602b5f6615","act":{"sub":"photodrop-mcp"}}
+```
+
+`albums.write` was requested and silently dropped: Asha's token only carried `albums.read`, so the exchanged token cannot carry more. Because the granted scope differs from the requested one, the response includes `scope`, as the RFC requires.
+
+Two refusals complete the picture. The AI host, a public client, tries to exchange its own token for an API token, and a stolen token issued for the API is presented by PhotoDrop.Mcp:
+
+```text
+--- exchange attempted directly by the host (public client)
+{"error":"unauthorized_client","error_description":"Public clients cannot exchange tokens."}
+
+--- MCP server tries to exchange a token that was issued for the API
+{"error":"invalid_request","error_description":"subject_token is not valid."}
+```
+
+The first proves that only the confidential, policy-listed client can exchange. The second proves the subject token must have been issued to that client's own resource.
+
+## Microsoft Entra: the on-behalf-of flow
+
+Microsoft Entra ID implements the same idea as the **on-behalf-of (OBO) flow**. Microsoft's documentation describes it as "a web API using an identity other than its own to call another web API", referred to "as delegation in OAuth", with the intent "to pass a user's identity and permissions through the request chain". In the documentation's terms, the MCP server is the **middle-tier** API ("API A") and PhotoDrop.Api is the **downstream** API ("API B").
+
+### The request
+
+The middle tier posts to the tenant's token endpoint, `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token`. With a client secret, the parameters are:
+
+| Parameter | Value | RFC 8693 counterpart |
+| --- | --- | --- |
+| `grant_type` | `urn:ietf:params:oauth:grant-type:jwt-bearer` | `grant_type` (token-exchange) |
+| `client_id` | The middle tier's application (client) ID | Client authentication |
+| `client_secret` | The middle tier's secret (or `client_assertion_type` and `client_assertion` with a certificate) | Client authentication |
+| `assertion` | "The access token that was sent to the middle-tier API" | `subject_token` |
+| `scope` | The downstream API's scopes | `scope` plus `resource` (Entra identifies the API by the scope's prefix) |
+| `requested_token_use` | `on_behalf_of` | No direct counterpart: tells Entra which flow this is |
+
+The success response is a familiar token response (`token_type`, `scope`, `expires_in`, `access_token`, and a `refresh_token` only if `offline_access` was requested).
+
+So OBO is not RFC 8693 on the wire: it uses the JWT bearer grant type with a Microsoft-specific `requested_token_use` parameter. But the shape of the exchange is the same: the middle tier authenticates as itself, presents the user's token, names the downstream API, and receives a new token for it.
+
+### Rules Microsoft documents
+
+The OBO documentation states several rules that line up with ToyAuth's policy table:
+
+| Microsoft's rule | ToyAuth's equivalent |
+| --- | --- |
+| The `assertion` must have an audience (`aud`) claim of the app making the OBO request; an app "can't redeem a token for a different app" and should instead reject it | `ValidAudience = policy.AcceptedSubjectAudience` |
+| OBO "only works for user principals"; an app-only token must not be exchanged, and the client credentials flow should be used instead | Only tokens with a user `sub` from the authorization code flow are useful subject tokens |
+| The middle tier uses only delegated scopes, not application roles; roles "remain attached to the principal (the user) and never to the application" | Scopes are intersected with the user's grant, never widened |
+| Single-page apps should pass their access token to a middle-tier confidential client to perform OBO | Only confidential clients may exchange |
+| Applications with custom signing keys can't be middle-tier APIs in OBO | Not modelled in ToyAuth |
+| Do not send access tokens issued to the middle tier "to anywhere except the intended audience" | Part 8's whole rule |
+
+### Consent for the middle tier
+
+There is one practical difference from ToyAuth. In OBO, the middle tier has no user interface to ask for consent, so the user (or an administrator) must have consented to the middle tier calling the downstream API before the exchange happens. Microsoft documents three ways:
+
+- **`.default` and combined consent**: the middle tier lists the client in its `knownClientApplications`; when the client triggers consent, the prompt covers both the client-to-middle-tier permissions and the middle tier's own required permissions.
+- **Preauthorized applications**: a resource can declare applications that always have permission to receive certain scopes (`preAuthorizedApplications`), with no prompt.
+- **Admin consent**: a tenant administrator grants the middle tier's required permissions for everyone in the tenant.
+
+### When Entra needs the user back
+
+If the downstream API has a Conditional Access policy the user has not satisfied (multifactor authentication, for example), the OBO request fails with `interaction_required` and a `claims` value. Microsoft's guidance is that the middle tier should surface this to the client: reply with HTTP 401 and a `WWW-Authenticate` header containing the error and the claims challenge, so the client can sign the user in again and present the claims. In an MCP server, that means the failure must reach the host's OAuth layer as an HTTP response, the same constraint Part 7 met with scope challenges.
+
+## OBO with Microsoft.Identity.Web
+
+Writing the OBO request by hand is possible, but Microsoft recommends its libraries, and in ASP.NET Core that means **Microsoft.Identity.Web**. Its documentation on calling downstream APIs from web APIs describes the pattern as "your API receives a token from a client and exchanges it for a new token to call another API", and its `IDownstreamApi` service performs the OBO exchange, caches the result per user, and calls the API.
+
+The setup for PhotoDrop.Mcp against Entra needs two packages, `Microsoft.Identity.Web` and `Microsoft.Identity.Web.DownstreamApi` (version 4.19.0 at the time of writing; the second provides `AddDownstreamApis`):
+
+```powershell
+dotnet add package Microsoft.Identity.Web --version 4.19.0
+dotnet add package Microsoft.Identity.Web.DownstreamApi --version 4.19.0
+```
+
+The authentication setup replaces the hand-configured `AddJwtBearer` with Microsoft.Identity.Web's, and turns on token acquisition:
+
+```csharp
+builder.Services.AddAuthentication(options =>
+{
+    options.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme;
+    options.DefaultChallengeScheme = McpAuthenticationDefaults.AuthenticationScheme;
+})
+.AddMicrosoftIdentityWebApi(builder.Configuration.GetSection("AzureAd"))
+    .EnableTokenAcquisitionToCallDownstreamApi()
+    .AddInMemoryTokenCaches();
+
+builder.Services.AddDownstreamApis(builder.Configuration.GetSection("DownstreamApis"));
+```
+
+- `AddMicrosoftIdentityWebApi` validates incoming Entra tokens (issuer, signature, audience) from the `AzureAd` configuration section.
+- `EnableTokenAcquisitionToCallDownstreamApi` lets the app acquire tokens, including through OBO, using the credentials in that section.
+- `AddInMemoryTokenCaches` keeps acquired tokens in memory. Microsoft's documentation describes this as suitable for development only and recommends a distributed cache (`AddDistributedTokenCaches`, backed by Redis, SQL Server or similar) for production APIs with several instances.
+- `AddDownstreamApis` registers named downstream APIs from configuration.
+
+The matching `appsettings.json` shape (identifiers are placeholders, and the secret belongs in a secret store, never in the file):
+
+```json
+{
+  "AzureAd": {
+    "Instance": "https://login.microsoftonline.com/",
+    "TenantId": "<tenant-id>",
+    "ClientId": "<photodrop-mcp-client-id>",
+    "ClientCredentials": [
+      { "SourceType": "ClientSecret", "ClientSecret": "<from a secret store>" }
+    ],
+    "Audience": "<photodrop-mcp-client-id or app ID URI>"
+  },
+  "DownstreamApis": {
+    "PhotoDropApi": {
+      "BaseUrl": "https://api.photodrop.example",
+      "Scopes": [ "api://<photodrop-api-client-id>/Albums.Read" ]
+    }
+  }
+}
+```
+
+The tool then calls the API through `IDownstreamApi`. The `ForUser` methods take the token from the incoming request and perform the OBO exchange behind the scenes:
+
+```csharp
+[McpServerToolType]
+public sealed class AlbumTools(IDownstreamApi downstreamApi)
+{
+    [McpServerTool(Name = "list_albums", ReadOnly = true)]
+    [Description("Lists the signed-in PhotoDrop user's albums.")]
+    public async Task<string[]> ListAlbums(CancellationToken ct)
+    {
+        // On-behalf-of: the incoming token is exchanged for one meant for PhotoDrop.Api.
+        var albums = await downstreamApi.GetForUserAsync<string[]>("PhotoDropApi",
+            options => options.RelativePath = "albums", cancellationToken: ct);
+        return albums ?? [];
+    }
+}
+```
+
+If a tool needs only the `Authorization` header value, for its own `HttpClient`, `IAuthorizationHeaderProvider.CreateAuthorizationHeaderForUserAsync` returns it for a given set of scopes. Either way, the code never touches the incoming token; the library reads it, exchanges it, and caches the result keyed by the user.
+
+This project compiles on .NET 10 with the packages above; running it needs real app registrations in an Entra tenant, which Part 10 sets up. When the exchange needs the user (consent missing, or a Conditional Access challenge), Microsoft.Identity.Web throws `MicrosoftIdentityWebChallengeUserException`; Microsoft's guidance for web APIs is to return an error the client can act on rather than try to redirect, since an API cannot show a sign-in page.
+
+<Callout label="Why it matters">ToyAuth and Entra differ on the wire, but the questions are identical: who may exchange, which incoming tokens are acceptable (only ones addressed to the middle tier), for which targets, with which scopes, and how the downstream API learns who is acting. Knowing the RFC version makes the Entra configuration readable instead of magic.</Callout>
+
+## Common questions
+
+**Is token exchange the same as refreshing a token?**
+No. A refresh gets a new token for the same client and resource, using a refresh token. An exchange turns one party's token into a token for a different resource, presented by a different client (the middle tier), and records that the middle tier is acting.
+
+**Why does the exchanged token have a shorter lifetime?**
+It is a derived credential, useful only while the original request is being served. A short life limits the damage if it leaks, and the MCP server can always exchange again with the next incoming token.
+
+**Should the API trust the `act` claim for access decisions?**
+It can, for the current actor: RFC 8693 says a consumer must only consider the top-level claims and the current actor. For example, PhotoDrop.Api could allow deletes only when there is no actor, meaning only when Asha calls directly. Nested, prior actors are for audit only.
+
+**What is the difference between `resource` and `audience` in the exchange request?**
+`resource` is a URI for the target, like RFC 8707's resource indicator. `audience` is a logical name the authorization server understands. Either, or both, can describe the target; the authorization server decides how to combine them.
+
+**Does Entra support RFC 8693 token exchange?**
+Entra's documented mechanism for this scenario is the on-behalf-of flow, which uses the JWT bearer grant type with `requested_token_use=on_behalf_of` rather than the RFC 8693 grant type. Microsoft's documentation for MCP server authorization in App Service points to "the on-behalf-of flow or another mechanism for explicit delegation" for downstream calls.
+
+**Can the MCP server exchange a token from any client?**
+Only tokens whose audience is the MCP server itself. ToyAuth enforces it with `AcceptedSubjectAudience`, and Entra documents that the assertion's `aud` must be the app making the OBO request.
+
+**What if the user never consented to the MCP server calling the API?**
+In ToyAuth the exchange is governed by policy, so consent for the MCP server covers it. In Entra, consent must exist before OBO: through combined consent with `knownClientApplications`, preauthorization, or admin consent. Without it, the exchange fails and the client must take the user through consent.
+
+## Further reading
+
+- [RFC 8693: OAuth 2.0 Token Exchange](https://datatracker.ietf.org/doc/html/rfc8693)
+- [RFC 8707: Resource Indicators for OAuth 2.0](https://datatracker.ietf.org/doc/html/rfc8707)
+- [MCP specification 2026-07-28: Authorization Security Considerations](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/security-considerations): Access Token Privilege Restriction
+- [Microsoft identity platform and OAuth 2.0 On-Behalf-Of flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-on-behalf-of-flow)
+- [Microsoft.Identity.Web: call downstream APIs from web APIs](https://learn.microsoft.com/en-us/entra/msidweb/call-downstream-apis/from-web-apis)
+- [Microsoft.Identity.Web: token cache overview](https://learn.microsoft.com/en-us/entra/msidweb/authentication/token-cache-overview)
+- [Microsoft.Identity.Web documentation](https://learn.microsoft.com/en-us/entra/msidweb/)
+- [Microsoft Entra app manifest reference](https://learn.microsoft.com/en-us/entra/identity-platform/reference-app-manifest): `knownClientApplications` and `preAuthorizedApplications`
+- [Configure MCP server authorization in Azure App Service](https://learn.microsoft.com/en-us/azure/app-service/configure-authentication-mcp)

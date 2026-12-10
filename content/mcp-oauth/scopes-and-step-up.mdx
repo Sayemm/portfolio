@@ -1,0 +1,493 @@
+---
+title: "Scopes and step-up: asking for little, and more only when needed"
+date: 2026-12-10
+status: written
+minutes: 19
+order: 7
+lead: "A general-purpose AI host knows nothing about PhotoDrop, so it cannot guess which scopes to ask for. The MCP specification gives it a strategy: use the scope in the 401 challenge, otherwise the minimal set in the metadata, and step up with a 403 insufficient_scope challenge when a tool needs more. The server names everything the operation needs in one challenge; the client keeps what it already had by taking the union. This part designs tool-level scopes for PhotoDrop, adds the scope hint to PhotoDrop.Mcp's 401, builds the 403 challenge as middleware, and writes the client side of step-up with retry limits."
+---
+
+Part 6 made sure a token is minted for the right server. This part is about what the token allows **at** that server. [OAuth Part 6](/notes/oauth/scopes-and-consent) covered scopes in general: named permissions such as `albums.read`, requested by the client, shown on the consent screen, granted by the user, and carried in the token's `scope` claim. MCP adds a twist that ordinary OAuth apps never face.
+
+PrintShop is written by people who know PhotoDrop. Its developers read the documentation and hard-code `scope=albums.read photos.read`, because that is what printing a photo book needs. An AI host is the opposite: one program that connects to thousands of servers it has never heard of. It cannot know that PhotoDrop calls its read permission `albums.read` rather than `read:albums` or `photodrop.albums`. The server has to tell it.
+
+## Where a host learns the scope names
+
+There are two places, both from earlier parts:
+
+| Source | When the host sees it | Defined by |
+| --- | --- | --- |
+| The `scope` parameter of the `WWW-Authenticate` header on a 401 | On the very first request, before any sign-in | RFC 6750 Section 3, referenced by the MCP specification |
+| `scopes_supported` in the Protected Resource Metadata | When it reads the metadata (Part 2) | RFC 9728 |
+
+The MCP specification (revision 2026-07-28, the current one) says MCP servers **SHOULD** include a `scope` parameter in the `WWW-Authenticate` header "to indicate the scopes required for accessing the resource". The example in the specification:
+
+```http
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource",
+                         scope="files:read"
+```
+
+The relationship between the two sources is deliberately loose. The scopes in the challenge **MAY** match `scopes_supported`, be a subset or superset of it, or be something else entirely. Clients **MUST NOT** assume any particular relationship, and **MUST** treat the scopes in the challenge as authoritative for the current operation. When re-authorizing, clients **SHOULD** include those scopes "alongside any previously granted scopes to avoid losing permissions needed for other operations". In other words, `scopes_supported` describes the server in general; the challenge describes what this particular request needs; and remembering everything else is the client's job.
+
+## The scope selection strategy
+
+For the first sign-in, the specification gives clients an order of preference. MCP clients **SHOULD**:
+
+1. use the `scope` parameter from the initial `WWW-Authenticate` header in the 401 response, if provided;
+2. if not, use all scopes defined in `scopes_supported` from the Protected Resource Metadata, and omit the `scope` parameter entirely if `scopes_supported` is undefined.
+
+The reasoning is stated plainly in the security best practices: MCP clients "typically lack domain-specific knowledge to make informed decisions about individual scope selection". Asking for everything the server lists lets the authorization server and the user decide on the consent screen.
+
+That only works if the list is small. The specification adds that `scopes_supported` "is intended to represent the minimal set of scopes necessary for basic functionality", with more scopes requested later through step-up. A server that puts its entire permission catalog in `scopes_supported` turns the fallback rule into "ask for everything, always".
+
+<Diagram title="Choosing scopes for the first sign-in">
+  <DiagramRow>
+    <DiagramNode title="401 has scope?" sub="WWW-Authenticate" items="yes: request exactly those" />
+    <DiagramArrow label="no" />
+    <DiagramNode title="Metadata has scopes_supported?" sub="Protected Resource Metadata" items="yes: request all of them" />
+    <DiagramArrow label="no" />
+    <DiagramNode title="Omit scope" sub="authorization request" items="the server applies its default" />
+  </DiagramRow>
+</Diagram>
+
+### What "minimal" means in practice
+
+The MCP security best practices document has a section on **scope minimization** that turns this into concrete advice. Its attack scenario: a token carrying broad scopes (`files:*`, `db:*`, `admin:*`) was "granted up front because the MCP server exposed every scope in `scopes_supported` and the client requested them all", and then leaked. Its list of common mistakes is worth reading as a checklist:
+
+- publishing all possible scopes in `scopes_supported`;
+- wildcard or omnibus scopes (`*`, `all`, `full-access`);
+- bundling unrelated privileges to avoid future prompts;
+- returning the entire scope catalog in every challenge;
+- silently changing what a scope means without versioning;
+- treating claimed scopes in a token as sufficient without server-side authorization logic.
+
+The mitigation it describes is a progressive model: a minimal initial scope set containing only low-risk read operations, incremental elevation via targeted `WWW-Authenticate` challenges when privileged operations are first attempted, and tolerance of reduced-scope tokens (the authorization server **MAY** issue a subset of what was requested).
+
+### Refresh tokens are not a resource scope
+
+One scope gets special treatment. `offline_access` is the OpenID Connect scope a client asks for when it wants a refresh token. The authorization specification's "Refresh Tokens" section separates it from everything above:
+
+| Who | Rule |
+| --- | --- |
+| MCP client | **MAY** add `offline_access` to the authorization and token requests when the authorization server's metadata lists it in `scopes_supported` |
+| MCP client | **SHOULD** include `refresh_token` in its `grant_types` client metadata |
+| MCP client | **MUST NOT** assume a refresh token will be issued; the authorization server decides |
+| MCP client | **MUST** keep refresh tokens confidential in transit and storage |
+| MCP server | **SHOULD NOT** put `offline_access` in the `WWW-Authenticate` scope or in the Protected Resource Metadata `scopes_supported` |
+
+The reason for the last row: a refresh token is about how the client keeps its session with the authorization server, "not a resource requirement". PhotoDrop.Mcp never needs `offline_access` to serve a request, so it never asks for it. The host decides that for itself, from the authorization server's metadata.
+
+## Designing tool-level scopes for PhotoDrop
+
+PhotoDrop.Mcp's tool set is planned as four tools. The lab in this topic implements `list_albums` and `create_album`; the other two follow exactly the same pattern. Each tool maps to exactly one scope:
+
+| Tool | What it does | Scope | Risk |
+| --- | --- | --- | --- |
+| `list_albums` | Lists the user's albums | `albums.read` | Low: read-only |
+| `list_photos` | Lists photos in one album | `photos.read` | Low: read-only, but photos are more personal than album names |
+| `create_album` | Creates an album | `albums.write` | Medium: changes data |
+| `upload_photo` | Uploads a photo into an album | `photos.write` | Medium: changes data, uses storage |
+
+A few design choices are visible in that table:
+
+- **Resource and action in the name.** `albums.read` says what it covers and what it allows. The same names are used by PhotoDrop's REST API, so a user who has seen PrintShop's consent screen recognises them.
+- **Read and write are separate.** A user can let an assistant browse without letting it change anything, and a leaked read token cannot delete anything.
+- **No catch-all.** There is no `photodrop.all`. The best practices list names wildcard scopes as a mistake, and a catch-all would make every consent screen ask for everything.
+- **The minimal set is `albums.read`.** Listing albums is the natural first thing an assistant does, and it is the lowest-risk operation. That single scope is what goes in `scopes_supported` and in the 401 challenge.
+
+Part 2 advertised two basic scopes, `albums.read` and `photos.read`, before any tool design existed. With the table above, the minimal set shrinks to one, and PhotoDrop.Mcp's metadata becomes:
+
+```csharp
+.AddMcp(options =>
+{
+    options.ResourceMetadata = new()
+    {
+        Resource = "https://localhost:7400/mcp",
+        AuthorizationServers = { "https://localhost:7300" },
+        ScopesSupported = ["albums.read"],        // the minimal set, not the catalog
+    };
+});
+```
+
+`photos.read`, `albums.write` and `photos.write` exist (ToyAuth knows them, and the `ai-host` client registered in Part 6 may ask for them) but are not advertised up front. A host learns about them only when a tool needs them.
+
+<NoteToSelf>Leaving a scope out of `scopes_supported` is not hiding it. The specification says servers "are not required to surface every dynamically issued scope through `scopes_supported`". The list is a starting point for clients that know nothing, not a complete catalog, and a determined client can still read the authorization server's own metadata.</NoteToSelf>
+
+## Adding the scope hint to the 401
+
+With the MCP C# SDK's challenge scheme (`McpAuthenticationDefaults.AuthenticationScheme`) in place, PhotoDrop.Mcp's 401 currently looks like this:
+
+```text
+WWW-Authenticate: Bearer resource_metadata="https://localhost:7400/.well-known/oauth-protected-resource/mcp"
+```
+
+The pointer is there, but the `scope` parameter the specification recommends is not; with the SDK version used here (`ModelContextProtocol.AspNetCore` 2.4.1), the default challenge writes only `resource_metadata`. Part 2 kept the SDK's challenge scheme for that reason and showed a hand-written alternative that includes the hint. Now that scopes matter, there is a lighter way to get both: keep the SDK's scheme, and let a small piece of middleware add the hint just before the response is sent. `Response.OnStarting` registers a callback that runs after the rest of the pipeline has decided on the status code and headers, but before they leave the server:
+
+```csharp
+// Add the specification's recommended scope hint to every 401 challenge.
+app.Use(async (context, next) =>
+{
+    context.Response.OnStarting(() =>
+    {
+        if (context.Response.StatusCode == StatusCodes.Status401Unauthorized
+            && context.Response.Headers.WWWAuthenticate.ToString() is { Length: > 0 } challenge
+            && !challenge.Contains("scope="))
+        {
+            context.Response.Headers.WWWAuthenticate = challenge + ", scope=\"albums.read\"";
+        }
+        return Task.CompletedTask;
+    });
+    await next();
+});
+
+app.UseAuthentication();
+app.UseAuthorization();
+```
+
+It goes before `UseAuthentication`, so it wraps every request. Now the first request without a token tells the host both where to sign in and what to ask for:
+
+```powershell
+curl.exe -s -i -X POST https://localhost:7400/mcp -H "Content-Type: application/json" -d "{}"
+```
+
+```text
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer resource_metadata="https://localhost:7400/.well-known/oauth-protected-resource/mcp", scope="albums.read"
+```
+
+## When a token is valid but not enough
+
+The specification's error table separates two situations that are easy to blur:
+
+| Status | Meaning | When |
+| --- | --- | --- |
+| **401 Unauthorized** | "Authorization required or token invalid" | No token, an expired token, a token for another audience, a bad signature |
+| **403 Forbidden** | "Invalid scopes or insufficient permissions" | A perfectly valid token that does not carry what this operation needs |
+| **400 Bad Request** | "Malformed authorization request" | The request itself is broken |
+
+A 401 means "go and get a token". A 403 means "your token is fine, but it does not cover this". For the second case, the "Runtime Insufficient Scope Errors" section says the server **SHOULD** respond with:
+
+- `HTTP 403 Forbidden` (per RFC 6750 Section 3.1);
+- a `WWW-Authenticate` header using the `Bearer` scheme, with:
+  - `error="insufficient_scope"`;
+  - `scope="..."`, the scopes needed for the operation;
+  - `resource_metadata`, the same pointer as on the 401, for consistency;
+  - optionally `error_description`, a human-readable explanation.
+
+### Which scopes to put in the challenge
+
+The `scope` attribute describes the scopes needed for **this operation**. The specification is explicit that "servers are not required to include the client's previously granted scopes", and puts the job of remembering them on the other side: "Scope accumulation across operations is a client-side responsibility." Three server rules follow:
+
+| Rule | Strength |
+| --- | --- |
+| Include all scopes required for the current operation in a **single** challenge, not one missing scope per retry | **SHOULD** |
+| Be consistent in how the scope set is built, so clients can predict it | **SHOULD** |
+| Account for scope hierarchies (a broader scope that implies narrower ones) when deciding whether a token is sufficient | **MUST** |
+
+The first rule is about round trips. A server that challenges for `photos.read`, and then, after the user has signed in again, for `albums.write`, has made one operation cost two consent screens. The required set may depend on the request's arguments, but once it is known, it goes out in one challenge.
+
+The third rule is about not challenging needlessly. If an authorization server defines a broad scope (say an `admin` scope that covers `read`), a token carrying the broad one must count as having the narrow one. That changes how the server **checks** a token, not what it **emits**: a challenge still names the scopes the operation needs.
+
+Within those rules, the security best practices describe three ways a server can size the challenge:
+
+| Approach | What goes in `scope` |
+| --- | --- |
+| Minimum | Only the scopes required for the operation that triggered the error |
+| Recommended | The scopes for the current operation plus related scopes that commonly work together, to reduce the number of step-up rounds |
+| Extended | The current operation's scopes, related scopes, and others the server expects the client to need soon |
+
+PhotoDrop.Mcp uses the minimum approach, since each tool needs exactly one scope and the tools are not usually chained. If Asha's host holds `albums.read` and calls `create_album`, the challenge says `albums.write`, and the host itself asks for `albums.read albums.write` when it signs in again.
+
+**Older servers.** In the previous revision, 2025-11-25, the same three approach names meant something different: each one included scopes the client **already held** ("minimum" was the newly required scopes plus any granted scopes still required; "recommended" added existing relevant scopes), because its step-up flow had clients determine the new scope set from the challenge and the selection strategy, with no union rule, so a client that requested only what the challenge said would have lost permissions otherwise. A host may therefore meet servers whose challenges repeat granted scopes. Taking the union on the client handles both: repeated scopes are already in the set, so nothing is lost and nothing extra is asked for.
+
+## Enforcing scopes per tool in PhotoDrop.Mcp
+
+Here is the awkward part. Every MCP message goes to the same URL, `POST /mcp`, as a JSON-RPC body. Listing tools, calling `list_albums` and calling `create_album` are indistinguishable at the HTTP level until something reads the body:
+
+```json
+{ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "create_album", "arguments": { "title": "Lisbon 2027" } } }
+```
+
+`RequireAuthorization()` on `MapMcp` only answers "is there a valid token?". It cannot know which tool is being called.
+
+The C# SDK has its own answer for per-tool rules: `AddAuthorizationFilters()` on the MCP server builder applies ASP.NET Core `[Authorize]` attributes to individual tools, prompts and resources, and its documentation says it should always be called when using the ASP.NET Core integration. That decision happens inside the MCP server's own request handling, and its outcome is expressed in MCP terms. The specification's scope challenge, though, is an HTTP-level response: a 403 status and a `WWW-Authenticate` header that the host's OAuth layer reads. To produce that, the decision has to happen **before** the request reaches the MCP endpoint, in ASP.NET Core [middleware](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/middleware/), while the status code and headers are still under the server's control.
+
+### ToolScopeMiddleware
+
+```csharp
+using System.Text.Json;
+
+namespace PhotoDrop.Mcp;
+
+// Turns "this tool needs a scope the token lacks" into an HTTP 403 with an insufficient_scope challenge.
+public sealed class ToolScopeMiddleware(RequestDelegate next)
+{
+    private const string ResourceMetadataUrl = "https://localhost:7400/.well-known/oauth-protected-resource/mcp";
+
+    // One place that says which scopes each tool needs. A tool can need several.
+    private static readonly Dictionary<string, string[]> RequiredScopesByTool = new()
+    {
+        ["list_albums"]  = ["albums.read"],
+        ["list_photos"]  = ["photos.read"],
+        ["create_album"] = ["albums.write"],
+        ["upload_photo"] = ["photos.write"],
+    };
+
+    // Broader scopes and the narrower ones they imply. PhotoDrop defines none; an authorization
+    // server with, say, an "albums.admin" scope would list it here as ["albums.read", "albums.write"].
+    private static readonly Dictionary<string, string[]> ImpliedScopes = new();
+
+    private static bool Has(string[] granted, string required) =>
+        granted.Contains(required)
+        || granted.Any(g => ImpliedScopes.TryGetValue(g, out var implied) && implied.Contains(required));
+
+    public async Task InvokeAsync(HttpContext context)
+    {
+        if (!HttpMethods.IsPost(context.Request.Method) || context.User.Identity?.IsAuthenticated != true)
+        {
+            await next(context);
+            return;
+        }
+
+        // Read the body once, then rewind it so the MCP endpoint can read it again.
+        // The body is the source of truth for the tool name; the SDK separately rejects
+        // requests whose Mcp-Name header does not match it.
+        context.Request.EnableBuffering();
+        string? toolName = null;
+        try
+        {
+            using var doc = await JsonDocument.ParseAsync(context.Request.Body);
+            var root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("method", out var method) && method.GetString() == "tools/call"
+                && root.TryGetProperty("params", out var p) && p.TryGetProperty("name", out var name))
+            {
+                toolName = name.GetString();
+            }
+        }
+        catch (JsonException)
+        {
+            // Not this middleware's job to reject malformed JSON; the MCP endpoint will answer it.
+        }
+        finally
+        {
+            context.Request.Body.Position = 0;
+        }
+
+        if (toolName is not null && RequiredScopesByTool.TryGetValue(toolName, out var required))
+        {
+            var granted = (context.User.FindFirst("scope")?.Value ?? "")
+                .Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+            if (!required.All(r => Has(granted, r)))
+            {
+                // Every scope this operation needs, in one challenge. Accumulating the scopes the
+                // client already holds is the client's job, so they are not repeated here.
+                var challengeScopes = string.Join(' ', required);
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                context.Response.Headers.WWWAuthenticate =
+                    $"Bearer error=\"insufficient_scope\", scope=\"{challengeScopes}\", " +
+                    $"resource_metadata=\"{ResourceMetadataUrl}\", " +
+                    $"error_description=\"The {toolName} tool needs {challengeScopes}\"";
+                return;
+            }
+        }
+
+        await next(context);
+    }
+}
+```
+
+Section by section:
+
+- **Only authenticated POSTs.** Requests without a valid token never get here as authenticated; they receive the 401 from the challenge scheme. Checking scopes only makes sense once the token itself is good.
+- **`EnableBuffering`.** An ASP.NET Core request body is a stream that can normally be read once. Buffering keeps a copy so the middleware can read it and then set `Position = 0` for the MCP endpoint to read it again.
+- **One table of tool to scopes.** Keeping the mapping in one place makes it easy to review, and easy to compare against the scopes ToyAuth knows. Each entry is a list, so a tool that needs two scopes gets both in a single challenge.
+- **Hierarchy-aware check.** `Has` treats a broader scope as covering the narrower ones it implies, as the specification requires. PhotoDrop has no broader scopes, so the table is empty, but the check is in the right place if one is ever added.
+- **Only the required scopes in the challenge.** The token's existing scopes are not echoed back; the host adds them itself.
+- **Unknown tools pass through.** A tool missing from the table is not this middleware's concern; the MCP endpoint answers it as usual. (A stricter design would refuse unmapped tools, so a new tool cannot ship without a scope decision.)
+
+It is registered after authentication, so `context.User` is already filled in from the token:
+
+```csharp
+app.UseAuthentication();
+app.UseAuthorization();
+app.UseMiddleware<ToolScopeMiddleware>();
+
+app.MapMcp("/mcp").RequireAuthorization();
+```
+
+<Callout label="Watch out">Scopes are a ceiling, not the whole decision. `albums.read` says this client may read albums for this user; it says nothing about which albums. The per-account rules from [MCP Part 10](/notes/mcp/each-account-sees-only-its-own-data) still apply inside every tool: the account comes from the token's `sub`, never from a tool argument. The best practices list calls out "treating claimed scopes in token as sufficient without server-side authorization logic" as a mistake.</Callout>
+
+## Watching step-up happen
+
+With ToyAuth and PhotoDrop.Mcp running, the lab script from Part 6 can play the host. First, sign in with only the minimal scope and try to create an album:
+
+```powershell
+$readToken = Get-ToyAuthToken 'albums.read' $mcpResource
+Invoke-Tool $readToken 'create_album' @{ title = 'Lisbon 2027' }
+```
+
+```text
+403 Bearer error="insufficient_scope", scope="albums.write", resource_metadata="https://localhost:7400/.well-known/oauth-protected-resource/mcp", error_description="The create_album tool needs albums.write"
+```
+
+The challenge asks for `albums.write`, the one scope the operation needs. The host takes the union with what it requested before, signs in again with that set, and retries:
+
+```powershell
+$challenged  = if ($challenge -match 'scope="([^"]*)"') { $Matches[1] -split ' ' } else { @() }
+$stepUpScope = ((@('albums.read') + $challenged) | Select-Object -Unique) -join ' '
+"re-authorizing with: $stepUpScope"
+$writeToken = Get-ToyAuthToken $stepUpScope $mcpResource
+Invoke-Tool $writeToken 'create_album' @{ title = 'Lisbon 2027' }
+```
+
+(`$challenge` holds the 403 line above, captured with `$challenge = Invoke-Tool ...`.)
+
+```text
+re-authorizing with: albums.read albums.write
+event: message
+data: {"result":{"content":[{"type":"text","text":"Created album 'Lisbon 2027'."}],"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"PhotoDrop.Mcp","version":"1.0.0.0"}}},"id":1,"jsonrpc":"2.0"}
+```
+
+The new token still lists albums, because `albums.read` came along in the union. The `resultType` and `serverInfo` fields are part of every 2026-07-28 result.
+
+In a real host, the second sign-in shows Asha a consent screen asking for the new permission, typically skipping the password because her session at the sign-in server is still alive. That moment, "this assistant wants to create albums", is exactly where a person should be asked.
+
+## The client side of step-up
+
+The specification describes the flow from the client's point of view. Clients **SHOULD** respond to scope errors by requesting a new token with more scopes, or handle them in other appropriate ways:
+
+1. **Parse the error** from the authorization server response or the `WWW-Authenticate` header.
+2. **Determine the required scopes** by computing the union of the client's previously requested scope set and the scopes from the current challenge, so previously granted permissions are preserved.
+3. **Start (re-)authorization** with that scope set.
+4. **Retry the original request** with the new token no more than a few times, then treat it as a permanent failure.
+
+Step 2 is the one that changed in the current revision. In 2025-11-25 it said only to determine the scopes "following the scope selection strategy", and servers compensated by repeating granted scopes in the challenge. Now the union is the client's job, which lets servers stay stateless about what each client holds.
+
+The union can contain redundant entries when scopes are hierarchical (a token with a broad scope challenged for a narrow one it already implies). The best practices say clients need not deduplicate hierarchically; authorization servers typically normalize that when they issue the token.
+
+Two more rules complete it. Clients acting for a user **SHOULD** attempt step-up; clients acting on their own behalf (`client_credentials` clients, from [OAuth Part 8](/notes/oauth/machine-and-device-flows)) **MAY** attempt it or abort immediately, since there is no person to consent. And clients **SHOULD** implement retry limits and track scope upgrade attempts, to avoid repeated failures for the same resource and operation.
+
+### Parsing the challenge
+
+A `WWW-Authenticate` value is a scheme followed by comma-separated `name="value"` pairs. For the values MCP servers send, a small parser is enough:
+
+```csharp
+using System.Text.RegularExpressions;
+
+static class BearerChallenge
+{
+    private static readonly Regex Param = new("(\\w+)=\"([^\"]*)\"", RegexOptions.Compiled);
+
+    public static Dictionary<string, string> Parse(string header)
+    {
+        if (!header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)) return [];
+        return Param.Matches(header[7..]).ToDictionary(m => m.Groups[1].Value, m => m.Groups[2].Value);
+    }
+}
+```
+
+Fed the 403 from above, it returns:
+
+```text
+error = insufficient_scope
+scope = albums.write
+resource_metadata = https://mcp.photodrop.example/.well-known/oauth-protected-resource/mcp
+error_description = The create_album tool needs albums.write
+```
+
+### A step-up loop with a limit
+
+The loop below is written so that the two hard parts, sending the request and running a sign-in, are passed in as functions. That keeps it independent of any particular HTTP client or browser integration, and easy to test with fakes:
+
+```csharp
+static class StepUp
+{
+    // Calls the server; on insufficient_scope, re-authorizes with the union of scopes, a limited number of times.
+    public static async Task<HttpResponseMessage> SendWithStepUpAsync(
+        Func<string, Task<HttpResponseMessage>> send,              // sends the request with a given access token
+        Func<IReadOnlySet<string>, Task<string>> authorize,        // runs the sign-in for a scope set, returns a token
+        string token, HashSet<string> grantedScopes, int maxAttempts = 2)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            var response = await send(token);
+            if (response.StatusCode != System.Net.HttpStatusCode.Forbidden || attempt >= maxAttempts)
+                return response;
+
+            var challenge = BearerChallenge.Parse(response.Headers.WwwAuthenticate.ToString());
+            if (challenge.GetValueOrDefault("error") != "insufficient_scope" || !challenge.TryGetValue("scope", out var scope))
+                return response;
+
+            var wanted = new HashSet<string>(grantedScopes);
+            wanted.UnionWith(scope.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+            if (wanted.SetEquals(grantedScopes))
+                return response;                                   // nothing new to ask for: a permanent failure
+
+            token = await authorize(wanted);
+            grantedScopes = wanted;
+        }
+    }
+}
+```
+
+The details that matter:
+
+- **The union.** The new scope set is what the client already had plus what the challenge asks for, as step 2 requires, so no permission is lost, whether the server repeats granted scopes (an older server) or not (a current one).
+- **Nothing new means stop.** If the server challenges for scopes the client already requested, the authorization server or the user must have refused them. Signing in again would loop forever, so the loop returns the 403 as a permanent failure.
+- **A hard limit.** `maxAttempts` caps the number of sign-ins per call, as the specification asks.
+
+Driven with fakes (a server that answers 403 to `read-token` and 200 to `write-token`, and a sign-in that prints the scopes it was asked for):
+
+```text
+re-authorize with: albums.read albums.write
+final 200 after 2 calls
+```
+
+A production host would also remember recent refusals per server and tool for a while, as the best practices suggest ("cache recent failures to avoid repeated elevation loops for denied scopes"), so that a user who said no is not asked again on the very next call.
+
+## Logging elevation
+
+The best practices give servers one more piece of guidance: log elevation events, meaning the scope requested and the subset granted, with correlation IDs. For PhotoDrop.Mcp, the 403 branch of `ToolScopeMiddleware` is the natural place: one structured log entry per challenge, with the user (`sub`), the client (`client_id`), the tool, and the scope asked for. Part 11 brings these together with 401 and 403 monitoring.
+
+## Common questions
+
+**Why not just put all four scopes in `scopes_supported` so users consent once?**
+Because the fallback rule tells clients to request everything listed, every user would grant write access on day one, and a leaked token would carry all of it. The specification describes `scopes_supported` as the minimal set, and the best practices list "publishing all possible scopes" as a common mistake.
+
+**What is the difference between the 401 `scope` and `scopes_supported`?**
+`scopes_supported` describes the server in general; the challenge describes what the current request needs. Clients must treat the challenge as authoritative and must not assume any set relationship between the two.
+
+**Why a 403 rather than a 401 for a missing scope?**
+A 401 says the token is missing or invalid, which would send the client to fetch a new token for the same scopes. A 403 with `insufficient_scope` says the token is valid but too narrow, and names what is needed. RFC 6750 defines it that way, and the MCP specification follows it.
+
+**Could the scope check live inside each tool instead of in middleware?**
+The tool could refuse, but by then the MCP transport is producing a JSON-RPC result, not an HTTP 403 with a challenge, so the host's OAuth layer would never see a step-up signal. Middleware decides while the HTTP response is still open.
+
+**Does the user see a consent screen again on step-up?**
+Usually, for the new scope. The sign-in server typically remembers the session, so a password is often not needed, but the new permission should be shown and approved. That is the point of asking incrementally.
+
+**What should a machine client do with `insufficient_scope`?**
+The specification says clients acting on their own behalf **MAY** attempt step-up or abort. With no person to consent, aborting and reporting the error is usually right; the fix is an administrator granting the permission.
+
+**Why does the challenge not repeat the scopes the token already has?**
+Because the current specification makes accumulation the client's job: the challenge names what the operation needs, and the client unions it with what it requested before. Repeating granted scopes is still allowed and harmless for a client that takes the union, which is how servers built for 2025-11-25 behave.
+
+**Should PhotoDrop.Mcp advertise `offline_access` so hosts get refresh tokens?**
+No. The specification says MCP servers **SHOULD NOT** put `offline_access` in their challenge or `scopes_supported`, because a refresh token is not something the resource needs. A host that wants one adds it itself when the authorization server's metadata lists it, and must cope with not getting one.
+
+**How many times should a host retry?**
+"No more than a few times", in the specification's words, after which it is a permanent failure. The loop in this part signs in at most twice per call and stops early if there is nothing new to ask for.
+
+## Further reading
+
+- [MCP specification 2026-07-28: Authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization): Scope Selection Strategy, Refresh Tokens, Error Handling, Scope Challenge Handling, Step-Up Authorization Flow
+- [MCP Security Best Practices (2026-07-28)](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices): Scope Minimization
+- [MCP specification 2026-07-28: Key Changes](https://modelcontextprotocol.io/specification/2026-07-28/changelog)
+- [MCP specification 2025-11-25: Authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization): the previous revision, for servers that still follow it
+- [RFC 6750: Bearer Token Usage](https://datatracker.ietf.org/doc/html/rfc6750): the `WWW-Authenticate` response and `insufficient_scope`
+- [RFC 9728: OAuth 2.0 Protected Resource Metadata](https://datatracker.ietf.org/doc/html/rfc9728): `scopes_supported`
+- [ASP.NET Core middleware](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/middleware/)
+- [MCP C# SDK repository](https://github.com/modelcontextprotocol/csharp-sdk)

@@ -1,0 +1,429 @@
+---
+title: "Building it end to end: ToyAuth, PhotoDrop.Mcp and PhotoDrop.Api together, then Entra"
+date: 2026-12-10
+status: written
+minutes: 15
+order: 10
+lead: "Every piece of this topic now exists. This part runs them together on one machine: ToyAuth issuing and exchanging tokens, PhotoDrop.Mcp checking audiences and scopes, PhotoDrop.Api seeing who is acting, and a script playing the AI host through the whole journey. Then it moves the same design to Microsoft Entra: what changes, what Entra supports for MCP clients according to Microsoft's documentation, the three app registrations, and Microsoft.Identity.Web in the MCP server."
+---
+
+Parts 1 to 9 each added one piece. Seen one at a time, it is easy to lose the shape of the whole. This part puts everything on one machine, runs a complete session from "no token" to "albums listed through the API", and then takes the same design to a real identity provider.
+
+## The pieces
+
+| Process | Address | Role | Built in |
+| --- | --- | --- | --- |
+| **ToyAuth** | `https://localhost:7300` | Authorization server: metadata, keys, sign-in, tokens, token exchange | OAuth Part 12; Parts 4 to 6 and 9 of this topic |
+| **PhotoDrop.Mcp** | `https://localhost:7400/mcp` | MCP server and resource server: metadata, audience and scope checks, tools | Parts 2, 6, 7 and 9 |
+| **PhotoDrop.Api** | `https://localhost:7200` | Downstream resource server: albums, scope policies, actor logging | JWT Part 11 shape; Parts 8 and 9 |
+| **The host** | A script, or a real AI host | MCP client and OAuth client: discovery, PKCE, resource, issuer check, step-up with scope union | Parts 3 to 7 |
+
+<Diagram title="The lab, wired together">
+  <DiagramRow>
+    <DiagramNode title="Host" sub="lab.ps1 or an AI host" items="PKCE, resource, step-up" />
+    <DiagramArrow label="token A" />
+    <DiagramNode title="PhotoDrop.Mcp" sub="7400" items="aud check, scope check" />
+    <DiagramArrow label="token B" />
+    <DiagramNode title="PhotoDrop.Api" sub="7200" items="aud check, reads act" />
+  </DiagramRow>
+  <DiagramArrow down label="all three trust" />
+  <DiagramRow>
+    <DiagramNode title="ToyAuth" sub="7300" items="issues A at sign-in, B by exchange, publishes keys" />
+  </DiagramRow>
+</Diagram>
+
+## Packages and versions
+
+Everything targets .NET 10. ToyAuth needs no packages beyond ASP.NET Core itself (OAuth Part 12 signs tokens with `System.Security.Cryptography`). The versions used to verify this part:
+
+| Project | Package | Version |
+| --- | --- | --- |
+| PhotoDrop.Mcp | `ModelContextProtocol.AspNetCore` | 2.4.1 |
+| PhotoDrop.Mcp, PhotoDrop.Api | `Microsoft.AspNetCore.Authentication.JwtBearer` | a 10.0.x release (10.0.16 was current) |
+
+The JWT bearer package must be a 10.x release for a .NET 10 project, as MCP Part 9 found: the 11.x releases only ship a .NET 11 build.
+
+## PhotoDrop.Mcp, complete
+
+Here is PhotoDrop.Mcp's `Program.cs` with every piece from Parts 2 to 9 in place:
+
+```csharp
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Tokens;
+using ModelContextProtocol.AspNetCore.Authentication;
+using PhotoDrop.Mcp;
+
+var builder = WebApplication.CreateBuilder(args);
+
+const string McpResource = "https://localhost:7400/mcp";   // canonical URI (Part 6)
+const string AuthServer = "https://localhost:7300";
+
+builder.Services.AddAuthentication(options =>
+{
+    options.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme;   // check tokens
+    options.DefaultChallengeScheme = McpAuthenticationDefaults.AuthenticationScheme; // 401 with resource_metadata
+})
+.AddJwtBearer(options =>
+{
+    options.Authority = AuthServer;
+    options.MapInboundClaims = false;
+    options.TokenValidationParameters = new TokenValidationParameters
+    {
+        ValidIssuer = AuthServer,
+        ValidAudience = McpResource,      // only tokens minted for this server (Parts 6 and 8)
+        ValidTypes = ["at+jwt"],
+        ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
+    };
+})
+.AddMcp(options =>
+{
+    options.ResourceMetadata = new()
+    {
+        Resource = McpResource,
+        AuthorizationServers = { AuthServer },
+        ScopesSupported = ["albums.read"],   // the minimal set (Part 7)
+    };
+});
+
+builder.Services.AddAuthorization();
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddHttpClient();
+builder.Services.AddSingleton<DownstreamTokenProvider>();   // token exchange (Part 9)
+
+builder.Services.AddMcpServer()
+    .WithHttpTransport(o => o.Stateless = true)
+    .WithToolsFromAssembly();
+
+var app = builder.Build();
+
+// Add the recommended scope hint to every 401 challenge (Part 7).
+app.Use(async (context, next) =>
+{
+    context.Response.OnStarting(() =>
+    {
+        if (context.Response.StatusCode == StatusCodes.Status401Unauthorized
+            && context.Response.Headers.WWWAuthenticate.ToString() is { Length: > 0 } challenge
+            && !challenge.Contains("scope="))
+        {
+            context.Response.Headers.WWWAuthenticate = challenge + ", scope=\"albums.read\"";
+        }
+        return Task.CompletedTask;
+    });
+    await next();
+});
+
+app.UseAuthentication();
+app.UseAuthorization();
+app.UseMiddleware<ToolScopeMiddleware>();   // 403 insufficient_scope per tool (Part 7)
+
+app.MapMcp("/mcp").RequireAuthorization();
+
+app.Run("https://localhost:7400");
+```
+
+In the current MCP revision, 2026-07-28, the protocol itself is stateless: there is no `initialize` handshake and no `Mcp-Session-Id`, and every request carries its own protocol version, client details and `Authorization` header. The previous revision, 2025-11-25, had both, and hosts built for it still send them. `Stateless = true` keeps the SDK from creating sessions for those hosts too, so every request is self-contained whichever revision the host speaks, and no session identifier ever stands in for authentication (Part 11 returns to why that matters). The other files are the ones built earlier: `ToolScopeMiddleware.cs` (Part 7), `DownstreamTokenProvider.cs` and `AlbumTools.cs` (Part 9).
+
+## Starting everything
+
+The development certificate must be trusted once per machine, because all three servers use HTTPS:
+
+```powershell
+dotnet dev-certs https --trust
+```
+
+Then three terminals, one per server, from the folder that holds the three projects:
+
+```powershell
+dotnet run --project ToyAuth
+dotnet run --project PhotoDrop.Api
+dotnet run --project PhotoDrop.Mcp
+```
+
+Order matters a little: PhotoDrop.Mcp and PhotoDrop.Api download ToyAuth's metadata and keys on the first request that needs them, so ToyAuth should be up before the first call.
+
+### A lesson from the lab: check the port is really yours
+
+During the verification of this part, the first run failed in a confusing way: every sign-in returned "Unknown client_id" from a page that did not look like ToyAuth's. ToyAuth's own console showed why: it had failed to start, because another program was already listening on port 7300, and every request had gone to that other program instead. Two commands would have found it in seconds:
+
+```powershell
+Get-NetTCPConnection -LocalPort 7300 -State Listen |
+    ForEach-Object { Get-Process -Id $_.OwningProcess | Select-Object Id, Path }
+```
+
+The general lesson: when an authorization flow fails strangely, first confirm which process is answering on each port. A server that failed to bind does not stop the requests; they simply go somewhere else.
+
+## Looking around with a `.http` file
+
+Before running the whole flow, the discovery documents are worth a look. Part 2's `.http` file covered the MCP server; extended with ToyAuth's documents, it walks the first three steps of the journey, one click each:
+
+```http
+### Step 1: no token, expect 401 with resource_metadata and scope
+POST https://localhost:7400/mcp
+Content-Type: application/json
+
+{}
+
+### Step 2: the Protected Resource Metadata
+GET https://localhost:7400/.well-known/oauth-protected-resource/mcp
+
+### Step 3: ToyAuth's metadata (look for code_challenge_methods_supported)
+GET https://localhost:7300/.well-known/oauth-authorization-server
+
+### ToyAuth's public keys
+GET https://localhost:7300/jwks
+```
+
+The first two responses, from the verified run:
+
+```text
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer resource_metadata="https://localhost:7400/.well-known/oauth-protected-resource/mcp", scope="albums.read"
+```
+
+```json
+{"resource":"https://localhost:7400/mcp","authorization_servers":["https://localhost:7300"],"bearer_methods_supported":["header"],"scopes_supported":["albums.read"]}
+```
+
+## The whole session, scripted
+
+The lab script from Part 6 has grown with each part. Run end to end, it plays an AI host through an entire session, then tries each attack this topic has defended against:
+
+```powershell
+. .\lab.ps1   # loads the helper functions from Part 6
+
+'--- 1. read-only token for the MCP server'
+$readToken = Get-ToyAuthToken 'albums.read' $mcpResource
+ConvertFrom-Base64Url $readToken.Split('.')[1]
+
+'--- 2. list_albums (token exchange to the API)'
+Invoke-Tool $readToken 'list_albums'
+
+'--- 3. create_album with a read-only token'
+$challenge = Invoke-Tool $readToken 'create_album' @{ title = 'Lisbon 2027' }
+$challenge
+
+'--- 4. step-up: the union of what was requested before and what the challenge asks for'
+$challenged  = if ($challenge -match 'scope="([^"]*)"') { $Matches[1] -split ' ' } else { @() }
+$stepUpScope = ((@('albums.read') + $challenged) | Select-Object -Unique) -join ' '
+"re-authorizing with: $stepUpScope"
+$writeToken = Get-ToyAuthToken $stepUpScope $mcpResource
+Invoke-Tool $writeToken 'create_album' @{ title = 'Lisbon 2027' }
+
+'--- 5. a token for the API presented to the MCP server'
+$apiToken = Get-ToyAuthToken 'albums.read' 'https://localhost:7200'
+Invoke-Tool $apiToken 'list_albums'
+
+'--- 6. passthrough demo'
+Invoke-Tool $readToken 'list_albums_passthrough'
+```
+
+The output, from one verified run:
+
+```text
+--- 1. read-only token for the MCP server
+{"iss":"https://localhost:7300","sub":"user-1042","aud":"https://localhost:7400/mcp","client_id":"ai-host","scope":"albums.read","iat":1796929111,"exp":1796929711,"jti":"3545e11b1a944f629a09c88297528e2a"}
+--- 2. list_albums (token exchange to the API)
+event: message
+data: {"result":{"content":[{"type":"text","text":"["Lisbon 2026","Garden"]"}],"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"PhotoDrop.Mcp","version":"1.0.0.0"}}},"id":1,"jsonrpc":"2.0"}
+--- 3. create_album with a read-only token
+403 Bearer error="insufficient_scope", scope="albums.write", resource_metadata="https://localhost:7400/.well-known/oauth-protected-resource/mcp", error_description="The create_album tool needs albums.write"
+--- 4. step-up: the union of what was requested before and what the challenge asks for
+re-authorizing with: albums.read albums.write
+event: message
+data: {"result":{"content":[{"type":"text","text":"Created album 'Lisbon 2027'."}],"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"PhotoDrop.Mcp","version":"1.0.0.0"}}},"id":1,"jsonrpc":"2.0"}
+--- 5. a token for the API presented to the MCP server
+401 Bearer resource_metadata="https://localhost:7400/.well-known/oauth-protected-resource/mcp", scope="albums.read"
+--- 6. passthrough demo
+event: message
+data: {"result":{"content":[{"type":"text","text":"401 Bearer error="invalid_token", error_description="The audience '(null)' is invalid""}],"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"PhotoDrop.Mcp","version":"1.0.0.0"}}},"id":1,"jsonrpc":"2.0"}
+```
+
+Line by line, that is the topic in miniature:
+
+| Step | What happened | Part |
+| --- | --- | --- |
+| 1 | PKCE and `resource` produced a token whose `aud` is exactly the MCP server, after the host checked the `iss` in the authorization response | 6 |
+| 2 | The tool exchanged the token for an API token and listed Asha's albums | 9 |
+| 3 | A valid but too-narrow token got a 403 naming every scope the operation needs, and only those | 7 |
+| 4 | Signing in again with the union of the old and challenged scopes made the same call succeed | 7 |
+| 5 | A genuine token for another resource was refused with a 401 | 6, 8 |
+| 6 | Forwarding the MCP token to the API was refused by the API | 8 |
+
+PhotoDrop.Api's console, meanwhile, recorded the delegated call from step 2:
+
+```text
+info: Program[0]
+      GET /albums for user-1042 via photodrop-mcp (client photodrop-mcp)
+```
+
+## Connecting a real AI host
+
+The script stands in for an AI host. A real one, configured with nothing but the address, does the same steps itself. In VS Code, for example, the server entry is just:
+
+```json
+{
+  "servers": {
+    "photodrop": {
+      "type": "http",
+      "url": "https://localhost:7400/mcp"
+    }
+  }
+}
+```
+
+From there the host gets the 401, reads the metadata, finds ToyAuth, and must identify itself. Whether that succeeds depends on ToyAuth knowing the host, through one of the mechanisms in Parts 4 and 5:
+
+- a **pre-registered** entry in `Clients.All`, like Part 6's `ai-host`, with the host's client ID and its exact redirect URIs;
+- **client ID metadata document** support, so ToyAuth can fetch and validate the host's published document (Part 5), the mechanism the current specification recommends when host and server have no prior relationship;
+- **dynamic registration** at `/register`, for hosts that still use it (Part 4). It is deprecated as of 2026-07-28 and kept for backwards compatibility with authorization servers that do not support client ID metadata documents; hosts that register this way must now send an `application_type` (`native` for desktop and local hosts, `web` for remote browser-based ones).
+
+Whichever way the host gets its client ID, the specification binds it to the authorization server that issued it: hosts **MUST** key stored client credentials by that server's `issuer`, **MUST NOT** reuse them with a different authorization server, and must register again if the Protected Resource Metadata starts pointing elsewhere. A client ID metadata document URL is the exception, since it is self-hosted and portable. Moving PhotoDrop from ToyAuth to Entra, below, is exactly such a change: a host that had registered with ToyAuth has to identify itself afresh.
+
+MCP Part 9 connected VS Code to a test server and met two problems worth checking first when a host fails: the host identified itself in a way the authorization server did not understand, and the host's own runtime did not trust the local development certificate even though the browser did. Both apply here unchanged. When a host fails, its own log usually names the step; match it against the table above.
+
+## Moving to Microsoft Entra
+
+ToyAuth exists to make every step visible. A production PhotoDrop would use a real identity provider. Moving to Microsoft Entra keeps the architecture the same (three resource servers' worth of rules, one authorization server) but changes how several steps are expressed.
+
+### What changes
+
+| Concern | ToyAuth | Microsoft Entra |
+| --- | --- | --- |
+| Issuer | `https://localhost:7300` | `https://login.microsoftonline.com/<tenant-id>/v2.0` |
+| Metadata | `/.well-known/oauth-authorization-server` and `/.well-known/openid-configuration` | OpenID Connect discovery at `<issuer>/.well-known/openid-configuration` |
+| Naming the target resource | RFC 8707 `resource`, becoming `aud` | The scope's prefix: `api://<app-id>/Albums.Read` identifies the API ("each permission is indicated by appending the permission value to the resource's identifier or application ID URI") |
+| Scope claim in tokens | `scope` | `scp` (delegated permissions) |
+| Client registration | Pre-registered, CIMD, DCR (deprecated) (Parts 4 and 5) | App registrations; Microsoft's App Service documentation states that Entra does not support DCR |
+| `iss` in authorization responses | Sent, and advertised with `authorization_response_iss_parameter_supported` (OAuth Part 12; Part 6) | The discovery document did not advertise the field at the time of writing, so a host compares `iss` only when a response carries one |
+| Downstream calls | RFC 8693 token exchange | The on-behalf-of flow (Part 9) |
+| Consent for the middle tier | ToyAuth's exchange policy | Combined consent with `knownClientApplications`, preauthorization, or admin consent (Part 9) |
+
+### Discovery against an Entra issuer
+
+The issuer `https://login.microsoftonline.com/<tenant-id>/v2.0` has a path, so Part 3's rules apply: an MCP client tries OAuth metadata with path insertion, then OpenID Connect discovery with path insertion, then OpenID Connect discovery with path appending. Checking the three candidates against a real tenant at the time of writing:
+
+```text
+404 https://login.microsoftonline.com/.well-known/oauth-authorization-server/<tenant-id>/v2.0
+404 https://login.microsoftonline.com/.well-known/openid-configuration/<tenant-id>/v2.0
+200 https://login.microsoftonline.com/<tenant-id>/v2.0/.well-known/openid-configuration
+```
+
+The third, path appending, is the one that answers, which is why MCP clients must try all three in order. The document it returns is the one Part 6 checked for `code_challenge_methods_supported`.
+
+### Client registration with Entra
+
+The MCP specification's order of preference for clients (Part 5) is pre-registration, then client ID metadata documents, then dynamic registration, then asking the user to enter client details. Since 2026-07-28 dynamic registration is deprecated, so the long-term path for hosts with no prior relationship is client ID metadata documents. Microsoft's documentation for MCP server authorization in Azure App Service describes the Entra situation directly: "Some providers support Dynamic Client Registration (DCR), but many don't, including Microsoft Entra ID. When DCR isn't available, the client needs to be preconfigured with a client ID." It adds that with Entra you can specify known client applications and mark them as preauthorized, that "preauthorization is recommended when possible", and that some MCP clients use the signed-in user's context without showing a consent prompt, in which case preauthorizing the client "is required to avoid consent issues".
+
+Microsoft's own MCP servers show what this looks like in practice: their documentation tells administrators to register an app per MCP client and give the client its client ID, and notes which clients can identify themselves with client ID metadata documents for that particular service. Support is evolving; check current documentation for the provider and hosts you target rather than relying on any snapshot, including this one.
+
+In general terms, there are two ways to handle hosts that expect dynamic registration or client ID metadata documents when the identity provider does not offer them:
+
+- **Pre-registered client IDs.** Register each supported host (or a small set of them) as an application, and configure the host with that client ID. Most hosts have a setting for it. This is the path Microsoft's documentation describes.
+- **A registration layer in front.** Put an authorization server of your own in front of the identity provider: it implements the MCP-facing pieces (metadata, client ID metadata documents or registration, its own tokens for the MCP server) and delegates the user's sign-in to the identity provider. This is much more to build and operate, and it makes that component an OAuth proxy, which brings the confused deputy consent requirements Part 11 covers.
+
+### The app registrations
+
+Three registrations express PhotoDrop's design in Entra. The portal steps are covered in the notebook's customer identity topic ([your API as a resource](/notes/customer-identity/your-api-as-a-resource), [permissions you define](/notes/customer-identity/permissions-you-define), [the apps that call your API](/notes/customer-identity/the-apps-that-call-your-api)); this is what each one holds:
+
+| Registration | Role | Key settings |
+| --- | --- | --- |
+| **PhotoDrop API** | Downstream resource | Exposes an API with an application ID URI (for example `api://<api-app-id>`) and delegated scopes `Albums.Read`, `Albums.Write` |
+| **PhotoDrop MCP server** | Resource for hosts, and confidential client for OBO | Exposes its own scopes (`Albums.Read`, `Albums.Write`) for hosts to request; has a credential (a certificate in production); has delegated API permissions on PhotoDrop API's scopes; lists supported hosts as known or preauthorized client applications |
+| **AI host** (one per supported host, if the host needs one) | Public client | A **Mobile and desktop applications** redirect URI matching what the host documents; delegated API permission on the MCP server's scopes |
+
+Two consequences are worth spelling out. First, the MCP server is both a resource (hosts get tokens for it) and a client (it gets tokens for the API), so it is one registration with both sides configured. Second, consent has to cover both hops before the first tool call, because the OBO exchange cannot show the user anything: that is what known client applications, preauthorization or admin consent provide.
+
+### Microsoft.Identity.Web in the MCP server
+
+The MCP server swaps its hand-configured JWT bearer setup for Microsoft.Identity.Web, which validates Entra tokens and performs OBO. The resource metadata now points at the Entra issuer and advertises the Entra-style scope:
+
+```csharp
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.Identity.Web;
+using ModelContextProtocol.AspNetCore.Authentication;
+
+var builder = WebApplication.CreateBuilder(args);
+
+var mcpResource = builder.Configuration["Mcp:Resource"]!;        // https://mcp.photodrop.example/mcp
+var tenantIssuer = builder.Configuration["Mcp:Authority"]!;      // https://login.microsoftonline.com/<tenant-id>/v2.0
+
+builder.Services.AddAuthentication(options =>
+{
+    options.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme;
+    options.DefaultChallengeScheme = McpAuthenticationDefaults.AuthenticationScheme;
+})
+.AddMicrosoftIdentityWebApi(builder.Configuration.GetSection("AzureAd"))
+    .EnableTokenAcquisitionToCallDownstreamApi()
+    .AddInMemoryTokenCaches();   // development; use AddDistributedTokenCaches in production
+
+builder.Services.AddAuthentication()
+    .AddMcp(options =>
+    {
+        options.ResourceMetadata = new()
+        {
+            Resource = mcpResource,
+            AuthorizationServers = { tenantIssuer },
+            ScopesSupported = [builder.Configuration["Mcp:Scope"]!],   // api://<mcp-app-id>/Albums.Read
+        };
+    });
+
+builder.Services.AddDownstreamApis(builder.Configuration.GetSection("DownstreamApis"));
+builder.Services.AddAuthorization();
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddMcpServer().WithHttpTransport(o => o.Stateless = true).WithToolsFromAssembly();
+
+var app = builder.Build();
+app.UseAuthentication();
+app.UseAuthorization();
+app.MapMcp("/mcp").RequireAuthorization();
+app.Run();
+```
+
+The tools use `IDownstreamApi.GetForUserAsync`, exactly as in Part 9, and the `AzureAd` and `DownstreamApis` configuration sections are the ones shown there. This project compiles on .NET 10 with `Microsoft.Identity.Web` and `Microsoft.Identity.Web.DownstreamApi` 4.19.0 and `ModelContextProtocol.AspNetCore` 2.4.1; running it needs the three registrations above in a tenant.
+
+The `ScopesSupported` value follows the pattern Microsoft's App Service documentation uses for MCP server metadata: the full scope string, including the application ID URI prefix (its example is `api://<client-id>/user_impersonation`), because that is what a host must send to Entra.
+
+Two pieces from the ToyAuth version need adjusting rather than copying:
+
+- **`ToolScopeMiddleware`** reads the `scope` claim. Entra puts delegated permissions in `scp`, as space-separated names without the prefix (`Albums.Read`), so the middleware reads `scp` and its table uses the Entra names. The 403 challenge's `scope` parameter should carry the full strings a host must request (`api://<mcp-app-id>/Albums.Write`).
+- **The audience.** Microsoft's access token documentation says web APIs "must only accept tokens containing one of their AppId URIs as the `aud` claim". Microsoft.Identity.Web enforces this from the `AzureAd` configuration (`ClientId`, and `Audience` if set), so the hand-written `ValidAudience` disappears; it is worth decoding one real token (jwt.ms is Microsoft's decoder) to see which form of the identifier your tokens carry.
+
+<Callout label="Watch out">Decode tokens for your own APIs only. Microsoft's documentation warns not to validate or take dependencies on the contents of tokens for APIs you do not own, such as Microsoft Graph, which may use a format that does not validate as a JWT.</Callout>
+
+## Common questions
+
+**Why does the lab use three separate processes instead of one?**
+Because the boundaries are the lesson. Each process validates its own audience, and the passthrough and exchange behaviours only appear when the MCP server and the API are genuinely separate resource servers.
+
+**Is ToyAuth needed at all if production uses Entra?**
+Not in production. It exists to make every request and decision visible while learning, and it is never safe to deploy. The behaviours it demonstrates (resource binding, scope challenges, exchange policy) are the ones to look for in whatever production provider you use.
+
+**Can an MCP host connect to an Entra-protected MCP server with no setup?**
+Microsoft's documentation states that Entra does not support dynamic client registration, so a host that relies on it needs a pre-registered client ID instead. Many hosts let you enter one, and the MCP specification lists prompting the user for client details as the last fallback. Dynamic registration is deprecated in the current MCP revision anyway, so hosts are moving towards client ID metadata documents. Some Microsoft MCP services document client ID metadata document support for specific hosts; check the current documentation for your provider and hosts.
+
+**Why is the scope in the metadata `api://.../Albums.Read` rather than `albums.read`?**
+Entra identifies the target API by the scope's prefix, its application ID URI, so the host must send the full string. Inside the token, the `scp` claim carries just the short name.
+
+**Why does path appending work for Entra discovery but path insertion does not?**
+Entra publishes its OpenID Connect document under the issuer path (`<issuer>/.well-known/openid-configuration`). MCP clients try path insertion first because that is what RFC 8414 defines, then fall back, which is why the specification requires trying all three.
+
+**What happens to the `resource` parameter with Entra?**
+The MCP specification still requires hosts to send it. Entra's documented way of naming the target API is the scope prefix, and the MCP server's protection rests on validating the audience of the tokens it receives, which Microsoft.Identity.Web does.
+
+**Is an in-memory token cache acceptable for the MCP server?**
+For development. Microsoft.Identity.Web's documentation recommends a distributed cache in production, so that several instances share OBO results and a restart does not force every user's exchange to happen again.
+
+## Further reading
+
+- [MCP specification 2026-07-28: Authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
+- [MCP specification 2026-07-28: Client Registration](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration): priority order, the DCR deprecation, `application_type`, binding credentials to the issuer
+- [MCP specification 2026-07-28: Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http): stateless requests and backward compatibility with 2025-11-25
+- [Configure MCP server authorization in Azure App Service](https://learn.microsoft.com/en-us/azure/app-service/configure-authentication-mcp): DCR and Entra, preauthorization, scopes in metadata
+- [Get started with Microsoft MCP Server for IT Admins](https://learn.microsoft.com/en-us/graph/mcp-server/get-started): an example of per-client app registrations for MCP hosts
+- [Microsoft identity platform and OAuth 2.0 On-Behalf-Of flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-on-behalf-of-flow)
+- [Microsoft.Identity.Web: call downstream APIs from web APIs](https://learn.microsoft.com/en-us/entra/msidweb/call-downstream-apis/from-web-apis)
+- [Scopes and permissions in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/scopes-oidc)
+- [Access tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens)
+- [Configure an application to expose a web API](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-configure-app-expose-web-apis)
+- [Microsoft Entra app manifest reference](https://learn.microsoft.com/en-us/entra/identity-platform/reference-app-manifest)
+- [RFC 8414: OAuth 2.0 Authorization Server Metadata](https://datatracker.ietf.org/doc/html/rfc8414)

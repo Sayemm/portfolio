@@ -1,0 +1,128 @@
+---
+title: "Learning path: OAuth for MCP servers"
+date: 2026-12-10
+status: written
+minutes: 10
+order: 0
+lead: "The map for securing a remote MCP server with OAuth, rule by rule, against the 2026-07-28 revision of the MCP specification. MCP Parts 7 to 9 gave the overview; this topic gives every step its full treatment, builds each piece into a local lab (PhotoDrop.Mcp protected by ToyAuth), and then moves it to Microsoft Entra."
+---
+
+This is the map for the topic that answers one question in depth: **how does an MCP server on the internet let an AI assistant in, on behalf of one particular person, without ever seeing that person's password?**
+
+The MCP topic already answered that question once, at overview speed. Part 7 there, "OAuth from the beginning", explained OAuth itself. Part 8, "Inside a token", opened a JWT and listed the four checks. Part 9, "OAuth for MCP servers", walked the seven-step journey from a bare server address to a tool call and ran it on a laptop against the SDK's test authorization server. That was enough to see the shape. It was not enough to build one yourself, to know which rules are hard requirements and which are suggestions, or to know why each rule exists.
+
+This topic goes back over the same ground slowly. Each step of the journey becomes its own part: the documents involved, field by field; the exact rules from the specification, with the words **MUST**, **SHOULD** and **MAY** kept as the specification uses them; the attacks each rule blocks; and code that implements the step, run and checked on .NET 10.
+
+The same two rules as every series in this notebook apply. **No forward references**: no part leans on a term an earlier part has not built. And **no permanent black boxes**: when a part says "the SDK does X", that part or a later one opens X and shows how.
+
+## Read this first
+
+This topic sits on top of three others. You do not need all of them in full, but you need the ideas.
+
+| You need | From | Why |
+| --- | --- | --- |
+| What an MCP server, client and host are; tools; the HTTP transport | [MCP Parts 1 to 6](/notes/mcp/learning-path), especially [Part 5](/notes/mcp/http-and-stateless-servers) and [Part 6](/notes/mcp/who-is-calling) | Authorization in MCP applies only to the HTTP transport, and Part 6 is where a server first had to ask "who is calling?" |
+| The four OAuth roles, the authorization code flow, PKCE, scopes, public and confidential clients, discovery documents | The [OAuth topic](/notes/oauth/learning-path), Parts 2 to 6 and Part 12 | Every part here assumes these. Part 12 of the OAuth topic builds ToyAuth, which this topic extends |
+| JWT structure, claims, validation | [MCP Part 8](/notes/mcp/inside-a-token), or the [JWT topic](/notes/jwt/learning-path) for the long version | MCP servers check JWT access tokens; Part 6 here leans on the audience check in particular |
+
+If you have read MCP Part 9, you have already seen every step of the journey once. Good: this topic is designed to be read second.
+
+## Which specification
+
+MCP's specification is published in dated **revisions**. The authorization rules have changed noticeably between revisions, so "what MCP requires" only has an answer once a revision is named. This topic targets **revision 2026-07-28**, the current one at the time of writing, and the one MCP Parts 4 and 5 and version 2 of the C# SDK follow. Many servers and clients in use were built against the previous revision, 2025-11-25, so wherever 2026-07-28 changed an authorization rule (dynamic client registration deprecated, clients required to check the `iss` parameter in the authorization response, a simpler rule for scopes on step-up, credentials bound to one authorization server), the part that teaches the rule also says what 2025-11-25 required. Part 1 has the full table of the four revisions that contain an authorization section, so that you can recognise older clients and servers in the wild.
+
+## The running example
+
+PhotoDrop is the fictional photo-upload service used across this notebook. For this topic it has four pieces that matter:
+
+| Piece | Address | Role in this topic |
+| --- | --- | --- |
+| PhotoDrop MCP server | `https://mcp.photodrop.example/mcp` | The protected MCP server: tools such as `list_albums` |
+| PhotoDrop sign-in server | `https://login.photodrop.example` | The authorization server that issues tokens for it |
+| PhotoDrop API | `https://api.photodrop.example` | The ordinary web API behind the MCP server (in the lab, `https://localhost:7200`) |
+| An AI assistant | its own machine, or the web | The MCP host; the MCP client inside it is the OAuth client |
+
+The demo user is Asha Rahman (`user-1042`, role `member`). Ben Okafor (`user-2077`) appears when a part needs an attacker or a second account. PrintShop, the photo-book printer from the OAuth topic, appears for contrast: it is a classic, pre-registered OAuth client, while an AI assistant is a client the sign-in server has usually never heard of. That difference drives Parts 4 and 5.
+
+## The lab
+
+Everything runs on one Windows machine with the .NET 10 SDK, PowerShell and `curl.exe`.
+
+<Diagram title="The local lab">
+  <DiagramRow>
+    <DiagramNode title="An MCP client" sub="a script, the SDK, or a real host" items="discovers, signs in, calls tools" />
+    <DiagramArrow label="Bearer token" />
+    <DiagramNode title="PhotoDrop.Mcp" sub="https://localhost:7400/mcp" items="C# MCP server, checks tokens" />
+    <DiagramArrow label="later: its own token" />
+    <DiagramNode title="PhotoDrop.Api" sub="https://localhost:7200" items="the API from JWT Part 11" />
+  </DiagramRow>
+  <DiagramArrow down label="tokens come from" />
+  <DiagramRow>
+    <DiagramNode title="ToyAuth" sub="https://localhost:7300" items="OAuth Part 12's toy server, extended here" />
+    <DiagramArrow label="then replaced by" />
+    <DiagramNode title="Microsoft Entra" sub="a real identity platform" items="Part 10" />
+  </DiagramRow>
+</Diagram>
+
+- **PhotoDrop.Mcp** is new in this topic. Part 2 creates it with the official MCP C# SDK (`ModelContextProtocol.AspNetCore`) and ASP.NET Core's JWT bearer handler. Later parts add audience checks, scopes per tool and calls to the API.
+- **ToyAuth** comes from [OAuth Part 12](/notes/oauth/a-toy-authorization-server): a deliberately tiny authorization server in one ASP.NET Core project, with in-memory clients and codes, one RSA key and hard-coded users. This topic adds what an MCP-ready authorization server needs: a registration endpoint (Part 4), client ID metadata documents (Part 5), `resource` checks and a pre-registered client for the AI host (Part 6), and token exchange (Part 9). Each addition is shown against Part 12's own files and names, so it can be pasted into the ToyAuth you built. It stays a learning tool: never deploy it.
+- **PhotoDrop.Api** has the shape of the API from [JWT Part 11](/notes/jwt/build-it-in-aspnet-core), pointed at ToyAuth instead, with `https://localhost:7200` as its audience (Part 8 shows the settings). Parts 8 and 9 need a downstream API to show why the MCP server must not forward its token.
+
+## The parts
+
+**Part 1: [The authorization picture: roles, revisions and the whole journey](/notes/mcp-oauth/the-authorization-picture).** Which revision of the specification, and what changed between revisions. Why authorization applies to HTTP only, and what a stdio server does instead. The three parties mapped onto OAuth's four roles (MCP server as resource server, MCP client as OAuth client, a separate authorization server), every MUST each party carries, the whole journey from discovery to a tool call as one diagram plus a table of which standard each step comes from, and the three status codes that say what went wrong.
+
+**Part 2: [Protected Resource Metadata: how a server says where to sign in](/notes/mcp-oauth/protected-resource-metadata).** RFC 9728 field by field; the `WWW-Authenticate` header that points to it; where the document lives when a server sits on a path; what `scopes_supported` means; the check a client makes on the document. PhotoDrop.Mcp built with the C# SDK's authentication support, the SDK's handler opened up, then the same behaviour written by hand.
+
+**Part 3: [Finding the authorization server: metadata, well-known URLs and issuer checks](/notes/mcp-oauth/finding-the-authorization-server).** From an issuer URL to the authorization server's metadata: RFC 8414 and OpenID Connect discovery, the exact order an MCP client tries the well-known URLs, issuer validation, the RFC 9207 `iss` check on the authorization response, the PKCE check that makes a client refuse to continue, and what happens when a server lists several authorization servers. A small discovery console run against ToyAuth and against Microsoft Entra.
+
+**Part 4: [Dynamic client registration: letting unknown clients introduce themselves](/notes/mcp-oauth/dynamic-client-registration).** Why MCP needed a way to accept clients nobody registered in advance, and why the 2026-07-28 revision deprecates this one. RFC 7591 request, response and errors; adding `/register` to ToyAuth; the `application_type` and authorization server binding rules added in 2026-07-28; the risks (unbounded registrations, spoofed names and logos, dead clients) and the controls against each; when to switch registration off.
+
+**Part 5: [Client ID metadata documents: a client ID that is a URL](/notes/mcp-oauth/client-id-metadata-documents).** A client ID that is an HTTPS URL pointing to a JSON document the client publishes itself. What the authorization server must fetch and check, how to fetch an untrusted URL safely (server-side request forgery), caching, the localhost impersonation problem, adding it all to ToyAuth, and the specification's order of preference between pre-registration, metadata documents and dynamic registration.
+
+**Part 6: [PKCE and resource indicators: binding the code to the client and the token to the server](/notes/mcp-oauth/pkce-and-resource-indicators).** PKCE with `S256` as an MCP requirement and how a client checks support; RFC 8707's `resource` parameter in both the authorization and token requests; the canonical server URI; the issuer check against mix-up attacks; ToyAuth checking `resource` at both endpoints, a pre-registered `ai-host` client and the lab script that plays the AI host from here on; PhotoDrop.Mcp rejecting tokens meant for anything else.
+
+**Part 7: [Scopes and step-up: asking for little, and more only when needed](/notes/mcp-oauth/scopes-and-step-up).** How an MCP client chooses scopes, designing tool-level scopes for PhotoDrop, the scope hint on the 401, the `insufficient_scope` 403 with the scopes an operation needs, per-tool enforcement in PhotoDrop.Mcp, and the step-up loop on the client side.
+
+**Part 8: [No token passthrough: why the MCP server must not forward the token it received](/notes/mcp-oauth/no-token-passthrough).** The confused deputy problem, why forwarding the client's token downstream is forbidden, what goes wrong in logs, rate limits and audit when it happens, audience as the defence, and the alternatives.
+
+**Part 9: [Token exchange and on-behalf-of: a new token for the next hop](/notes/mcp-oauth/token-exchange-and-on-behalf-of).** RFC 8693 token exchange added to ToyAuth, delegation versus impersonation and the `act` claim, PhotoDrop.Mcp calling PhotoDrop.Api with a token of its own, then Microsoft Entra's on-behalf-of flow with `Microsoft.Identity.Web`.
+
+**Part 10: [Building it end to end: ToyAuth, PhotoDrop.Mcp and PhotoDrop.Api together, then Entra](/notes/mcp-oauth/building-it-end-to-end).** All three services running together, a scripted session through every step and attack, a real AI host connecting, then the move to Microsoft Entra: what changes, how client registration works there, the app registrations, and `Microsoft.Identity.Web` in the MCP server.
+
+**Part 11: [The production checklist: everything an authorized MCP server needs before real users](/notes/mcp-oauth/production-checklist).** The MCP security best practices (state handles instead of sessions, server-side request forgery in clients, token storage, consent for proxy servers, mix-up attacks, local servers), audit, rate limits, monitoring 401 and 403 responses, and the full checklist.
+
+## How to read it
+
+Parts 1 to 3 are discovery: how a client that knows only a URL finds out where to sign in. Parts 4 and 5 are registration: how the sign-in server comes to know the client. Parts 6 and 7 are the token request itself, and Parts 8 and 9 are what the server does with the token afterwards. Parts 10 and 11 put it all into production.
+
+If you are building only the MCP server and will use an existing identity platform for sign-in, Parts 1, 2, 6, 7, 8 and 11 are the core. Parts 3 to 5 still matter: they explain why some clients fail to connect to some identity platforms, and that is one of the most common questions an MCP server owner meets.
+
+## Common questions
+
+**Is the OAuth topic needed first, or is MCP Part 7 enough?**
+MCP Part 7 is enough to follow Parts 1 to 3. From Part 4 on, the OAuth topic's parts on clients, PKCE and the toy authorization server are assumed, because this topic extends that toy server rather than explaining it again.
+
+**Why a whole topic when MCP Part 9 already worked end to end?**
+Part 9 worked against a test server that the SDK's own developers wrote for testing, and it skipped the reasons behind most rules. When something fails in a real deployment (and the end of Part 9 showed two ways it does), the reasons are what let you fix it.
+
+**Is ToyAuth safe to use for a small real server?**
+No. It keeps everything in memory, signs users in with a button and skips many protections a real authorization server needs. It exists so that every message in the protocol can be seen and changed. Part 10 moves to a real identity platform.
+
+**Why target one dated revision of the specification?**
+Because the rules moved between revisions: which registration method is preferred, whether the MCP server may issue its own tokens, how discovery works. Dynamic client registration, for example, was a SHOULD in the first two revisions, a MAY in 2025-11-25, and is deprecated in 2026-07-28. Part 1 has the table.
+
+**Will this work with clients and hosts other than the C# SDK?**
+Yes. Everything here is plain HTTP and JSON defined by the specification and the RFCs it builds on. The C# SDK appears because it is the official .NET implementation and because opening it shows each rule in real code.
+
+**Does any of this apply to stdio servers?**
+No. The specification says servers on the stdio transport should not use this flow and should take credentials from their environment instead. Part 1 explains why.
+
+## Further reading
+
+- [MCP specification 2026-07-28: Authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
+- [MCP specification 2026-07-28: Key changes](https://modelcontextprotocol.io/specification/2026-07-28/changelog)
+- [MCP security best practices (2026-07-28)](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices)
+- [MCP specification 2025-11-25: Authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization), the previous revision
+- [MCP C# SDK on GitHub](https://github.com/modelcontextprotocol/csharp-sdk)
+- [ModelContextProtocol.AspNetCore on NuGet](https://www.nuget.org/packages/ModelContextProtocol.AspNetCore)

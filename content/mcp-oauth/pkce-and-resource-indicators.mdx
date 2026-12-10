@@ -1,0 +1,637 @@
+---
+title: "PKCE and resource indicators: binding the code to the client and the token to the server"
+date: 2026-12-10
+status: written
+minutes: 22
+order: 6
+lead: "Three small parameters carry most of the weight in an MCP sign-in. PKCE ties the authorization code to the client that asked for it, the resource parameter ties the access token to one MCP server, and the iss parameter tells the client which authorization server actually answered. This part covers what the MCP specification requires of each, how a client checks PKCE support before it starts, the canonical server URI rules, the issuer check against mix-up attacks, ToyAuth putting the resource into the token's audience, and PhotoDrop.Mcp refusing tokens minted for anything else."
+---
+
+Parts 2 to 5 got an AI host from nothing but an address to the point where it knows three things: which authorization server issues tokens for the MCP server (from the Protected Resource Metadata), where that server's endpoints are (from its metadata document), and which client ID to use (pre-registered, a client ID metadata document, or, with authorization servers that only offer it, the now deprecated dynamic registration). The next step is the authorization request itself: the browser trip where Asha signs in and consents, followed by the back-channel request that swaps the code for a token.
+
+Three parameters in that exchange decide whether the result is safe:
+
+- **PKCE** (Proof Key for Code Exchange) makes sure the code can only be redeemed by the client that started the flow.
+- **The `resource` parameter** (from RFC 8707, "Resource Indicators for OAuth 2.0") makes sure the token can only be used at the MCP server it was requested for.
+- **The `iss` parameter** (from RFC 9207, "OAuth 2.0 Authorization Server Issuer Identification") travels back in the authorization response and lets the client confirm which authorization server sent the code before it hands that code to any token endpoint.
+
+OAuth Part 4 built PKCE from scratch. This part does not repeat that; it covers what MCP adds on top, then gives resource indicators their full treatment, because they are the piece most often skipped and the one later parts (no token passthrough, token exchange) depend on, and finishes with the issuer check.
+
+The rules quoted here are from the current MCP revision, 2026-07-28, which split the authorization specification into a main page and subpages: PKCE and the other attack-specific rules now live on its "Security Considerations" subpage. Where the previous revision, 2025-11-25, differed in a way that matters for older clients and servers, the section says so.
+
+## PKCE in one paragraph
+
+[OAuth Part 4](/notes/oauth/pkce) explained the attack: an authorization code travels through the browser, and anything that can read the redirect (another app registered for the same custom scheme, a log, a malicious extension) can try to redeem it. PKCE defeats that. Before the flow starts, the client creates a random secret, the **code verifier**, and sends only its SHA-256 fingerprint, the **code challenge**, in the authorization request with `code_challenge_method=S256`. When it redeems the code, it sends the verifier itself. The authorization server hashes the verifier and compares. A thief holding only the code cannot produce a verifier that matches.
+
+## What the MCP specification adds to PKCE
+
+PKCE is already part of OAuth 2.1, which MCP builds on. The MCP authorization specification adds three rules that matter in practice, all in the "Authorization Code Protection" section of its Security Considerations page (the same rules sat in the main authorization page in 2025-11-25, with the same wording):
+
+| Rule | Who | Wording in the specification |
+| --- | --- | --- |
+| Use PKCE, and check support first | MCP client | Clients **MUST** implement PKCE and **MUST** verify PKCE support before proceeding with authorization |
+| Use `S256` | MCP client | Clients **MUST** use the `S256` code challenge method when technically capable |
+| Refuse if support is not advertised | MCP client | If `code_challenge_methods_supported` is absent, clients **MUST** refuse to proceed |
+| Advertise it in OpenID Connect discovery too | Authorization server | Servers providing OpenID Connect Discovery **MUST** include `code_challenge_methods_supported` |
+
+The third rule is the unusual one. Ordinary OAuth clients tend to send a code challenge and hope. An MCP client must look first, and stop if the authorization server does not say it supports PKCE.
+
+### Why a client has to look first
+
+The reason is in the specification's own words: OAuth 2.1 and PKCE "do not define a mechanism for clients to discover PKCE support". An authorization server that does not understand PKCE simply ignores the `code_challenge` parameter, issues a code anyway, and later ignores the `code_verifier`. Everything appears to work, and the code has no protection at all. The only signal a client has is the metadata document, so the specification makes that signal mandatory.
+
+There is one subtlety. OpenID Connect Discovery, the other metadata format from Part 3, does not define `code_challenge_methods_supported` at all. The MCP specification notes that the field is "commonly included" by OpenID providers, and requires clients to check for it there as well. That is why it also puts a matching **MUST** on authorization servers that offer OpenID Connect discovery.
+
+### The check in C#
+
+The check itself is a few lines. This is part of a small console project you can create alongside the lab (`dotnet new console -n Preflight`):
+
+```csharp
+using System.Text.Json;
+
+static class PkceCheck
+{
+    public static string Describe(JsonElement metadata)
+    {
+        if (!metadata.TryGetProperty("code_challenge_methods_supported", out var methods))
+            return "code_challenge_methods_supported is absent: an MCP client must refuse to proceed";
+
+        var list = methods.EnumerateArray().Select(m => m.GetString()).ToList();
+        return list.Contains("S256")
+            ? "S256 supported: continue"
+            : $"only {string.Join(", ", list)}: refuse (S256 needed)";
+    }
+}
+```
+
+And a caller that downloads any metadata document passed on the command line:
+
+```csharp
+foreach (var metadataUrl in args)
+{
+    using var http = new HttpClient();
+    using var doc = JsonDocument.Parse(await http.GetStringAsync(metadataUrl));
+    Console.WriteLine($"{metadataUrl}: {PkceCheck.Describe(doc.RootElement)}");
+}
+```
+
+Run it against ToyAuth (from OAuth Part 12), which lists `"code_challenge_methods_supported": ["S256"]` in its metadata:
+
+```powershell
+dotnet run -- https://localhost:7300/.well-known/oauth-authorization-server
+```
+
+```text
+https://localhost:7300/.well-known/oauth-authorization-server: S256 supported: continue
+```
+
+Then point it at a real provider's OpenID Connect discovery document, for example Microsoft Entra's multi-tenant one:
+
+```powershell
+dotnet run -- https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration
+```
+
+At the time of writing, that document did not contain the field:
+
+```text
+https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration: code_challenge_methods_supported is absent: an MCP client must refuse to proceed
+```
+
+This is not a statement that Entra lacks PKCE: Microsoft's authorization code flow documentation describes `code_challenge` and `code_challenge_method` (with `S256`) and recommends PKCE for all application types. It is a statement about what the discovery document advertises, which is the only thing the MCP rule looks at. It is a good example of why Part 10 says to test with the specific hosts you intend to support: what a strictly conforming client does with a document like this, and what a given host actually does, are both worth checking rather than assuming.
+
+<Callout label="Tip">Run the check yourself before trusting any statement about a provider's metadata, including this one. Discovery documents change, and the command above takes a second.</Callout>
+
+## The problem resource indicators solve
+
+PKCE protects the **code**. It does nothing about where the **token** can be used. That is a separate problem, and it appears the moment one authorization server serves more than one protected resource.
+
+PhotoDrop is exactly that situation. One sign-in server, `https://login.photodrop.example`, issues tokens for two different things:
+
+- the MCP server, `https://mcp.photodrop.example/mcp`, which AI hosts talk to;
+- the REST API, `https://api.photodrop.example`, which the web app and PrintShop talk to.
+
+Both understand the same scopes (`albums.read`, `photos.read` and so on). Now imagine a token request that says only `scope=albums.read`. Which of the two is the token for? The authorization server cannot tell. If it issues a token with no audience, or with both audiences, that token works at both servers. A token handed to the MCP server can be replayed at the API, and the other way round.
+
+[JWT Part 3](/notes/jwt/claims-in-depth) introduced the defence: the `aud` (audience) claim names the recipient, and every resource server rejects tokens whose audience is not itself. But a resource server can only check `aud` if the authorization server puts the right value there, and the authorization server can only do that if the client says which resource it wants. That is what the `resource` parameter is for.
+
+<Diagram title="Without and with a resource indicator">
+  <DiagramRow>
+    <DiagramNode title="Host asks" sub="scope=albums.read" items="no resource named" />
+    <DiagramArrow label="token" />
+    <DiagramNode title="Token" sub="audience unclear" items="works at MCP server, works at API" />
+  </DiagramRow>
+  <DiagramArrow down label="add resource" />
+  <DiagramRow>
+    <DiagramNode title="Host asks" sub="scope=albums.read" items="resource=https://mcp.photodrop.example/mcp" />
+    <DiagramArrow label="token" />
+    <DiagramNode title="Token" sub="aud = the MCP server" items="works there, rejected everywhere else" />
+  </DiagramRow>
+</Diagram>
+
+## RFC 8707 in brief
+
+RFC 8707 is short. Its rules for the `resource` parameter:
+
+| Rule | RFC 8707 wording |
+| --- | --- |
+| Format | Its value **MUST** be an absolute URI |
+| No fragment | The URI **MUST NOT** include a fragment component |
+| No query, normally | It **SHOULD NOT** include a query component |
+| Several allowed | Multiple `resource` parameters **MAY** be used |
+| But one is better | Using only a single `resource` parameter is encouraged (Security Considerations) |
+| Unknown or bad value | The error code is `invalid_target`: the requested resource is "invalid, missing, unknown, or malformed" |
+| What the server does | The authorization server **SHOULD** audience-restrict issued access tokens to the resource(s) indicated |
+
+An **absolute URI** is a full address with a scheme, such as `https://mcp.photodrop.example/mcp`, as opposed to a relative one like `/mcp`. A **fragment** is the part after `#`, which browsers never send to servers anyway, so it has no business in an identifier.
+
+The parameter has a slightly different meaning in each request:
+
+- In the **authorization request** (the browser trip), it names the resource or resources the user is being asked to grant access to.
+- In the **token request** (the back channel), it names where the client intends to use this particular access token.
+
+## What MCP adds to RFC 8707
+
+RFC 8707 makes the parameter optional. MCP makes it mandatory for clients. From the "Resource Parameter Implementation" section, the `resource` parameter:
+
+1. **MUST** be included in both authorization requests and token requests;
+2. **MUST** identify the MCP server that the client intends to use the token with;
+3. **MUST** use the canonical URI of the MCP server.
+
+And one more sentence closes the loophole: MCP clients **MUST** send this parameter regardless of whether authorization servers support it. A client cannot skip it because the authorization server ignores it; the specification notes that resource indicators bind tokens to their audience "when the Authorization Server supports the capability", and sending it anyway enables "current and future adoption".
+
+On the server side, the matching rule is in "Token Handling": MCP servers **MUST** validate that access tokens were issued specifically for them as the intended audience. Even if a particular authorization server ignores `resource`, the MCP server's own audience check still stands between it and a token meant for someone else.
+
+## The canonical server URI
+
+"Canonical" means "the one agreed spelling". The same server can be written many ways (`HTTPS://MCP.PhotoDrop.example/mcp/`, `https://mcp.photodrop.example/mcp`), and a string comparison treats each spelling as a different resource. The MCP specification defines the canonical URI as the resource identifier from RFC 8707, aligned with the `resource` field of the Protected Resource Metadata from Part 2, and adds guidance:
+
+| Point | Specification |
+| --- | --- |
+| Be specific | Clients **SHOULD** provide the most specific URI they can for the MCP server |
+| Case | The canonical form uses lowercase scheme and host; implementations **SHOULD** accept uppercase for robustness |
+| Trailing slash | Implementations **SHOULD** consistently use the form without the trailing slash, unless it is semantically significant |
+| Valid examples | `https://mcp.example.com/mcp`, `https://mcp.example.com`, `https://mcp.example.com:8443`, `https://mcp.example.com/server/mcp` |
+| Invalid examples | `mcp.example.com` (missing scheme), `https://mcp.example.com#fragment` (contains a fragment) |
+
+The path matters. If one host serves several MCP servers at different paths, the path is what tells them apart, so `https://mcp.example.com/server/mcp` is valid and more specific than the bare host.
+
+### Normalizing in C#
+
+ToyAuth needs to compare values from two requests (authorize and token) and from its own list of known resources, so it normalizes before comparing:
+
+```csharp
+static class ResourceIndicator
+{
+    // RFC 8707: absolute URI, no fragment. MCP: lowercase scheme and host, no trailing slash.
+    public static string? Normalize(string value)
+    {
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri)) return null;
+        if (uri.Scheme != Uri.UriSchemeHttps) return null;
+        if (!string.IsNullOrEmpty(uri.Fragment)) return null;
+        if (!string.IsNullOrEmpty(uri.Query)) return null;
+
+        var path = uri.AbsolutePath == "/" ? "" : uri.AbsolutePath.TrimEnd('/');
+        var port = uri.IsDefaultPort ? "" : $":{uri.Port}";
+        return $"{uri.Scheme}://{uri.Host.ToLowerInvariant()}{port}{path}";
+    }
+}
+```
+
+`Uri` already lowercases the scheme and host when it parses, so the explicit `ToLowerInvariant` is belt and braces. Two choices here are ToyAuth's own policy, stricter than the RFC: it rejects any query (the RFC says only "SHOULD NOT") and it accepts only `https`. Every lab address in this topic is HTTPS, including `https://localhost:7400/mcp`, so nothing is lost.
+
+Feeding it the specification's examples, plus a few awkward ones, from the Preflight console:
+
+```text
+https://MCP.PhotoDrop.example/mcp             -> https://mcp.photodrop.example/mcp
+https://mcp.photodrop.example/mcp/            -> https://mcp.photodrop.example/mcp
+https://mcp.photodrop.example                 -> https://mcp.photodrop.example
+https://mcp.photodrop.example:8443/           -> https://mcp.photodrop.example:8443
+mcp.photodrop.example                         -> (rejected)
+https://mcp.photodrop.example/mcp#tools       -> (rejected)
+https://mcp.photodrop.example/mcp?tenant=7    -> (rejected)
+http://mcp.photodrop.example/mcp              -> (rejected)
+```
+
+<NoteToSelf>It is tempting to think normalizing is optional because "clients will send the exact value from the metadata". Most will. But the specification explicitly asks servers to accept uppercase scheme and host, and a single client that adds a trailing slash would otherwise get a confusing `invalid_target`. Normalize once, at the edge, and compare normalized values everywhere else.</NoteToSelf>
+
+## The two requests, with both parameters
+
+Putting PKCE and the resource indicator together, the authorization request an AI host sends to ToyAuth looks like this (line breaks added for reading; in reality it is one URL):
+
+```http
+GET https://localhost:7300/authorize
+  ?response_type=code
+  &client_id=ai-host
+  &redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback
+  &scope=albums.read
+  &resource=https%3A%2F%2Flocalhost%3A7400%2Fmcp
+  &code_challenge=Qk1X...
+  &code_challenge_method=S256
+  &state=s1
+```
+
+After Asha signs in and consents, the browser is sent back to the redirect URI with the code, the `state` and the issuer:
+
+```text
+http://127.0.0.1:8765/callback?code=3n8b...&state=s1&iss=https%3A%2F%2Flocalhost%3A7300
+```
+
+The host checks `state` and `iss` (the next section explains the second), and then redeems the code:
+
+```http
+POST https://localhost:7300/token
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code
+&code=3n8b...
+&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback
+&client_id=ai-host
+&code_verifier=sK4p...
+&resource=https%3A%2F%2Flocalhost%3A7400%2Fmcp
+```
+
+Note the encoding: `resource` is a URI inside a URL, so its `:` and `/` characters are percent-encoded, exactly like the specification's example `&resource=https%3A%2F%2Fmcp.example.com`.
+
+## The issuer check: which server answered?
+
+PKCE and `resource` both protect against a thief who is outside the flow. One attack works from inside it. An AI host talks to many MCP servers over its lifetime, and each one names its own authorization server in its Protected Resource Metadata. If one of those authorization servers is controlled by an attacker, it can try to get the host to send it an authorization code or token that a different, honest authorization server issued. RFC 9207 calls this a **mix-up attack**.
+
+The host's weak point is the callback. Codes from every authorization server arrive at the same kind of redirect URI, and a bare `code=...` says nothing about who issued it. If the host is confused about which flow a callback belongs to, it sends the honest server's code, plus the PKCE verifier, to the attacker's token endpoint. The MCP security best practices are explicit that the other defences do not cover this: "PKCE alone does not prevent this attack because the client transmits the `code_verifier` to the attacker's token endpoint", and resource indicators do not help when the attacker's server intercepts requests before they reach the honest one.
+
+RFC 9207's answer is small. The authorization server adds its own issuer identifier to every authorization response, as an `iss` parameter, and the client compares it with the issuer it expected. The MCP specification turns that into these rules, in the "Authorization Response Validation" section of its authorization page:
+
+| Rule | Who | Strength |
+| --- | --- | --- |
+| Before redirecting, record the `issuer` from the selected authorization server's validated metadata, in the same per-request record as the PKCE code verifier (and the `state`, if used) | MCP client | **MUST** |
+| Include `iss` in authorization responses, including error responses | Authorization server | **SHOULD** |
+| Servers that include `iss` advertise it with `authorization_response_iss_parameter_supported: true` in their metadata | Authorization server | **MUST** |
+| Apply the RFC 9207 validation before sending the code to any token endpoint | MCP client | **MUST** |
+| Compare with simple string comparison; no case folding, default-port removal, trailing-slash or percent-encoding normalization | MCP client | **MUST NOT** normalize |
+| On a mismatch, do not act on or display `error`, `error_description` or `error_uri` | MCP client | **MUST NOT** |
+
+What the client does depends on two things, whether the server advertised `iss` and whether the response carries one:
+
+| `authorization_response_iss_parameter_supported` | `iss` in the response | Client action |
+| --- | --- | --- |
+| `true` | present | Compare it with the recorded issuer |
+| `true` | absent | Reject the response |
+| `false` or absent | present | Compare it with the recorded issuer |
+| `false` or absent | absent | Proceed |
+
+The third row is deliberate: a present `iss` is always checked, even if the metadata has not caught up yet. The fourth row is the compatibility gap. Against an authorization server that neither advertises nor sends `iss`, the check cannot protect anything, and the best practices say so plainly: the mitigation "depends on honest authorization servers emitting `iss`". The specification expects a future revision to make sending `iss` a **MUST**, and encourages implementers to emit and validate it now.
+
+Two details are easy to get wrong:
+
+- **The recorded issuer must be authentic.** It comes from the metadata document the client fetched and validated during discovery (Part 3), not from anything in the callback. The specification warns that the check "provides no protection if the expected issuer was obtained from an unvalidated source".
+- **Error responses count.** An error redirect from the wrong server is attacker-controlled text. On a mismatch the client must not show its `error_description` to the user, which would otherwise be a convenient phishing channel.
+
+At the time of writing, Entra's common discovery document (the one the PKCE check used above) contained no `authorization_response_iss_parameter_supported` field, which puts a client in the third or fourth row depending on whether a given response carries `iss`. As with PKCE, check the current document for the provider you use.
+
+The previous MCP revision, 2025-11-25, had no issuer rule at all, so hosts and authorization servers built against it may neither send nor check `iss`. Older authorization servers are the reason the fourth row exists; an older host simply skips the check, which leaves it exposed to mix-up attacks if it talks to several authorization servers.
+
+## Teaching ToyAuth about resources
+
+ToyAuth from OAuth Part 12 already does more of this than it may seem. It requires PKCE with `S256`, it stores the `resource` from the authorization request in each `AuthCode`, it passes that value to `IssueAccessToken` as the audience (so the resource already becomes `aud`), and it sends `iss` in every authorization response. What it does not do is check the value: any `resource` is accepted, and the token request may name a different one. Three small changes close that, and a fourth gives the lab script a client to use. The snippets show only what changes; everything else stays as Part 12 built it.
+
+### 1. A list of known resources
+
+An authorization server should only issue tokens for resources it knows about. Put the `ResourceIndicator` class from above into ToyAuth (a new file, `ResourceIndicator.cs`, with `namespace ToyAuth;` and the class made `public`), and give it the list:
+
+```csharp
+// The resources ToyAuth issues tokens for, in canonical form.
+public static readonly HashSet<string> Known =
+[
+    "https://localhost:7400/mcp",        // PhotoDrop.Mcp
+    "https://localhost:7200",            // PhotoDrop.Api, as this topic's lab names it
+    Authorize.DefaultResource,           // Part 12's default, used by PrintShop
+];
+```
+
+The API keeps the name `https://localhost:7200` throughout this topic's lab, so that every address in it is a local one; Part 12's default, `https://api.photodrop.example`, stays on the list so that PrintShop from OAuth Part 12 keeps working.
+
+### 2. Checking `resource` at `/authorize`
+
+In `Authorize.cs`, `Validate` reaches the resource after the client and redirect URI have been validated (so errors can safely go back to the client as redirects). Replace Part 12's line `string resource = p.GetValueOrDefault("resource") ?? DefaultResource;` with:
+
+```csharp
+// RFC 8707: one resource ToyAuth knows. With none at all, Part 12's default keeps PrintShop working.
+string? resource = ResourceIndicator.Normalize(p.GetValueOrDefault("resource") ?? DefaultResource);
+if (resource is null || !ResourceIndicator.Known.Contains(resource))
+    return (null, RedirectError(redirectUri, state, "invalid_target", "Unknown resource."));
+```
+
+The rest of `Validate` is unchanged, so the normalized value travels in the `AuthorizeRequest`, and the `POST /authorize` handler stores it in the `AuthCode` as before. MCP clients always send `resource`; the fallback exists only for Part 12's ordinary OAuth clients. ToyAuth wants exactly one value, following RFC 8707's encouragement to use a single `resource`: Part 12's handlers join a repeated query parameter into one comma-separated string, which is not a known resource, so two values also end in `invalid_target`. Supporting several would mean deciding what audience to put in each token, which is complexity a learning server does not need.
+
+### 3. Checking it again at `/token`
+
+In `TokenEndpoint.cs`, in `RedeemCode`, directly after the PKCE check:
+
+```csharp
+// RFC 8707 on the back channel: a resource named here must be the one the user consented to.
+if (form.ContainsKey("resource") && ResourceIndicator.Normalize(form["resource"].ToString()) != authCode.Resource)
+    return Error("invalid_target", "resource does not match the authorization request.");
+```
+
+The token itself needs no change: `Tokens(...)` already calls `issuer.IssueAccessToken(userId, resource, scopes, client.ClientId)` with the stored `authCode.Resource`, and the second argument of `IssueAccessToken` is the audience. That one call is where the resource indicator turns into the `aud` claim.
+
+Why check at both ends? The user consented, in the browser, to access for one specific resource. If the token request could name a different one, a client could get consent for a harmless-looking resource and then obtain a token for another. Requiring them to match keeps the token within what the user saw.
+
+### 4. A client for the lab, and a scripted sign-in
+
+The lab script below plays an AI host with the client ID `ai-host`. Pre-registration is the first choice in the specification's order of preference (Part 5), so add it to `Clients.All` in `Model.cs`, next to Part 12's `photodrop-cli`:
+
+```csharp
+// MCP OAuth Part 6: the AI host, pre-registered for the lab.
+["ai-host"] = new Client(
+    ClientId: "ai-host",
+    Name: "Example AI Assistant",
+    RedirectUris: ["http://127.0.0.1/callback"],   // any port, like photodrop-cli
+    IsPublic: true,
+    SecretHash: null,
+    AllowedScopes: ["offline_access", "albums.read", "albums.write", "photos.read", "photos.write"]),
+```
+
+A script cannot click through the sign-in and consent pages, so the `GET /authorize` handler gets a lab-only shortcut: when ToyAuth runs in the Development environment and the request carries `login_hint` with a demo user's ID, it signs that user in, records consent and redirects with a code straight away. Insert this after the `Validate` call (with Part 5's change, the handler then reads):
+
+```csharp
+app.MapGet("/authorize", async (HttpRequest request, ClientMetadataDocuments documents, CancellationToken ct) =>
+{
+    var p = request.Query.ToDictionary(q => q.Key, q => q.Value.ToString());
+    await documents.EnsureLoadedAsync(p.GetValueOrDefault("client_id"), ct);   // Part 5
+    var (authorizeRequest, failure) = Authorize.Validate(p);
+    if (authorizeRequest is null) return failure!;
+
+    // LAB ONLY: login_hint signs the user in and consents, so a script can run the flow.
+    // Development environment only; never put a shortcut like this in anything real.
+    if (app.Environment.IsDevelopment()
+        && Users.All.TryGetValue(p.GetValueOrDefault("login_hint") ?? "", out var labUser))
+    {
+        string labCode = Secrets.NewToken();
+        AuthCodes.All[labCode] = new AuthCode
+        {
+            ClientId = authorizeRequest.Client.ClientId,
+            RedirectUri = authorizeRequest.RedirectUri,
+            UserId = labUser.Id,
+            Scopes = authorizeRequest.Scopes,
+            Resource = authorizeRequest.Resource,
+            CodeChallenge = authorizeRequest.CodeChallenge,
+            Nonce = authorizeRequest.Nonce,
+            AuthTime = DateTimeOffset.UtcNow,
+            ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(2),
+        };
+        return Authorize.RedirectWithCode(authorizeRequest, labCode);
+    }
+
+    return Authorize.LoginPage(p);
+});
+```
+
+In OpenID Connect, `login_hint` is only a hint about which account to suggest (OAuth Part 9); here it is borrowed as a lab switch, which is exactly why it is fenced off to the Development environment.
+
+### The issuer, already there
+
+The issuer check needs nothing new. Part 12's metadata already includes `authorization_response_iss_parameter_supported = true`, and both `RedirectWithCode` and `RedirectError` in `Authorize.cs` append `iss` (the value of `TokenIssuer.Issuer`, the same string as `issuer` in the metadata) to every redirect, success or error. `QueryHelpers.AddQueryString` URL-encodes it on the way out; the client decodes it before comparing, and compares the decoded string exactly.
+
+## Trying it
+
+A PowerShell script, `lab.ps1`, plays the AI host for the rest of this topic. Its main helper runs the whole round trip for a given scope and resource. In place of the browser it passes `login_hint`, the lab-only shortcut from step 4 above, so that a script can sign Asha in without the HTML form and consent page; a real host opens the browser instead.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$toyAuth     = 'https://localhost:7300'
+$mcpResource = 'https://localhost:7400/mcp'
+$redirectUri = 'http://127.0.0.1:8765/callback'
+
+function ConvertTo-Base64Url([byte[]] $bytes) {
+    [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+function ConvertFrom-Base64Url([string] $text) {
+    $text = $text.Replace('-', '+').Replace('_', '/')
+    switch ($text.Length % 4) { 2 { $text += '==' } 3 { $text += '=' } }
+    [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($text))
+}
+function Read-ErrorBody($err) {
+    (New-Object IO.StreamReader($err.Exception.Response.GetResponseStream())).ReadToEnd()
+}
+function Get-RedirectLocation([string] $url) {
+    $request = [Net.HttpWebRequest]::Create($url)
+    $request.AllowAutoRedirect = $false          # the code arrives in the redirect; read it, do not follow it
+    $response = $request.GetResponse()
+    $location = $response.Headers['Location']
+    $response.Close()
+    $location
+}
+
+function Get-QueryValue([string] $url, [string] $name) {
+    if ($url -match "[?&]$name=([^&]*)") { [uri]::UnescapeDataString($Matches[1]) } else { $null }
+}
+
+# RFC 9207, as the MCP specification's table lays it out.
+function Test-AuthorizationResponseIssuer([string] $location, [string] $recordedIssuer, [bool] $issAdvertised) {
+    $iss = Get-QueryValue $location 'iss'
+    if ($null -eq $iss) { return -not $issAdvertised }                        # absent: reject only if advertised
+    [string]::Equals($iss, $recordedIssuer, [StringComparison]::Ordinal)     # simple string comparison
+}
+
+function Get-ToyAuthToken([string] $scope, [string] $resource, [string] $tokenResource = $resource) {
+    # Record the issuer from the (validated) metadata before redirecting, next to the PKCE verifier
+    $asMetadata     = Invoke-RestMethod "$toyAuth/.well-known/oauth-authorization-server"
+    $recordedIssuer = $asMetadata.issuer
+    $issAdvertised  = [bool] $asMetadata.authorization_response_iss_parameter_supported
+
+    # PKCE: a fresh verifier and its S256 challenge for every flow
+    $bytes = New-Object byte[] 32
+    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $verifier  = ConvertTo-Base64Url $bytes
+    $challenge = ConvertTo-Base64Url ([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::ASCII.GetBytes($verifier)))
+
+    $url = "$toyAuth/authorize?response_type=code&client_id=ai-host" +
+        "&redirect_uri=$([uri]::EscapeDataString($redirectUri))" +
+        "&scope=$([uri]::EscapeDataString($scope))" +
+        "&resource=$([uri]::EscapeDataString($resource))" +
+        "&code_challenge=$challenge&code_challenge_method=S256&state=s1&login_hint=user-1042"
+    $location = Get-RedirectLocation $url
+    if (-not (Test-AuthorizationResponseIssuer $location $recordedIssuer $issAdvertised)) {
+        return 'rejected: iss does not match the recorded issuer (error details not shown)'
+    }
+    if ($location -notmatch 'code=([^&]+)') { return "authorize said: $location" }
+
+    try {
+        (Invoke-RestMethod -Method Post -Uri "$toyAuth/token" -Body @{
+            grant_type = 'authorization_code'; code = $Matches[1]; redirect_uri = $redirectUri
+            client_id = 'ai-host'; code_verifier = $verifier; resource = $tokenResource
+        }).access_token
+    } catch { "token said: $(Read-ErrorBody $_)" }
+}
+
+function Invoke-Tool([string] $token, [string] $name, [hashtable] $arguments = @{}) {
+    # A 2026-07-28 request: no initialize handshake, protocol version and client details in _meta
+    $meta = @{
+        'io.modelcontextprotocol/protocolVersion'    = '2026-07-28'
+        'io.modelcontextprotocol/clientInfo'         = @{ name = 'lab.ps1'; version = '1.0.0' }
+        'io.modelcontextprotocol/clientCapabilities' = @{}
+    }
+    $body = @{ jsonrpc = '2.0'; id = 1; method = 'tools/call'; params = @{ name = $name; arguments = $arguments; _meta = $meta } } | ConvertTo-Json -Depth 6
+    $headers = @{
+        Accept                 = 'application/json, text/event-stream'
+        Authorization          = "Bearer $token"
+        'MCP-Protocol-Version' = '2026-07-28'
+        'Mcp-Method'           = 'tools/call'       # mirrors the body's method
+        'Mcp-Name'             = $name              # mirrors params.name
+    }
+    try {
+        (Invoke-WebRequest -Uri $mcpResource -Method Post -ContentType 'application/json' -Headers $headers -Body $body -UseBasicParsing).Content.Trim()
+    } catch {
+        $r = $_.Exception.Response
+        "$([int]$r.StatusCode) $($r.Headers['WWW-Authenticate'])"
+    }
+}
+```
+
+The optional third parameter of `Get-ToyAuthToken` lets the script send a different `resource` in the token request than in the authorization request, which is exactly the misbehaviour ToyAuth must catch.
+
+`Invoke-Tool` sends the request shape of the current MCP revision. Since 2026-07-28 the protocol is stateless: there is no `initialize` handshake and no session, every request carries its protocol version and client details in `params._meta`, and every POST carries an `MCP-Protocol-Version` header plus `Mcp-Method` (and, for `tools/call`, `Mcp-Name`) headers that mirror the body so that gateways can route without parsing JSON. A server must reject a request whose headers are missing or disagree with the body, with a 400 and a `HeaderMismatch` error; the C# SDK used here does exactly that. The `Authorization` header is unchanged: it goes on every request. The script runs in Windows PowerShell 5.1 (dot-source it with `. .\lab.ps1` to keep the functions), and needs the ASP.NET Core development certificate trusted, as in MCP Part 9. With ToyAuth and PhotoDrop.Mcp running:
+
+```powershell
+$readToken = Get-ToyAuthToken 'albums.read' 'https://localhost:7400/mcp'
+ConvertFrom-Base64Url $readToken.Split('.')[1]
+```
+
+```json
+{"iss":"https://localhost:7300","sub":"user-1042","aud":"https://localhost:7400/mcp","client_id":"ai-host","scope":"albums.read","iat":1796929111,"exp":1796929711,"jti":"3545e11b1a944f629a09c88297528e2a"}
+```
+
+The audience is exactly the MCP server's canonical URI. Two failures are just as instructive:
+
+```powershell
+'--- unknown resource'
+Get-ToyAuthToken 'albums.read' 'https://evil.example/mcp'
+'--- resource changed between authorize and token'
+Get-ToyAuthToken 'albums.read' $mcpResource 'https://localhost:7200'
+```
+
+```text
+--- unknown resource
+authorize said: http://127.0.0.1:8765/callback?error=invalid_target&error_description=Unknown%20resource.&state=s1&iss=https%3A%2F%2Flocalhost%3A7300
+
+--- resource changed between authorize and token
+token said: {"error":"invalid_target","error_description":"resource does not match the authorization request."}
+```
+
+The first is RFC 8707's `invalid_target`, returned on the front channel as a redirect. Its `iss` matched the recorded issuer, which is why the script was allowed to show the error at all. The second is the same error from the token endpoint, as JSON, because the host tried to swap a code granted for the MCP server into a token for the API.
+
+The issuer check is easiest to see on hand-made callbacks, since an honest ToyAuth never sends a wrong `iss`:
+
+```powershell
+$cb = 'http://127.0.0.1:8765/callback?code=abc&state=s1'
+Test-AuthorizationResponseIssuer "$cb&iss=https%3A%2F%2Flocalhost%3A7300"    'https://localhost:7300' $true
+Test-AuthorizationResponseIssuer "$cb&iss=https%3A%2F%2Fevil.example"        'https://localhost:7300' $true
+Test-AuthorizationResponseIssuer "$cb&iss=https%3A%2F%2Flocalhost%3A7300%2F" 'https://localhost:7300' $true
+Test-AuthorizationResponseIssuer $cb 'https://localhost:7300' $true
+Test-AuthorizationResponseIssuer $cb 'https://localhost:7300' $false
+```
+
+```text
+True
+False
+False
+False
+True
+```
+
+In order: the matching issuer passes; another server's issuer fails; the same issuer with a trailing slash also fails, because the comparison is exact; a missing `iss` from a server that promised one fails; and a missing `iss` from a server that never advertised it passes, the compatibility row of the table.
+
+## PhotoDrop.Mcp: refusing other audiences
+
+The authorization server now puts the right audience in the token. The last link is the MCP server checking it. PhotoDrop.Mcp's JWT bearer setup from Part 2 already has the line that matters:
+
+```csharp
+.AddJwtBearer(options =>
+{
+    options.Authority = "https://localhost:7300";
+    options.MapInboundClaims = false;
+    options.TokenValidationParameters = new TokenValidationParameters
+    {
+        ValidIssuer = "https://localhost:7300",
+        ValidAudience = "https://localhost:7400/mcp",   // only tokens minted for this server
+        ValidTypes = ["at+jwt"],
+        ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
+    };
+})
+```
+
+`ValidAudience` is the canonical URI, the same string that appears as `resource` in the Protected Resource Metadata. [JWT Part 6](/notes/jwt/validating-a-token) walked through every check `JsonWebTokenHandler` performs; the audience check passes if the token's `aud` (a string, or any entry of an array) equals `ValidAudience`.
+
+To prove it, ask ToyAuth for a perfectly valid token for the **API**, then present it to the MCP server:
+
+```powershell
+$apiToken = Get-ToyAuthToken 'albums.read' 'https://localhost:7200'
+Invoke-Tool $apiToken 'list_albums'
+```
+
+```text
+401 Bearer resource_metadata="https://localhost:7400/.well-known/oauth-protected-resource/mcp", scope="albums.read"
+```
+
+Signed by the right key, issued by the right server, not expired, for the right user, and still refused, because it was not issued **for this server**. The 401 also carries the pointer to the metadata, so a well-behaved host would start a fresh sign-in for the right resource.
+
+<Callout label="Watch out">The JWT bearer handler only skips the audience check if you tell it to (`ValidateAudience = false`). That setting appears in many quick-start snippets to "make the 401 go away". In an MCP server it removes the one check the specification singles out, and it is the root of the confused deputy problem in Part 8.</Callout>
+
+## Refresh tokens and the resource
+
+When a host uses a refresh token to get a new access token, the question "for which resource?" comes up again. RFC 8707 shows `resource` on refresh requests too (its Figure 5), and the MCP rule says the parameter goes in "token requests", which includes refresh. ToyAuth's refresh grant from OAuth Part 12 already stores the resource with each refresh token and issues the new access token with that audience. The one missing piece is the same check as for codes: when the request names a `resource`, it must match the stored one. Adding those three lines to `Refresh` in `TokenEndpoint.cs` is a good exercise once this part's code is in place.
+
+## What each parameter protects
+
+| | PKCE | `resource` | `iss` |
+| --- | --- | --- | --- |
+| Protects | The authorization code | The access token | The authorization code, on its way to a token endpoint |
+| Against | A stolen or injected code being redeemed by someone else | A token being used at a server it was not meant for | A mix-up: a code sent to the wrong authorization server |
+| Sent in | Authorize (challenge) and token (verifier) requests | Authorize and token requests | The authorization response, by the authorization server |
+| Checked by | The authorization server | The authorization server (consistency) and the MCP server (audience) | The MCP client |
+| Client must check support first | Yes, via `code_challenge_methods_supported` | No: send it regardless | Reads `authorization_response_iss_parameter_supported` to know whether a missing `iss` is fatal |
+
+## Common questions
+
+**If the authorization server already validates PKCE, why must the client check the metadata?**
+Because an authorization server that does not support PKCE silently ignores the parameters, and the flow appears to work with no protection. The client cannot detect that from the responses; only the metadata tells it, so the specification requires the check.
+
+**Can a client fall back to `plain` if `S256` is not listed?**
+The MCP rule is that clients must use `S256` "when technically capable", and every modern platform, including .NET, can compute SHA-256. In practice an MCP client should treat a server that offers only `plain` as unsuitable.
+
+**What happens if a client sends `resource` and the authorization server does not support it?**
+The server ignores it and probably issues a token with some other audience. The client is still required to send it. The protection then rests on the MCP server's audience check, which rejects tokens not issued for it.
+
+**Should the canonical URI include `/mcp`?**
+If the MCP endpoint is at a path, yes: the specification asks for the most specific URI, and gives `https://mcp.example.com/mcp` as a valid example. What matters most is that the Protected Resource Metadata `resource`, the value clients send, and the audience the server validates are the same string.
+
+**Why does ToyAuth reject a resource with a query string when RFC 8707 only says "should not"?**
+It is a local policy choice. A query makes identifiers ambiguous (is `?tenant=7` a different resource?), and rejecting it keeps comparisons simple. A production authorization server documents whichever policy it picks.
+
+**Can a token have more than one audience?**
+Yes, `aud` can be an array, and RFC 8707 allows several `resource` parameters. But a token valid at several servers can be replayed between them, which is the very problem resource indicators exist to solve. One token per resource is the safer default, and the one RFC 8707 encourages.
+
+**Does the `state` parameter not already tie the callback to the right flow?**
+`state` ties a callback to a request the client made, which stops cross-site request forgery. It does not tell the client which authorization server produced the code in that callback. In a mix-up, the client did make the request; it is confused about where the answer came from. `iss` closes exactly that gap, which is why the specification stores the recorded issuer alongside the verifier and the state.
+
+**Why is a trailing slash on `iss` a failure when the canonical URI rules allow some flexibility?**
+They are different values with different rules. The MCP server's canonical URI is something servers are asked to accept in slightly different forms; the issuer is an exact identifier the client already holds from the metadata, and the specification forbids any normalization before comparing. Exact comparison leaves an attacker no room to craft a look-alike.
+
+**Does the MCP server need to know about the `resource` parameter at all?**
+Not directly; it never sees the authorization or token requests. It sees the result: a token whose `aud` must equal its own canonical URI. Its two jobs are publishing that URI in its metadata and validating the audience.
+
+## Further reading
+
+- [MCP specification 2026-07-28: Authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization): Authorization Response Validation, Resource Parameter Implementation, Canonical Server URI, Token Handling
+- [MCP specification 2026-07-28: Authorization Security Considerations](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/security-considerations): Authorization Code Protection, Mix-Up Attacks
+- [MCP specification 2026-07-28: Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http): Request Metadata headers
+- [MCP specification 2026-07-28: Key Changes](https://modelcontextprotocol.io/specification/2026-07-28/changelog): what changed since 2025-11-25
+- [RFC 8707: Resource Indicators for OAuth 2.0](https://datatracker.ietf.org/doc/html/rfc8707)
+- [RFC 9207: OAuth 2.0 Authorization Server Issuer Identification](https://datatracker.ietf.org/doc/html/rfc9207)
+- [RFC 7636: Proof Key for Code Exchange](https://datatracker.ietf.org/doc/html/rfc7636)
+- [RFC 8414: OAuth 2.0 Authorization Server Metadata](https://datatracker.ietf.org/doc/html/rfc8414)
+- [RFC 9728: OAuth 2.0 Protected Resource Metadata](https://datatracker.ietf.org/doc/html/rfc9728)
+- [OAuth 2.1 draft (draft-ietf-oauth-v2-1-13)](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1-13)
+- [RFC 3986: URI Generic Syntax](https://datatracker.ietf.org/doc/html/rfc3986)
+- [Microsoft identity platform and OAuth 2.0 authorization code flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow): PKCE parameters in Entra
+- [Configure JWT bearer authentication in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/configure-jwt-bearer-authentication)
