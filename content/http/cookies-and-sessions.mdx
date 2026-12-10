@@ -1,0 +1,364 @@
+---
+title: "Stateless, so how does a site remember you? Cookies and sessions"
+date: 2026-12-05
+status: written
+minutes: 19
+order: 8
+lead: "HTTP forgets each request as soon as it has answered it, yet sites keep you signed in for weeks. This part shows how cookies bridge that gap, reads Set-Cookie and Cookie headers raw, explains every cookie attribute in terms of the attack it blunts, and ends with cookie sign-in in ASP.NET Core and a first look at cookies versus tokens."
+---
+
+Part 1 described HTTP as **stateless**: every request stands alone, and the server keeps no memory of earlier ones. That design is what lets the web scale. Any server in a farm can answer any request, because no request depends on something only one server remembers.
+
+But users expect to be remembered. After signing in to PhotoDrop, you expect the next page to know who you are, and the one after that, and tomorrow's visit too. Somewhere, something has to carry "this is still Alice" from one request to the next. On the web, that something is almost always a **cookie**.
+
+## The problem: HTTP forgets everything
+
+Imagine PhotoDrop without cookies. Alice signs in:
+
+```http
+POST /signin HTTP/1.1
+Host: photodrop.example
+Content-Type: application/x-www-form-urlencoded
+
+email=alice%40example.com&password=sunflower42
+```
+
+The server checks the password and answers with the album page. Then Alice clicks an album:
+
+```http
+GET /albums/42 HTTP/1.1
+Host: photodrop.example
+```
+
+Nothing in this second request connects it to the first. It arrives on a possibly different TCP connection, possibly at a different server, with no name and no password. The server cannot tell Alice from anyone else on the internet. The only options would be to ask for the password on every click, or to put something identifying in every URL, which leaks into history, logs and shared links.
+
+What is needed is a small piece of data that the server hands to the browser once, and that the browser then sends back automatically on every later request to the same site. That is precisely what a cookie is.
+
+## Set-Cookie and Cookie, raw
+
+A cookie travels in two headers, one in each direction.
+
+**The server sets it** with a `Set-Cookie` response header:
+
+```http
+HTTP/1.1 302 Found
+Location: /albums
+Set-Cookie: session=k7Qd93Lx0aPz; Path=/; Secure; HttpOnly; SameSite=Lax
+```
+
+The first `name=value` pair is the cookie itself: a cookie named `session` with the value `k7Qd93Lx0aPz`. Everything after the first semicolon is an **attribute**: an instruction to the browser about how to store and send the cookie. Attributes are never sent back; they are rules for the browser.
+
+**The browser sends it back** with a `Cookie` request header on every later request that matches those rules:
+
+```http
+GET /albums/42 HTTP/1.1
+Host: photodrop.example
+Cookie: session=k7Qd93Lx0aPz
+```
+
+Now the second request carries something that links it to the sign-in. The server looks up `k7Qd93Lx0aPz`, finds Alice, and shows her album.
+
+Two details of the format:
+
+- **One `Set-Cookie` header per cookie.** A response that sets three cookies has three `Set-Cookie` lines. This is one of the few headers that can legitimately repeat (Part 6).
+- **One `Cookie` header with all cookies**, separated by semicolons: `Cookie: session=k7Qd93Lx0aPz; theme=dark; lang=en`. Only names and values appear, never attributes.
+
+```text
+Sign in:
+  Browser  ---- POST /signin (email, password) ------------------->  Server
+  Browser  <--- 302, Set-Cookie: session=k7Qd93Lx0aPz -------------  Server
+               (browser stores the cookie for photodrop.example)
+
+Every later request:
+  Browser  ---- GET /albums/42, Cookie: session=k7Qd93Lx0aPz ----->  Server
+  Browser  <--- 200 OK, Alice's album -----------------------------  Server
+```
+
+The key property is that the browser attaches the cookie **automatically**. Page scripts do not have to remember to add it. This convenience is also the root of the security problems later in this part.
+
+## What goes in the cookie: an id, or the data itself
+
+There are two broad ways to use a cookie to remember a user.
+
+### A session id
+
+The cookie holds only a random, meaningless identifier, called a **session id**. The real information lives on the server:
+
+```text
+Cookie value:        k7Qd93Lx0aPz
+Server-side store:   k7Qd93Lx0aPz -> { userId: 7, name: "Alice", signedInAt: 10:02 }
+```
+
+The server keeps a **session store** (memory, a database, or a cache such as Azure Cache for Redis) mapping ids to data. To sign Alice out, it deletes her entry, and the cookie instantly becomes worthless. The id must be long and random enough that nobody can guess another user's (Cryptography Part 4 shows how to generate one). The cost is that every request needs a lookup, and every server in the farm must reach the same store.
+
+### The data in the cookie
+
+Alternatively, the cookie holds the user's information itself, protected so the browser cannot read or change it:
+
+```text
+Cookie value:  CfDJ8N...q3Zx  (encrypted and signed: userId 7, name Alice, expires 18:00)
+```
+
+The server needs no store: it decrypts the cookie on each request and trusts what is inside, because it was encrypted and signed with a key only the server has (Cryptography Parts 7 and 8 explain how). This is how ASP.NET Core's cookie authentication works by default. The trade-offs are size (cookies are limited to about 4 KB each, and are sent on every request), and revocation: the server cannot easily "delete" a cookie that lives in the browser, so it stays valid until it expires unless the app adds extra checks.
+
+| | Session id cookie | Data-in-cookie |
+| --- | --- | --- |
+| Cookie holds | A random id | Encrypted, signed user data |
+| Server needs | A shared session store | Only the encryption keys |
+| Sign-out | Delete the server entry; done | Cookie stays valid until expiry unless the app checks extra state |
+| Size on every request | Tiny | Larger, grows with the data |
+
+Either way, the rule is the same: **never put plain, readable, trusted data in a cookie**. A cookie that says `isAdmin=true` in plain text can be edited by the user in DevTools in two seconds.
+
+## Cookie attributes, and what each one protects
+
+Each attribute answers one question: how long should the browser keep this cookie, which requests should carry it, and who may read it? Several of them exist specifically to blunt an attack.
+
+### Expires and Max-Age: how long it lives
+
+```http
+Set-Cookie: theme=dark; Max-Age=2592000
+Set-Cookie: theme=dark; Expires=Mon, 04 Jan 2027 10:00:00 GMT
+```
+
+`Max-Age` is a lifetime in seconds (2,592,000 is 30 days). `Expires` is a fixed date. If both are present, `Max-Age` wins. A cookie with neither is a **session cookie**: the browser deletes it when it closes (although browsers that restore sessions on restart may keep it). A cookie with either is a **persistent cookie** and survives restarts until it expires.
+
+To delete a cookie, the server sets it again with a date in the past or `Max-Age=0`. There is no "delete cookie" header.
+
+### Domain: which hosts receive it
+
+By default, a cookie is sent back only to the exact host that set it. A cookie set by `photodrop.example` is not sent to `api.photodrop.example`. This is called a **host-only** cookie, and it is the safest choice.
+
+```http
+Set-Cookie: session=k7Qd93Lx0aPz; Domain=photodrop.example
+```
+
+Setting `Domain` widens the cookie to that domain **and all its subdomains**: `photodrop.example`, `api.photodrop.example`, `blog.photodrop.example`. That can be useful, but it means any subdomain, including a forgotten marketing site, receives the session cookie. A site cannot set a cookie for a domain it does not belong to: `photodrop.example` cannot set a cookie for `example.net`.
+
+### Path: which URLs receive it
+
+```http
+Set-Cookie: admin_pref=compact; Path=/admin
+```
+
+The cookie is sent only for URLs whose path starts with `/admin`. In practice, most cookies use `Path=/`. Path is an organizing tool, not a security boundary: pages on other paths of the same site can still reach the cookie by other means.
+
+### Secure: HTTPS only, against eavesdroppers
+
+```http
+Set-Cookie: session=k7Qd93Lx0aPz; Secure
+```
+
+A `Secure` cookie is sent only over HTTPS, never over plain HTTP. Without it, a single plain-HTTP request (an old bookmark, a mistyped `http://` link) would send the session id across the network in readable form, where anyone on the same café Wi-Fi could copy it and become Alice. That attack is called **session hijacking**, and `Secure` closes this route to it. Every cookie that matters should be `Secure`.
+
+### HttpOnly: hidden from scripts, against theft by XSS
+
+```http
+Set-Cookie: session=k7Qd93Lx0aPz; HttpOnly
+```
+
+Normally, JavaScript running in the page can read cookies through `document.cookie`. **Cross-site scripting (XSS)** is an attack where an attacker manages to get their own script running inside your page, for example through a photo caption that the site displays without escaping it. That script then runs with the page's full powers, and one line of it could send `document.cookie` to the attacker's server.
+
+`HttpOnly` makes the cookie invisible to JavaScript. The browser still sends it with requests, but no script can read it. XSS remains a serious bug (the script can still act within the page while it runs), but it can no longer steal the session and use it from elsewhere. Session cookies should always be `HttpOnly`.
+
+### SameSite: cross-site requests, against CSRF
+
+To understand `SameSite`, first understand the attack it was designed for.
+
+**Cross-site request forgery (CSRF)** works like this. Alice is signed in to PhotoDrop, so her browser holds the session cookie. In another tab she visits `evil.example`, which contains a hidden form:
+
+```html
+<form action="https://photodrop.example/albums/42/delete" method="post">
+</form>
+<script>document.forms[0].submit();</script>
+```
+
+The form submits itself to PhotoDrop. The browser, doing what cookies were designed to do, attaches Alice's session cookie automatically. PhotoDrop sees a valid, signed-in request to delete album 42 and does it. The attacker never saw the cookie; they simply made Alice's browser use it.
+
+Before deciding whether to attach a cookie, the browser now asks whether the request is **same-site** or **cross-site**. A **site** is the scheme plus the registrable domain: `https://photodrop.example` and `https://api.photodrop.example` are the same site, while `https://evil.example` is a different site. (Part 10 introduces the stricter idea of an **origin**, which also compares the full host and the port.) `SameSite` then says what to do with cross-site requests:
+
+| Value | Cookie is sent on cross-site requests... | Effect |
+| --- | --- | --- |
+| `Strict` | Never | Strongest. But following a link to PhotoDrop from an email arrives "signed out" on the first page. |
+| `Lax` | Only on top-level navigations with a safe method, such as clicking a link (a `GET`) | Blocks the hidden-form `POST` above, while links still arrive signed in. |
+| `None` | Always (requires `Secure`) | Needed when the cookie must work inside another site, such as an embedded widget. Offers no CSRF protection. |
+
+With `SameSite=Lax`, the attack from `evil.example` fails: it is a cross-site `POST`, so the browser sends it without the cookie, and PhotoDrop sees an anonymous request. Chromium-based browsers, including Edge, treat a cookie with no `SameSite` attribute as `Lax`, but other browsers may not, so set it explicitly.
+
+`SameSite` is a strong layer, not the whole defense. Apps that use cookie authentication also use **anti-forgery tokens**: a random value embedded in each form the app renders and checked when the form comes back. A page on `evil.example` cannot read PhotoDrop's pages (Part 10 explains why), so it cannot learn the token. ASP.NET Core's MVC and Razor Pages add and validate these tokens automatically. And because `Lax` still sends cookies on top-level `GET` navigations, `GET` requests must never change anything, which is one more reason for the safe-method rule from Part 4.
+
+### Cookie name prefixes
+
+A cookie whose name starts with `__Host-` is accepted by the browser only if it is `Secure`, has `Path=/`, and has **no** `Domain` attribute. That guarantees it is host-only and came over HTTPS, so a subdomain cannot overwrite it. `__Secure-` is the lighter version that only requires `Secure`. These prefixes are a cheap way to lock in good attributes.
+
+### Putting it together
+
+A well-configured PhotoDrop session cookie:
+
+```http
+Set-Cookie: __Host-session=k7Qd93Lx0aPz; Path=/; Secure; HttpOnly; SameSite=Lax
+```
+
+| Attribute | Blunts |
+| --- | --- |
+| `Secure` | Theft by anyone watching an unencrypted connection |
+| `HttpOnly` | Theft by an injected script (XSS) |
+| `SameSite=Lax` | Forged cross-site requests (CSRF) |
+| No `Domain`, `__Host-` prefix | Leaks to, or overwrites from, other subdomains |
+| No `Max-Age` | Lingering after the browser closes |
+
+## First-party and third-party cookies
+
+So far, every cookie belonged to the site in the address bar. Those are **first-party** cookies.
+
+A page can also load content from other sites: an image, a script, an embedded video. When the browser fetches that content, it can send and store cookies for **those** sites. If the PhotoDrop page loads `https://ads.example/pixel.gif`, any cookie belonging to `ads.example` is a **third-party** cookie in that context. Since many sites load the same `ads.example` pixel, that one cookie lets `ads.example` recognize the same browser across all of them, which is how cross-site tracking works.
+
+Browsers have been restricting this for years. Safari and Firefox block many third-party cookies by default, Edge's tracking prevention blocks known trackers, and the `SameSite` default of `Lax` means a cookie only works as a third-party cookie if its site explicitly sets `SameSite=None; Secure`. The practical lesson for a developer: **do not design a sign-in that depends on cookies working inside an iframe or across sites**. That is fragile now and getting more so. Same-site setups, such as `photodrop.example` and `api.photodrop.example`, are unaffected, because they are the same site.
+
+## Cookie sign-in in ASP.NET Core
+
+ASP.NET Core has cookie authentication built in. It uses the data-in-cookie approach: the user's identity is serialized, encrypted with ASP.NET Core's **Data Protection** system, and stored in a cookie named `.AspNetCore.Cookies` by default.
+
+Registering it in `Program.cs`:
+
+```csharp
+using Microsoft.AspNetCore.Authentication.Cookies;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
+    .AddCookie(options =>
+    {
+        options.LoginPath = "/signin";
+        options.ExpireTimeSpan = TimeSpan.FromHours(8);
+        options.SlidingExpiration = true;            // renew while the user is active
+        options.Cookie.HttpOnly = true;              // the default, shown for clarity
+        options.Cookie.SecurePolicy = CookieSecurePolicy.Always;
+        options.Cookie.SameSite = SameSiteMode.Lax;
+    });
+
+builder.Services.AddAuthorization();
+
+var app = builder.Build();
+
+app.UseAuthentication();   // reads the cookie on each request and sets HttpContext.User
+app.UseAuthorization();    // enforces [Authorize] and policies
+```
+
+Signing a user in after checking their password:
+
+```csharp
+var claims = new List<Claim>
+{
+    new(ClaimTypes.NameIdentifier, "7"),
+    new(ClaimTypes.Name, "Alice"),
+};
+var identity = new ClaimsIdentity(claims, CookieAuthenticationDefaults.AuthenticationScheme);
+
+await HttpContext.SignInAsync(
+    CookieAuthenticationDefaults.AuthenticationScheme,
+    new ClaimsPrincipal(identity));
+```
+
+A **claim** is one fact about the user, such as their id or name. `SignInAsync` encrypts the claims into the cookie and adds a `Set-Cookie` header to the response. On every later request, `UseAuthentication` decrypts the cookie and rebuilds `HttpContext.User` from it, so controllers can ask `User.Identity.Name`. `HttpContext.SignOutAsync(...)` sends a `Set-Cookie` that deletes it.
+
+Three things worth knowing:
+
+- **The encryption keys must be shared.** If the app runs on several servers, all of them need the same Data Protection keys, or a cookie issued by one server cannot be read by another. In Azure, keys are commonly stored in Blob Storage and protected with Key Vault.
+- **Sign-out does not revoke copies.** Because the identity lives inside the cookie, a copied cookie stays valid until it expires. Apps that need instant revocation validate the cookie against the database on each request (the `ValidatePrincipal` event).
+- **APIs get status codes, not redirects.** For a browser page, an unauthenticated request is redirected to `LoginPath`. Starting with ASP.NET Core 10, known API endpoints return `401` or `403` instead, which is what a script calling an API expects.
+
+## Cookies versus tokens: a preview
+
+Cookies are not the only way to carry identity from request to request. APIs often use **tokens** instead: a credential the client attaches itself, in the `Authorization` header (Part 9).
+
+| | Cookie | Token in `Authorization` header |
+| --- | --- | --- |
+| Who attaches it | The browser, automatically | The client code, explicitly |
+| Works for | Browsers | Browsers, mobile apps, servers, scripts |
+| CSRF risk | Yes, because it is automatic; needs `SameSite` and anti-forgery tokens | No, because a foreign page cannot make the browser add the header |
+| Theft by XSS | Prevented by `HttpOnly` | Possible if the token is stored where scripts can read it |
+| Typical use | Server-rendered sites, same-site web apps | APIs, mobile apps, service-to-service calls |
+
+Neither is simply better. The automatic sending that makes cookies convenient also makes CSRF possible; the explicit attaching that protects tokens from CSRF means the token must live somewhere a script can reach. Part 9 continues this comparison, and the OAuth and JWT topics later build on it.
+
+## Hands-on: watching cookies in Edge
+
+### The Application tool
+
+1. Open any site you are signed in to in Edge and press **F12**.
+2. Select the **Application** tool (use the **»** overflow button if it is hidden).
+3. In the left pane, expand **Storage > Cookies** and select the site's origin.
+
+The table lists every cookie the browser holds for that site, with columns that map directly onto this part:
+
+| Column | Attribute |
+| --- | --- |
+| **Name**, **Value** | The cookie itself |
+| **Domain**, **Path** | Where it is sent (a leading dot in Domain means subdomains are included) |
+| **Expires / Max-Age** | `Session` for session cookies, otherwise a date |
+| **Size** | Name plus value, in bytes |
+| **HttpOnly**, **Secure** | Ticks for those flags |
+| **SameSite** | `Strict`, `Lax`, `None`, or blank when not set |
+
+Find the site's session or authentication cookie: it usually has a long random value, `HttpOnly` and `Secure` ticked. Select a cookie and press **Delete**, then reload the page: if it was the session cookie, you are signed out, which proves that the cookie alone was carrying your identity. You can also double-click a value and edit it, a good reminder that cookie values are entirely under the user's control.
+
+Try the Console too:
+
+```javascript
+document.cookie
+```
+
+Cookies marked `HttpOnly` do not appear in the result. That is the XSS protection working.
+
+### The Network tool
+
+1. Select **Network**, tick **Disable cache**, and reload.
+2. Select the page request and open its **Cookies** tab. It shows **Request Cookies** (sent in the `Cookie` header) and **Response Cookies** (set by `Set-Cookie`), with their attributes.
+3. Right-click any column header in the requests table and turn on **Cookies** and **Set Cookies**. These columns show how many cookies each request sent and how many each response set.
+
+Sign out of a site with the Network tool open and look at the sign-out response. You will typically see a `Set-Cookie` for the session cookie with an `expires` date in 1970, which is how a server tells the browser to delete it. A small warning icon next to a cookie in the Cookies tab means the browser blocked it, and hovering over the icon explains why (often a `SameSite` or `Secure` rule).
+
+### From the command line
+
+`curl.exe` does not keep cookies unless asked. `-c` saves received cookies to a file, and `-b` sends them back:
+
+```powershell
+curl.exe -i -c cookies.txt https://photodrop.example/signin -d "email=alice%40example.com&password=sunflower42"
+curl.exe -i -b cookies.txt https://photodrop.example/albums/42
+```
+
+The first command's output includes the `Set-Cookie` line; the second sends a `Cookie` header made from the saved file. PhotoDrop is fictional, so run this against a local app of your own; Part 15 builds one.
+
+## Further reading
+
+- [Using HTTP cookies](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Cookies) on MDN: lifetimes, security attributes, third-party cookies
+- [Set-Cookie header](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie) on MDN: every attribute, including `__Host-` prefix rules
+- [Use cookie authentication without ASP.NET Core Identity](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/cookie)
+- [Same-origin policy](https://developer.mozilla.org/en-US/docs/Web/Security/Same-origin_policy) on MDN, including why cross-origin writes such as form posts are allowed
+
+## Common questions
+
+**Is a cookie a file on the computer?**
+Browsers store cookies in their own internal database in the user profile, not as separate files you would browse to. Old browsers did use one text file per cookie, which is where the image comes from. Either way, cookies are stored in plain form on the device, which is another reason to keep sensitive data out of them.
+
+**Can a site read cookies from other sites?**
+No. The browser only sends a site its own cookies, according to their `Domain` and `Path`. A page on `evil.example` cannot read PhotoDrop's cookies. What it can do is make the browser send a request to PhotoDrop with those cookies attached, which is the CSRF problem that `SameSite` and anti-forgery tokens address.
+
+**If the cookie is encrypted, why does it matter if someone steals it?**
+Because the attacker does not need to read it. They just send it back to the server exactly as it is, and the server accepts it, since it is a genuine cookie. Encryption stops the user reading or editing the contents; `Secure` and `HttpOnly` stop the cookie being stolen in the first place.
+
+**What is the difference between a session cookie and a session?**
+A session cookie is any cookie without an expiry, deleted when the browser closes. A session (as in "session store") is the server-side data linked to a session id. They often go together, but a session id can live in a persistent cookie, and a session cookie can hold something other than a session id.
+
+**Why does a cookie not appear in the browser?**
+The usual causes are: `Secure` on a cookie set over plain HTTP; `SameSite=None` without `Secure`; a `Domain` the page does not belong to; or the response being a cross-origin call where the request was not made with credentials (Part 10). The Network tool's Cookies tab shows blocked cookies with a warning icon and a reason.
+
+**Do cookies work for mobile apps or servers calling an API?**
+They can, since a cookie is just two headers, and `HttpClient` can store and send them. But cookies are a browser feature at heart: the automatic sending, the attributes, and the protections all assume a browser. Non-browser clients almost always use a token in the `Authorization` header instead, as Part 9 explains.
+
+**How big can a cookie be?**
+Browsers support at least about 4 KB per cookie (name plus value) and a limited number per site. Because every cookie is sent on every matching request, large cookies slow down every page and image load. ASP.NET Core splits a large authentication cookie into several chunks automatically, but keeping claims small is better.
+
+**Are cookie consent banners about these session cookies?**
+Mostly not. Privacy laws such as the EU's GDPR and ePrivacy rules generally allow cookies that are strictly necessary for a service the user asked for, such as staying signed in, without consent. Banners are mainly about analytics and advertising cookies, many of them third-party. This is a legal topic rather than a technical one, so check the rules that apply to your site.

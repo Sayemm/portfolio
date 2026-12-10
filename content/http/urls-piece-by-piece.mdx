@@ -1,0 +1,322 @@
+---
+title: "URLs piece by piece"
+date: 2026-12-05
+status: written
+minutes: 17
+order: 3
+lead: "A URL packs a protocol, a server, a port, a resource and its options into one line of text. This part names every piece, shows which ones the server actually receives, explains percent-encoding and why it exists, covers length limits, and makes the case for never putting a secret in a URL. Then it splits real URLs apart with PowerShell and Edge."
+---
+
+Part 1 described a URL in one paragraph: a name that says which protocol to use, which server to talk to and which resource on it is meant. That is enough to follow a link. It is not enough to build an API, debug a redirect that loses a query string, or understand why a sign-in flow puts some values after a `#` and others after a `?`. This part takes the URL apart completely.
+
+## Why URLs exist
+
+A browser, a phone app or a script needs a single line of text that answers four questions:
+
+1. **How** should the client talk? (Which protocol.)
+2. **Where** is the server? (Which machine, which port.)
+3. **What** on that server is wanted? (Which resource.)
+4. **Which variation** of it? (Options such as sorting or a page number.)
+
+A URL answers all four in a fixed order, with fixed punctuation between the answers, so that any program can split it the same way. The general rules are set by **RFC 3986**, which defines the syntax of a **URI** (Uniform Resource Identifier). A URL is a URI that also says where to find the resource; for web addresses the two words are used interchangeably, and .NET's class is called `System.Uri`.
+
+## The whole thing at once
+
+Here is one URL with every piece filled in:
+
+```text
+https://sam@api.photodrop.example:8443/albums/42/photos?sort=newest&page=2#photo-7
+\___/   \_/ \___________________/ \__/\_______________/ \________________/ \_____/
+scheme  user        host          port       path             query        fragment
+        info
+        \_____________________________/
+                  authority
+```
+
+Most URLs you meet leave several pieces out. `https://api.photodrop.example/albums` has a scheme, a host and a path, and nothing else. Each piece is described below in the order it appears.
+
+## Scheme
+
+The **scheme** comes first and ends with a colon: `https:`. It says which protocol to use. For the web there are two:
+
+- `http`: plain HTTP, unencrypted.
+- `https`: HTTP inside a TLS connection, encrypted and authenticated (Part 11).
+
+Other schemes exist for other jobs: `mailto:` opens an email, `file:` points at a local file, `ws:` and `wss:` are for WebSockets (Part 13). Schemes are case-insensitive, but lowercase is the convention.
+
+After `http:` or `https:` comes `//`, which announces that an **authority** follows: the part that says who to contact.
+
+## Userinfo, and why it is deprecated
+
+Between `//` and the host, a URL may contain **userinfo** followed by `@`. Originally this was `user:password@`, such as `https://sam:hunter2@photodrop.example/`. The idea was convenient: the URL itself carried the login.
+
+It is a bad idea, and RFC 3986 formally deprecated the `user:password` form. The URL is not a private place (more on that at the end of this part): it is saved in browser history, written to server logs and shown on screen. A password there leaks everywhere the URL goes. Modern browsers either strip the credentials, warn before using them, or refuse them in many contexts.
+
+The `@` also enables a trick used in phishing. `https://photodrop.example@203.0.113.66/` looks at a glance like a PhotoDrop link, but everything before `@` is just userinfo. The real host is `203.0.113.66`. Reading a URL from the `@` onwards is a good habit.
+
+You will still see userinfo in a few non-browser places, such as connection strings for some databases and Git remote URLs. In HTTP, credentials belong in a header, not the URL (Part 9).
+
+## Host
+
+The **host** names the server. It is either:
+
+- a **domain name**, such as `api.photodrop.example`, which DNS turns into an IP address (Networking Part 21), or
+- an **IP address**, such as `203.0.113.10`. An IPv6 address goes in square brackets, such as `[2001:db8::10]`, because its colons would otherwise be confused with the port separator.
+
+Host names are case-insensitive: `API.PhotoDrop.Example` and `api.photodrop.example` are the same. The client uses the host twice: once to find the IP address to connect to, and again to fill in the `Host` header of the request (Part 2), so that a server hosting many sites knows which one is meant.
+
+`photodrop.example` and `api.photodrop.example` are **different hosts**, even though one looks like part of the other. That difference matters a great deal for cookies (Part 8) and for the browser's same-origin rules (Part 10).
+
+## Port
+
+After the host, a colon and a number give the **port**: which program on that machine to connect to (Networking Part 18). Most URLs leave it out, because each scheme has a **default port**:
+
+| Scheme | Default port |
+| --- | --- |
+| `http` | 80 |
+| `https` | 443 |
+
+So `https://api.photodrop.example/albums` and `https://api.photodrop.example:443/albums` mean the same thing. A port is only written when it differs from the default, which happens all the time in development: an ASP.NET Core app created from a template listens on a randomly chosen port such as `https://localhost:7181`.
+
+The host and port together (plus any userinfo) form the **authority**.
+
+## Path
+
+The **path** starts with `/` and says which resource on the server is meant: `/albums/42/photos`. It is split by slashes into **segments**: `albums`, `42`, `photos`.
+
+The path looks like a folder structure, and on very old static websites it really was one: `/docs/intro.html` was a file in a folder. On an API it is just a name the server's code interprets. ASP.NET Core's routing matches `/albums/42/photos` against a pattern such as `/albums/{albumId}/photos` and hands `42` to your code. No folder called `42` exists anywhere.
+
+Paths are **case-sensitive** by the rules, although some servers choose to ignore case. ASP.NET Core's routing ignores case by default; many Linux-hosted servers and storage services do not. Treating paths as case-sensitive in your own links avoids surprises.
+
+A trailing slash makes a different path: `/albums` and `/albums/` are, strictly, two different resources. Many frameworks treat them the same, but relative URLs (below) behave differently depending on it.
+
+## Query string
+
+After the path, a `?` starts the **query string**: `?sort=newest&page=2`. It carries options that refine the request. Nothing in the URL standard says what the query must look like, but the overwhelming convention is **key=value pairs separated by `&`**:
+
+```text
+?sort=newest&page=2&tag=beach&tag=sunset
+```
+
+- `sort=newest` and `page=2` are two parameters.
+- A key can repeat (`tag=beach&tag=sunset`); most frameworks turn that into a list.
+- A key can have an empty value (`?draft=`) or no `=` at all (`?draft`); how that is read depends on the server.
+
+The query is sent to the server as part of the request line: `GET /albums/42/photos?sort=newest&page=2 HTTP/1.1`. A common rule of thumb for APIs is that the **path identifies the resource** and the **query adjusts how you see it** (filter, sort, page, search). `/albums/42/photos` is the collection; `?page=2` is which slice of it.
+
+## Fragment
+
+A `#` starts the **fragment**: `#photo-7`. The fragment points at a part **inside** the resource, such as a heading on a long page.
+
+The key fact: **the fragment is never sent to the server.** The browser strips it off before building the request, and uses it only on the client side, for example to scroll to the element with that id. Request `https://photodrop.example/help#uploads` and the server receives `GET /help HTTP/1.1`, nothing more.
+
+That makes the fragment useful in two very different ways:
+
+- Single-page web apps (built with frameworks such as React or Angular) have used it to keep track of which screen is shown without asking the server for a new page.
+- Some sign-in flows have returned tokens in the fragment precisely because it does not reach the web server's logs. The OAuth series discusses why that approach has since been replaced by better ones.
+
+## Absolute and relative URLs
+
+An **absolute URL** has everything from the scheme onwards: `https://photodrop.example/albums/42/photos/7`. It means the same thing anywhere.
+
+A **relative URL** leaves the beginning out, and is resolved against a **base URL**, usually the URL of the page it appears on. Suppose the current page is `https://photodrop.example/albums/42/`:
+
+| Relative URL | Resolves to | Rule |
+| --- | --- | --- |
+| `photos/7` | `https://photodrop.example/albums/42/photos/7` | relative to the current "folder" |
+| `../43` | `https://photodrop.example/albums/43` | `..` goes up one segment |
+| `/help` | `https://photodrop.example/help` | starts with `/`: from the root of the same host |
+| `?page=2` | `https://photodrop.example/albums/42/?page=2` | same path, new query |
+| `#top` | `https://photodrop.example/albums/42/#top` | same resource, new fragment |
+| `//cdn.photodrop.example/logo.png` | `https://cdn.photodrop.example/logo.png` | same scheme, different host |
+
+The first row is where a trailing slash matters. If the base were `https://photodrop.example/albums/42` (no slash), then `photos/7` would resolve to `https://photodrop.example/albums/photos/7`, because `42` is treated as a "file" in the `albums` "folder" and replaced.
+
+Relative URLs appear in HTML links and also in HTTP: a `Location` header (Part 5) may contain a relative URL, which the client resolves against the URL it requested.
+
+## Percent-encoding
+
+A URL may only contain a limited set of characters: letters, digits and a few symbols. Several symbols have jobs in the URL: `/` separates segments, `?` starts the query, `&` separates parameters, `=` separates a key from its value, `#` starts the fragment. Spaces are not allowed at all.
+
+So what happens when a value contains one of those characters? Suppose a PhotoDrop user searches for albums named `Café & Cakes`. Put naively in a query string:
+
+```text
+https://photodrop.example/search?q=Café & Cakes
+```
+
+The server would read `q=Café ` and then a second, nameless parameter called ` Cakes`, because `&` means "next parameter". The space would break the request line itself, since spaces separate the method, target and version.
+
+**Percent-encoding** solves this. Any character that is not allowed, or that would be mistaken for punctuation, is replaced by `%` followed by its byte value in two hexadecimal digits:
+
+| Character | Encoded | Why |
+| --- | --- | --- |
+| space | `%20` | not allowed in URLs |
+| `&` | `%26` | would start a new parameter |
+| `=` | `%3D` | would split key from value |
+| `?` | `%3F` | would start the query |
+| `#` | `%23` | would start the fragment |
+| `/` | `%2F` | would start a new path segment |
+| `+` | `%2B` | often read as a space in query strings |
+| `é` | `%C3%A9` | not ASCII: its UTF-8 bytes, each encoded |
+
+So the search becomes:
+
+```text
+https://photodrop.example/search?q=Caf%C3%A9%20%26%20Cakes
+```
+
+Non-ASCII characters are first turned into bytes using UTF-8, then each byte is percent-encoded. That is why `é` (two bytes in UTF-8) becomes two `%` groups. The Cryptography series' first part covers how text becomes bytes.
+
+The server decodes it back to `Café & Cakes`. Frameworks do this for you: ASP.NET Core hands your code the decoded value.
+
+<Callout label="Watch out">In query strings sent by HTML forms, a space is often written as `+` instead of `%20`. That is a convention of the form format (Part 7), not of URLs in general. It is why a literal plus sign must be sent as `%2B`, or the server will read it as a space. Encoding values with a proper function, rather than by hand, avoids the whole problem.</Callout>
+
+Two rules keep you out of trouble:
+
+- **Encode each value, not the whole URL.** Build the URL from pieces and encode each key and value separately. Encoding a finished URL either does nothing useful or also encodes the `/`, `?` and `&` that were meant as punctuation.
+- **Encode exactly once.** Encoding an already-encoded value turns `%20` into `%2520` (the `%` itself becomes `%25`). Double encoding is a common bug when a value passes through several layers.
+
+## How long can a URL be?
+
+The HTTP standard sets no maximum length, but every piece of software in the path has one:
+
+- Browsers have limits, and older ones had low limits; a few thousand characters is the practical safe zone.
+- Web servers limit the size of the request line and headers. If a URL is too long, a server or proxy may answer **414 URI Too Long** or simply 400.
+- Proxies, load balancers and CDNs in between (Part 14) have their own limits, often lower than the server's.
+
+RFC 9110 recommends that software support request lines of at least 8,000 bytes. In practice, if a request needs many kilobytes of parameters, such as a long list of IDs or a complex search, those belong in a request body (usually a POST), not the query string. Part 4 discusses that trade-off.
+
+## Why secrets never belong in a URL
+
+A URL feels like a private instruction from your program to a server. It is not. A URL is copied to far more places than the request body or the headers:
+
+- **Browser history and autocomplete.** Anyone using the same browser profile can see it.
+- **Server and proxy logs.** Web servers, load balancers and gateways log the request line, including the query string, by default. Logs are kept for a long time and read by many people and tools.
+- **The `Referer` header.** When a page loads an image or a script from another site, or a user clicks a link, the browser can tell the next site which page they came from, in the `Referer` header (misspelled in the standard, and kept that way). Modern browsers trim this to just the origin for cross-site requests by default, but not every client does, and older setups sent the full URL, query included.
+- **Screenshots, bookmarks, shared links and chat messages.** People copy URLs constantly.
+- **Analytics and monitoring tools** that record page addresses.
+
+HTTPS does not help here. TLS encrypts the URL's path and query **on the wire**, so someone watching the network cannot read them. But every endpoint, log and browser still has the decrypted URL. (The host name, on the other hand, usually is visible to the network; Part 11 explains why.)
+
+So passwords, API keys, access tokens, session IDs and personal data such as email addresses stay out of URLs. Credentials go in headers such as `Authorization` (Part 9) and private data goes in a request body. A one-time link that lets someone reset a password does contain a secret in the URL, which is exactly why such links expire quickly and work only once.
+
+## Hands-on: take URLs apart
+
+### System.Uri in PowerShell
+
+.NET's `System.Uri` class parses a URL into its pieces using the same rules as the rest of .NET, including `HttpClient`. PowerShell can use it directly, and `[uri]` is a short alias for it:
+
+```powershell
+$u = [uri]"https://sam@api.photodrop.example:8443/albums/42/photos?sort=newest&page=2#photo-7"
+$u | Select-Object Scheme, UserInfo, Host, Port, IsDefaultPort, AbsolutePath, Query, Fragment, Authority, PathAndQuery, Segments
+```
+
+```text
+Scheme        : https
+UserInfo      : sam
+Host          : api.photodrop.example
+Port          : 8443
+IsDefaultPort : False
+AbsolutePath  : /albums/42/photos
+Query         : ?sort=newest&page=2
+Fragment      : #photo-7
+Authority     : api.photodrop.example:8443
+PathAndQuery  : /albums/42/photos?sort=newest&page=2
+Segments      : {/, albums/, 42/, photos}
+```
+
+Every piece from the diagram at the top, named. Notice `PathAndQuery`: that is exactly what goes into the request line. The fragment is not part of it.
+
+Try a URL without a port and check the default:
+
+```powershell
+([uri]"https://photodrop.example/albums").Port
+```
+
+```text
+443
+```
+
+Resolve relative URLs against a base with the `Uri(baseUri, relative)` constructor:
+
+```powershell
+$base = [uri]"https://photodrop.example/albums/42/"
+[uri]::new($base, "photos/7").AbsoluteUri
+[uri]::new($base, "../43").AbsoluteUri
+[uri]::new($base, "/help").AbsoluteUri
+```
+
+```text
+https://photodrop.example/albums/42/photos/7
+https://photodrop.example/albums/43
+https://photodrop.example/help
+```
+
+Remove the trailing slash from `$base` and run the first line again to see the "file replaced" behavior described earlier.
+
+### Encoding with EscapeDataString
+
+`[uri]::EscapeDataString` percent-encodes a single value, encoding every character that has a job in a URL. It is the right function for a query value or a path segment:
+
+```powershell
+[uri]::EscapeDataString("Café & Cakes")
+[uri]::EscapeDataString("a+b=c?#")
+[uri]::UnescapeDataString("Caf%C3%A9%20%26%20Cakes")
+```
+
+```text
+Caf%C3%A9%20%26%20Cakes
+a%2Bb%3Dc%3F%23
+Café & Cakes
+```
+
+Building a URL safely means encoding each value and joining the pieces yourself:
+
+```powershell
+$term = "Café & Cakes"
+"https://photodrop.example/search?q=$([uri]::EscapeDataString($term))&page=1"
+```
+
+In C#, the same method is `Uri.EscapeDataString`, and ASP.NET Core offers `QueryString.Create` and `QueryHelpers.AddQueryString` to build query strings with encoding handled for you.
+
+### Edge: the address bar and DevTools
+
+The Edge address bar shows a friendly version of the URL. It may hide `https://`, and it shows `é` and spaces in a readable form even though the request carries the encoded form. To see what is really sent:
+
+1. Search for `Café & Cakes` on any site with a search box (or type `https://www.bing.com/search?q=Café & Cakes` into the address bar).
+2. Open DevTools (**F12**), select **Network**, and reload.
+3. Select the first request. In **Headers**, the **Request URL** shows the encoded form, with `%C3%A9` or similar. The **Payload** tab lists the query parameters already decoded, one per line, which is a quick way to check what a page actually sent.
+
+Now add `#anything` to the end of the URL and reload. Look at the request URL in DevTools: the fragment is not there. The browser kept it to itself.
+
+## Further reading
+
+- [What is a URL? (MDN)](https://developer.mozilla.org/en-US/docs/Learn_web_development/Howto/Web_mechanics/What_is_a_URL): a gentle tour of the parts, with examples.
+- [RFC 3986: URI Generic Syntax](https://www.rfc-editor.org/rfc/rfc3986): the standard itself; section 3 defines each component, section 2 percent-encoding, and section 3.2.1 deprecates `user:password`.
+- [RFC 9110: HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110): section 4 on how HTTP uses URIs, including default ports and length recommendations.
+
+## Common questions
+
+**What is the difference between a URL and a URI?**
+A URI is any identifier that follows RFC 3986's syntax. A URL is a URI that also tells you how to locate the resource, usually because it starts with a scheme such as `https`. Every web address is both, so in everyday web work the two words mean the same thing. Specifications tend to say URI; most developers say URL.
+
+**Is the query string encrypted with HTTPS?**
+On the network, yes: TLS encrypts the whole request, including the path and query. But the server, any proxy or gateway that decrypts the traffic, the browser history and the logs all see the full URL in plain text. Encryption protects the URL in transit, not where it is stored. That is why secrets stay out of URLs even on HTTPS.
+
+**Why does the browser show a different URL from the one in DevTools?**
+The address bar is designed for people. It can hide the scheme, show decoded characters instead of percent-encoding, and display international domain names in their native script. DevTools shows the URL as the request carried it, encoded. When debugging, trust DevTools.
+
+**Should an ID go in the path or the query string?**
+Use the path for whatever **identifies** the resource (`/albums/42`) and the query string for options that **filter or shape** a result (`/albums?owner=sam&sort=newest`). This keeps URLs predictable, works well with caching, and matches how most APIs and routing systems are built.
+
+**Why does the server receive `%20` when a space was typed?**
+A space is not allowed in a URL, and in HTTP/1.1 a space separates the parts of the request line. The client must encode it as `%20` (or `+` in form data) before sending. Your framework decodes it again before your code sees it, so you rarely deal with `%20` yourself.
+
+**Can the server see the fragment?**
+No. The browser removes everything from `#` onwards before it sends the request. If a server needs a value, it has to come in the path, the query, a header or the body. JavaScript running in the page can read the fragment and send it on purpose, but the browser never sends it by itself.
+
+**Why is `[uri]::EscapeUriString` not used here?**
+It was designed to encode a whole URL, leaving punctuation like `&` and `?` alone, which means it cannot safely encode a value that contains those characters. .NET has marked it obsolete for that reason. `EscapeDataString` on each value is the correct approach.
+
+**Is `localhost:5000` a valid URL?**
+Not quite: without `http://` or `https://`, it has no scheme, and some parsers will read `localhost` as the scheme. Browsers guess what you meant when you type it, but code should always use a full absolute URL such as `http://localhost:5000/`.

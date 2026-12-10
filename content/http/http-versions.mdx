@@ -1,0 +1,259 @@
+---
+title: "HTTP/1.1, HTTP/2 and HTTP/3"
+date: 2026-12-05
+status: written
+minutes: 17
+order: 12
+lead: "The messages from Parts 2 to 10 have looked the same throughout, but the way they travel has changed three times. This part follows that story: one request per connection in HTTP/1.0, reused connections and head-of-line blocking in HTTP/1.1, binary frames and many streams over one connection in HTTP/2, and HTTP/3 over QUIC and UDP. It ends with how to see which version is in use, from Edge, curl and Wireshark."
+---
+
+Every request in this series has been written in the HTTP/1.1 style: a text start line, text headers, a blank line, a body. That is still the clearest way to think about HTTP, and it is still how every version **means** things. But a modern browser loading the PhotoDrop web app is very likely speaking HTTP/2 or HTTP/3 underneath, where the messages are not text at all.
+
+This part explains why the way messages travel kept changing, what each version fixed, and, just as important, what never changed. A developer rarely chooses the version directly, but it explains real effects: why a page with many images loads faster on one server than another, why a streaming connection seems to block other requests, and why a setting called "HTTP version" appears in Azure App Service.
+
+## The problem every version is solving
+
+The PhotoDrop album page needs many things: the HTML, two style sheets, a few scripts, an API call for the album list, and thirty photo thumbnails. That is around forty requests for one page.
+
+Each request needs a TCP connection underneath. The Networking series showed that opening a TCP connection costs a round trip (the three-way handshake), and HTTPS adds a TLS handshake on top (Part 11). A round trip between a laptop in Europe and a server in the US is around 100 milliseconds. TCP also starts each new connection slowly and speeds up as it learns the network can take more, so a brand new connection is a slow connection.
+
+So the question each HTTP version answers is: **how do you send forty requests without paying for forty slow connections, and without one slow response holding up the rest?**
+
+## HTTP/1.0: one request per connection
+
+In HTTP/1.0 (1996), the normal pattern was:
+
+```text
+open TCP connection
+  GET /index.html  ->  200 OK, the HTML
+close connection
+open TCP connection
+  GET /logo.png    ->  200 OK, the image
+close connection
+...forty times
+```
+
+Every resource paid for a new handshake and a cold, slow-starting connection. It worked when pages were a single document with one or two images. It did not survive pages made of dozens of pieces.
+
+## HTTP/1.1: keep-alive and its limits
+
+HTTP/1.1 (1997, revised since) made **persistent connections** the default, often called **keep-alive**. After a response, the connection stays open and the next request goes over the same one:
+
+```text
+open TCP connection (and TLS)
+  GET /index.html   ->  200 OK
+  GET /app.css      ->  200 OK
+  GET /app.js       ->  200 OK
+  ...
+close after a period of idleness
+```
+
+This is why Part 2 insisted on `Content-Length` or chunked framing: when the connection stays open, the only way to know where one response ends and the next begins is for each message to say how long it is. A client that wants the connection closed after a response sends `Connection: close`.
+
+Keep-alive removed the repeated handshakes, but it left a serious limit: on one connection, **requests are answered strictly one after another**. The client sends a request, waits for the whole response, then sends the next.
+
+### Pipelining, and why it failed
+
+HTTP/1.1 also defined **pipelining**: send several requests back to back without waiting, and let the server answer them in order. In theory that hides the waiting. In practice it failed, for two reasons:
+
+- **Responses must come back in the order the requests were sent.** If the first request is a slow database query and the next ten are tiny images, the ten images sit finished on the server, waiting behind the slow one. This is **head-of-line blocking**: the item at the front of the line blocks everyone behind it.
+- **Too many servers and proxies handled it wrongly**, mixing up or dropping responses. Browsers switched it off by default, and it never came back.
+
+### The workaround: several connections
+
+Browsers worked around the limit by opening **several connections to the same host at once**, typically around six, and spreading requests across them. Six connections means six requests in flight. Sites then went further with tricks: spreading images across several host names (`img1.photodrop.example`, `img2...`) to get more connections, combining many small images into one large "sprite", and bundling scripts into single files.
+
+All of these were workarounds for a protocol that could only do one thing at a time per connection. Each extra connection still paid for its own handshakes, its own slow start, and its own memory on the server.
+
+## HTTP/2: many streams over one connection
+
+HTTP/2 (standardised in 2015, now RFC 9113) kept everything HTTP **means** and changed how it travels. Three ideas carry it.
+
+### Binary framing
+
+HTTP/2 does not send text lines. It cuts every message into **frames**: small binary chunks, each with a short fixed header saying how long it is, what type it is, and which **stream** it belongs to. The main types are a `HEADERS` frame (the start line and headers) and `DATA` frames (the body).
+
+```text
+HTTP/1.1 (text)                    HTTP/2 (binary frames)
+
+GET /albums HTTP/1.1               [HEADERS  stream 1]
+Host: api.photodrop.example          :method = GET
+Accept: application/json             :scheme = https
+                                     :authority = api.photodrop.example
+                                     :path = /albums
+                                     accept = application/json
+```
+
+The start line becomes a set of **pseudo-headers**, whose names begin with a colon: `:method`, `:scheme`, `:authority` (which replaces `Host`) and `:path` on requests, and `:status` on responses. Header names are always lowercase. The reason phrase, like the "OK" in "200 OK", is gone; only the number travels. Binary framing is easier and safer for machines to parse than text, where every implementation had its own ideas about spaces and line endings. The cost is that you can no longer type HTTP/2 by hand.
+
+### Streams and multiplexing
+
+A **stream** is one request and its response, numbered. Because every frame carries its stream number, frames from many streams can be **interleaved** on the same connection, and the receiver reassembles each message from the frames with its number:
+
+```text
+one TCP connection, frames in the order they travel:
+
+[HEADERS 1: GET /albums] [HEADERS 3: GET /thumb/1.jpg] [HEADERS 5: GET /thumb/2.jpg]
+[HEADERS 3: 200] [DATA 3] [HEADERS 5: 200] [DATA 5] [DATA 3] [HEADERS 1: 200] [DATA 1]
+```
+
+This is **multiplexing**: many requests in flight at once, over a single connection, with responses coming back in whatever order they are ready. The slow `/albums` query no longer holds up the thumbnails. HTTP-level head-of-line blocking is gone, and so is the reason for six connections. Browsers open one HTTP/2 connection per host, and the old tricks of sprites and extra host names became unnecessary or even harmful.
+
+Streams can also carry a priority hint and be cancelled individually (a `RST_STREAM` frame) without closing the connection, so navigating away from half-loaded thumbnails costs nothing.
+
+### Header compression: HPACK
+
+Look at the headers on forty requests to the same site: the same `user-agent`, the same `accept-language`, the same long cookie, forty times over. Headers can be several hundred bytes per request, mostly repeated.
+
+HTTP/2 compresses headers with **HPACK** (RFC 7541). Both ends keep a table of headers already seen: a fixed **static table** of common header names and values that every implementation knows, plus a **dynamic table** built up during the connection. Instead of sending `user-agent: Mozilla/5.0 (Windows NT 10.0...` again, the sender sends "entry 62", a byte or two. New values can be further shrunk with a Huffman code. On a busy page this removes most header bytes.
+
+HPACK was designed specifically for headers, rather than reusing a general compressor, because earlier general-purpose compression of headers inside TLS led to an attack that could recover secret cookie values from the compressed size.
+
+### Why browsers only use HTTP/2 over TLS
+
+The HTTP/2 standard allows it over plain TCP (called **h2c**), but every major browser only speaks HTTP/2 over HTTPS. The practical reason is middle boxes: old proxies and firewalls on port 80 expected HTTP/1.1 text and broke when they saw binary frames. Inside TLS, middle boxes cannot see or meddle with the bytes. It also nudged the web towards HTTPS.
+
+The two sides agree on HTTP/2 during the TLS handshake, using a TLS extension called **ALPN** (Application-Layer Protocol Negotiation): the client lists the protocols it speaks, such as `h2` and `http/1.1`, and the server picks one, so no extra round trip is needed. That was the `ALPN:` line in Part 11's `curl.exe -v` output.
+
+### What HTTP/2 could not fix
+
+HTTP/2 removed head-of-line blocking at the HTTP level, but it moved it down a layer. All streams share **one TCP connection**, and the Networking series showed that TCP delivers bytes strictly in order. If one TCP segment is lost, TCP holds back **everything** that arrived after it until the lost segment is resent, even frames that belong to completely different streams. On a clean network this rarely matters. On a lossy mobile or Wi-Fi network, one lost packet stalls every request on the connection at once, which can make HTTP/2 slower than six separate HTTP/1.1 connections, where a loss only stalls one of them.
+
+## HTTP/3: HTTP over QUIC
+
+Fixing TCP's ordering was not possible without replacing TCP, and TCP is built into every operating system and middle box on the internet. So HTTP/3 (RFC 9114, 2022) runs over a new transport called **QUIC**, which is built on **UDP**.
+
+UDP, from the Networking series, is the minimal transport: it delivers individual datagrams with no connection, no ordering and no retransmission. QUIC builds everything it needs on top of UDP, inside the application, instead of inside the operating system's TCP code:
+
+- **Independent streams.** QUIC knows about streams itself. It retransmits lost data per stream, so a lost packet only stalls the stream whose data it carried. The other streams carry on. This finally removes head-of-line blocking at the transport level.
+- **Faster setup.** QUIC combines the transport handshake and the TLS 1.3 handshake into one exchange, instead of TCP's handshake followed by TLS's. A new connection is ready after one round trip, and a client returning to a server it spoke to recently can often send its first request immediately.
+- **Encryption built in.** TLS 1.3 is part of QUIC, not optional. Even most of QUIC's own packet headers are encrypted, so middle boxes cannot depend on them and block future changes.
+- **Connection migration.** A TCP connection is identified by the two IP addresses and ports; when a phone walks out of Wi-Fi onto mobile data, its address changes and every TCP connection breaks. A QUIC connection is identified by a **connection ID** carried in the packets, so it survives the address change and the upload to PhotoDrop simply continues.
+
+### How a client discovers HTTP/3: Alt-Svc
+
+A browser cannot know in advance that a server speaks HTTP/3, and some networks block UDP on port 443 entirely. So the first connection is made over TCP with HTTP/2 or HTTP/1.1, and the server advertises HTTP/3 with a response header:
+
+```text
+alt-svc: h3=":443"; ma=86400
+```
+
+This says "the same service is also available over HTTP/3 on UDP port 443; remember that for 86400 seconds (a day)". The browser tries QUIC for later requests, and quietly stays on TCP if UDP is blocked. That is why the first request to a site often shows `h2` and the next ones `h3`.
+
+## What stays the same
+
+Across all four versions, the **meaning** of HTTP has not changed:
+
+| Unchanged | Changed |
+| --- | --- |
+| Methods (GET, POST, PUT, DELETE...) and their safety rules from Part 4 | How messages are framed: text lines, then binary frames |
+| Status codes from Part 5 | How many requests travel at once on one connection |
+| Headers and their meanings from Part 6 (names lowercased on the wire in HTTP/2 and 3) | How headers are compressed |
+| URLs, bodies, cookies, CORS and authentication | The transport underneath: TCP, then QUIC over UDP |
+
+This is why application code almost never cares. An ASP.NET Core endpoint receives the same `HttpContext` with the same method, path, headers and body whichever version brought it. `HttpContext.Request.Protocol` will say `HTTP/1.1`, `HTTP/2` or `HTTP/3` if you want to know.
+
+## Versions in Kestrel and Azure
+
+**Kestrel**, the web server inside every ASP.NET Core app, speaks HTTP/1.1 and HTTP/2 by default on HTTPS endpoints, choosing through ALPN. On a plain HTTP endpoint it uses HTTP/1.1, unless configured for HTTP/2 only. HTTP/3 is supported but **not enabled by default**. It must be switched on for an endpoint, needs HTTPS, and depends on the operating system's QUIC library (on Windows, Windows 11 or Windows Server 2022 and later). If the requirements are missing, Kestrel quietly falls back:
+
+```csharp
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.ListenAnyIP(5001, listen =>
+    {
+        listen.Protocols = HttpProtocols.Http1AndHttp2AndHttp3;
+        listen.UseHttps();               // HTTP/3 requires HTTPS
+    });
+});
+
+var app = builder.Build();
+app.MapGet("/", (HttpContext context) => $"You used {context.Request.Protocol}");
+app.Run();
+```
+
+Kestrel adds the `alt-svc` header automatically when HTTP/3 is enabled. Microsoft also notes that browsers refuse self-signed certificates over HTTP/3, so testing HTTP/3 with the development certificate from Part 11 works from .NET's `HttpClient`, but not from Edge.
+
+In **Azure App Service**, the version between the client and App Service's front ends is a platform setting: **Settings > Configuration > General settings > HTTP version**, which can be set to 2.0. As Part 11 explained, the front ends handle TLS, so HTTP/2 to browsers needs HTTPS on the domain. At the time of writing that setting offers HTTP/1.1 and 2.0. Global entry services such as Azure Front Door (Part 14) also handle HTTP/2 towards clients. Whatever version the browser uses, the hop from Azure's front end to your app is a separate connection that may use a different version.
+
+## Seeing it for real
+
+### Edge DevTools: the Protocol column
+
+**Edge DevTools** are the developer tools built into Edge (F12). The **Network** tool lists every request a page makes. It hides the version by default:
+
+1. Open any large site, press F12 and select **Network**, then reload the page.
+2. Right-click any column header in the request list and select **Protocol**.
+
+The new column shows `http/1.1`, `h2` or `h3` for each request. On a large modern site, expect `h2` and `h3` for the main site, and a mix for third-party resources. Reload once more and some `h2` entries may become `h3`, because the first visit taught the browser the `alt-svc` header. Selecting a request and opening **Headers** shows `alt-svc` among the response headers, and the request headers show the pseudo-headers (`:method`, `:path` and so on) for HTTP/2 and 3 requests.
+
+Also open **Timing** for one request on a fresh load and one on a reused connection: the first shows "Initial connection" and "SSL" time; the later ones on the same connection do not, which is keep-alive and multiplexing paying off.
+
+### curl.exe: forcing a version
+
+`curl.exe` can ask for a specific version:
+
+```powershell
+curl.exe -sv --http1.1 -o NUL https://www.example.com/
+curl.exe -sv --http2   -o NUL https://www.example.com/
+```
+
+```text
+* ALPN: curl offers h2,http/1.1
+* ALPN: server accepted h2
+* using HTTP/2
+> GET / HTTP/2
+> Host: www.example.com
+...
+< HTTP/2 200
+< content-type: text/html
+```
+
+With `--http2` and a server that supports it, ALPN settles on `h2`, curl prints the request as `GET / HTTP/2` for readability, and the response status line has no reason phrase and lowercase headers.
+
+<Callout label="Watch out">Not every curl build includes HTTP/2 or HTTP/3. Run `curl.exe -V` and read the `Features:` line: it lists `HTTP2` and `HTTP3` only if the build supports them. The curl that ships with Windows has historically been built without them; with that build, `--http2` fails with a message that the option is not supported, and you need a full build from the curl project to follow along.</Callout>
+
+### Wireshark: what the wire shows
+
+**Wireshark** is a free packet capture tool: it records every packet on a network interface and decodes each layer. It is the tool to reach for when you need to see what actually crossed the wire, not what a program says it sent.
+
+Capture while loading an HTTPS page and filter with `tls`: you see the TCP handshake, then the TLS `Client Hello` (expand it, find the **ALPN** extension, and the list `h2`, `http/1.1` is readable), the `Server Hello`, and then only `Application Data` records. The HTTP/2 frames are inside them, encrypted, exactly as Part 11 promised. Filter with `quic` for an HTTP/3 site and you see UDP packets to port 443 instead of TCP, and again nothing readable beyond the first packets.
+
+Wireshark can decrypt your **own** browser's traffic if Edge is started with the `SSLKEYLOGFILE` environment variable pointing at a file, which makes the browser write its session keys there. With that file loaded in Wireshark's TLS settings, the `HEADERS` and `DATA` frames of each stream become visible. Treat that key file as a secret and delete it afterwards: anyone with it can decrypt everything you captured.
+
+## Further reading
+
+- [Evolution of HTTP](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Evolution_of_HTTP), MDN Web Docs.
+- [Use HTTP/3 with the ASP.NET Core Kestrel web server](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/servers/kestrel/http3), Microsoft Learn.
+- [RFC 9113: HTTP/2](https://www.rfc-editor.org/rfc/rfc9113) and [RFC 9114: HTTP/3](https://www.rfc-editor.org/rfc/rfc9114).
+- [Configure an App Service app](https://learn.microsoft.com/en-us/azure/app-service/configure-common), Microsoft Learn: the HTTP version setting.
+
+## Common questions
+
+**Does the code need to change to support HTTP/2 or HTTP/3?**
+Almost never. The version is negotiated between the client and the server software (Kestrel, or a front end such as App Service). Your endpoints see the same method, path, headers and body. The exceptions are rare: code that depends on connection-level behaviour, or old code that builds header names with capital letters and compares them case-sensitively.
+
+**If HTTP/2 multiplexes everything over one connection, is bundling scripts still useful?**
+Much less than it was. Bundling saved connections and requests under HTTP/1.1. Under HTTP/2, many small files cost little, and small files cache better: changing one script no longer invalidates one giant bundle. Build tools still bundle for other reasons, such as removing unused code, but the "fewer requests at any cost" rule belongs to HTTP/1.1.
+
+**Why is HTTP/3 on UDP when UDP is "unreliable"?**
+UDP is unreliable only in the sense that it does not retransmit or order anything itself. QUIC adds reliability, ordering per stream, congestion control and encryption on top, in user-space code that can be updated with a browser release instead of an operating system upgrade. UDP is used because almost every network already lets it through; a brand new transport protocol would be blocked by countless routers and firewalls.
+
+**What happens if a network blocks UDP?**
+The browser keeps using HTTP/2 or HTTP/1.1 over TCP. Because HTTP/3 is only ever an upgrade advertised by `alt-svc`, servers must always offer the TCP versions too, which is why Microsoft's guidance is to enable HTTP/3 alongside HTTP/1.1 and HTTP/2, never alone.
+
+**Is HTTP/2 always faster than HTTP/1.1?**
+Usually, especially for pages with many resources and on high-latency links. On very lossy networks, a single HTTP/2 connection can suffer more from TCP head-of-line blocking than six HTTP/1.1 connections, which was a main motivation for HTTP/3. For a single large download, the version makes little difference.
+
+**Why does the HTTP/2 status line have no "OK"?**
+The reason phrase was always just a hint for humans; clients act on the number. HTTP/2 dropped it to save bytes and to remove a source of parsing problems. Tools like curl still print `HTTP/2 200`, and Edge DevTools still shows "200 OK" by filling the phrase in for you.
+
+**Does the version affect long-running responses like streams?**
+Yes, in a helpful way. Under HTTP/1.1, an open stream occupies one of the browser's roughly six connections to that host, so a few streams can starve the rest of the page. Under HTTP/2 a stream is just one of many on a shared connection. Part 13 returns to this when it looks at server-sent events.
+
+**Which version does the hop between App Service and the app use?**
+It is a separate connection inside Azure, managed by the platform, and need not match what the browser used. A browser can speak HTTP/2 to the front end while the front end talks to your app over HTTP/1.1. This "two connections, one on each side of a middle box" pattern is the central idea of Part 14.

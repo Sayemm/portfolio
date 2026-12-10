@@ -1,0 +1,501 @@
+---
+title: "Hands-on: a tiny .NET server, watched from every side"
+date: 2026-12-05
+status: written
+minutes: 21
+order: 15
+lead: "Fourteen parts of theory, now seen on one machine. This part builds a tiny PhotoDrop albums API with ASP.NET Core, then calls and watches it from every side: curl.exe, Invoke-RestMethod, a Visual Studio .http file, Edge DevTools (including a real CORS failure and its fix), Fiddler as a debugging proxy, and Wireshark on the wire. It ends with a checklist that maps every earlier part to something you have now seen for yourself."
+---
+
+Every earlier part described HTTP and then showed a little of it. This part reverses the order. It builds one very small server and spends the rest of the time looking at it, with each of the tools this series introduced, until every idea from Parts 1 to 14 has been seen at least once with your own eyes.
+
+The server is a cut-down **PhotoDrop** albums API with four endpoints:
+
+| Endpoint | Purpose | Parts it exercises |
+| --- | --- | --- |
+| `GET /albums` | List all albums as JSON | 2, 4, 6, 7 |
+| `GET /albums/{id}` | One album, or 404 if it does not exist | 3, 5 |
+| `POST /albums` | Create an album from a JSON body; 201 with a `Location` header | 4, 5, 7 |
+| `GET /echo` | Return exactly what the server received | 6, 10, 11, 14 |
+
+## What you need
+
+- The **.NET 8 SDK** (or newer; the code targets .NET 8). `dotnet --list-sdks` shows what is installed.
+- **Visual Studio 2022** version 17.8 or later with the ASP.NET and web development workload, for the `.http` file section. Everything else works from a terminal.
+- **Edge**, already on Windows.
+- **Fiddler** and **Wireshark** for the last two sections. Both are free to use for this purpose and are introduced where they appear; skip those sections if you cannot install software.
+
+You also need the development certificate from Part 11 to be trusted. Check once:
+
+```powershell
+dotnet dev-certs https --check --trust
+```
+
+## Building the server
+
+### Create the project
+
+`dotnet new web` creates the smallest ASP.NET Core project: one `Program.cs`, configuration files, and launch settings.
+
+```powershell
+mkdir C:\projects\http-playground
+cd C:\projects\http-playground
+dotnet new web -n PhotoDrop.Api -f net8.0
+cd PhotoDrop.Api
+```
+
+The files that matter:
+
+- **`PhotoDrop.Api.csproj`** says this is a web project targeting .NET 8. The `Microsoft.NET.Sdk.Web` SDK brings in ASP.NET Core and Kestrel, the web server.
+- **`Program.cs`** holds the whole app.
+- **`Properties/launchSettings.json`** holds **launch profiles**: named ways to start the app during development, each with its addresses and environment variables. It is used only on your machine, by `dotnet run` and Visual Studio.
+
+### Fix the ports
+
+The template picks random port numbers. To make this article's commands match your machine, open `Properties/launchSettings.json` and set the `applicationUrl` of the `http` and `https` profiles:
+
+```json
+"http": {
+  "commandName": "Project",
+  "dotnetRunMessages": true,
+  "launchBrowser": true,
+  "applicationUrl": "http://localhost:5080",
+  "environmentVariables": { "ASPNETCORE_ENVIRONMENT": "Development" }
+},
+"https": {
+  "commandName": "Project",
+  "dotnetRunMessages": true,
+  "launchBrowser": true,
+  "applicationUrl": "https://localhost:7080;http://localhost:5080",
+  "environmentVariables": { "ASPNETCORE_ENVIRONMENT": "Development" }
+}
+```
+
+The `https` profile listens on **both** addresses: HTTPS on port 7080 and plain HTTP on port 5080. That is deliberate. Plain HTTP lets Wireshark read the traffic later, and two different origins on one machine make a real CORS test possible.
+
+### Write Program.cs
+
+Replace the contents of `Program.cs` with:
+
+```csharp
+var builder = WebApplication.CreateBuilder(args);
+var app = builder.Build();
+
+// In-memory data: fine for a demo, gone when the app stops.
+var albums = new List<Album>
+{
+    new(1, "Holiday 2026", 12),
+    new(2, "Garden", 3)
+};
+var gate = new object();   // one request at a time may touch the list
+
+app.MapGet("/", () => "PhotoDrop API is running.");
+
+app.MapGet("/albums", () =>
+{
+    lock (gate) return Results.Ok(albums.ToList());
+});
+
+app.MapGet("/albums/{id:int}", (int id) =>
+{
+    Album? album;
+    lock (gate) album = albums.FirstOrDefault(a => a.Id == id);
+
+    return album is null ? Results.NotFound() : Results.Ok(album);
+});
+
+app.MapPost("/albums", (NewAlbum input) =>
+{
+    if (string.IsNullOrWhiteSpace(input.Name))
+        return Results.BadRequest(new { error = "Name is required." });
+
+    Album created;
+    lock (gate)
+    {
+        created = new Album(albums.Max(a => a.Id) + 1, input.Name.Trim(), 0);
+        albums.Add(created);
+    }
+
+    return Results.Created($"/albums/{created.Id}", created);
+});
+
+app.MapGet("/echo", (HttpContext context) => new
+{
+    method = context.Request.Method,
+    scheme = context.Request.Scheme,
+    host = context.Request.Host.Value,
+    path = context.Request.Path.Value,
+    protocol = context.Request.Protocol,
+    remoteIp = context.Connection.RemoteIpAddress?.ToString(),
+    headers = context.Request.Headers.ToDictionary(h => h.Key, h => h.Value.ToString())
+});
+
+app.Run();
+
+record Album(int Id, string Name, int PhotoCount);
+record NewAlbum(string Name);
+```
+
+What each piece does, in HTTP terms:
+
+- **`MapGet` and `MapPost`** connect a method and a path (Parts 2 to 4) to a piece of code. This style is called a **minimal API**: no controllers, just routes and functions.
+- **`{id:int}`** is a route parameter with a constraint. `/albums/2` matches and `id` becomes 2; `/albums/abc` does not match this route at all, so the framework answers 404 by itself.
+- **`Results.Ok(...)`** produces 200 with the value serialised as JSON and `Content-Type: application/json; charset=utf-8` (Parts 6 and 7). Property names become camelCase: `Id` is sent as `id`.
+- **`Results.NotFound()`** produces 404 with an empty body. **`Results.BadRequest(...)`** produces 400. **`Results.Created(...)`** produces 201 with a `Location` header pointing at the new album (Part 5).
+- **`NewAlbum input`** on the POST tells ASP.NET Core to read the request body as JSON into a `NewAlbum`. If the body is not JSON, the framework rejects the request before your code runs.
+- **`lock (gate)`** makes sure two simultaneous requests do not modify the list at the same moment. Kestrel serves many requests in parallel, which is easy to forget in a demo.
+- **`/echo`** returns the method, scheme, host, path, HTTP version, caller's address and every request header, which is the debugging tool Part 14 recommended for your own test calls only.
+- The two **records** at the bottom are short immutable classes for the data. In C#, type declarations must come after the top-level statements.
+
+### Run it
+
+```powershell
+dotnet run --launch-profile https
+```
+
+```text
+Building...
+info: Microsoft.Hosting.Lifetime[14]
+      Now listening on: https://localhost:7080
+info: Microsoft.Hosting.Lifetime[14]
+      Now listening on: http://localhost:5080
+info: Microsoft.Hosting.Lifetime[0]
+      Application started. Press Ctrl+C to shut down.
+info: Microsoft.Hosting.Lifetime[0]
+      Hosting environment: Development
+```
+
+Leave it running and open a second PowerShell window for the rest of the part.
+
+## Watching with curl.exe
+
+`curl.exe` shows the raw exchange best. As in Part 11, `-v` prints the request on `>` lines and the response on `<` lines.
+
+### GET /albums
+
+```powershell
+curl.exe -v http://localhost:5080/albums
+```
+
+```text
+* Host localhost:5080 was resolved.
+*   Trying [::1]:5080...
+* Connected to localhost (::1) port 5080
+> GET /albums HTTP/1.1
+> Host: localhost:5080
+> User-Agent: curl/8.9.1
+> Accept: */*
+>
+< HTTP/1.1 200 OK
+< Content-Type: application/json; charset=utf-8
+< Date: Sat, 05 Dec 2026 10:15:02 GMT
+< Server: Kestrel
+< Transfer-Encoding: chunked
+<
+[{"id":1,"name":"Holiday 2026","photoCount":12},{"id":2,"name":"Garden","photoCount":3}]
+```
+
+Everything from Part 2 is here: the request line, the `Host` header, the blank line that ends the request headers, the status line, response headers, a blank line, and the body. `localhost` resolved to `::1`, the IPv6 loopback address, and `Transfer-Encoding: chunked` (Parts 2 and 13) appears because Kestrel streamed the JSON without computing its length first.
+
+### The 404 case
+
+```powershell
+curl.exe -i http://localhost:5080/albums/99
+curl.exe -i http://localhost:5080/albums/abc
+```
+
+```text
+HTTP/1.1 404 Not Found
+Content-Length: 0
+Date: Sat, 05 Dec 2026 10:15:40 GMT
+Server: Kestrel
+```
+
+`-i` includes the response headers without the rest of the verbose output. Both return 404, for different reasons: `99` matched the route and your code returned `NotFound`, while `abc` matched no route, so the framework answered. From the outside they look the same, which is exactly what Part 5 said about status codes: the client learns *what* happened, not *where*.
+
+### POST /albums with JSON
+
+Sending JSON from Windows PowerShell 5.1 has a trap: when PowerShell passes an argument containing double quotes to a program such as `curl.exe`, it can strip them, and the server receives broken JSON. The reliable way is to put the body in a file and tell curl to send the file:
+
+```powershell
+Set-Content -Path new-album.json -Value '{"name":"Beach trip"}' -Encoding ascii
+curl.exe -i -X POST http://localhost:5080/albums -H "Content-Type: application/json" --data-binary "@new-album.json"
+```
+
+```text
+HTTP/1.1 201 Created
+Content-Type: application/json; charset=utf-8
+Date: Sat, 05 Dec 2026 10:16:12 GMT
+Server: Kestrel
+Location: /albums/3
+Transfer-Encoding: chunked
+
+{"id":3,"name":"Beach trip","photoCount":0}
+```
+
+`201 Created` with a `Location` header, exactly as Part 5 described. Run `curl.exe http://localhost:5080/albums/3` and the new album is there. Send the same POST again and you get album 4: POST is not idempotent (Part 4), so repeating it creates another resource.
+
+Now break the request on purpose, one thing at a time:
+
+| Change | Response | Why |
+| --- | --- | --- |
+| Remove the `Content-Type` header | `415 Unsupported Media Type` | The endpoint expects JSON and the request did not say it was JSON (Parts 6 and 7) |
+| Send `{"name":""}` | `400 Bad Request` with `{"error":"Name is required."}` | Your own validation |
+| Send `{"name":` (cut off) | `400 Bad Request` | The framework could not parse the JSON |
+| Use `-X PUT` | `405 Method Not Allowed` with an `Allow: GET, POST` header | The path exists but not for that method (Part 4) |
+
+## Watching with Invoke-RestMethod
+
+`Invoke-RestMethod` is the PowerShell cmdlet for calling APIs. Where `curl.exe` shows raw text, it parses JSON responses into PowerShell objects, which is handy for scripts:
+
+```powershell
+Invoke-RestMethod https://localhost:7080/albums
+```
+
+```text
+id name         photoCount
+-- ----         ----------
+ 1 Holiday 2026         12
+ 2 Garden                3
+ 3 Beach trip            0
+ 4 Beach trip            0
+```
+
+This call used HTTPS on port 7080. It worked without complaint because the development certificate is trusted in your Windows user store, which PowerShell uses (Part 11). Creating an album builds the JSON from a PowerShell object, avoiding quoting problems entirely:
+
+```powershell
+$body = @{ name = "Snow" } | ConvertTo-Json
+Invoke-RestMethod https://localhost:7080/albums -Method Post -ContentType "application/json" -Body $body
+```
+
+```text
+id name photoCount
+-- ---- ----------
+ 5 Snow          0
+```
+
+Error statuses become exceptions, which a script catches:
+
+```powershell
+try {
+    Invoke-RestMethod https://localhost:7080/albums/99
+}
+catch {
+    "Status: " + [int]$_.Exception.Response.StatusCode
+}
+```
+
+```text
+Status: 404
+```
+
+## Watching with a Visual Studio .http file
+
+Visual Studio's **`.http` files** are plain text files of requests that Visual Studio can send with one click, showing the response beside the editor. Because they are files, they can be kept in the repository as living documentation of the API.
+
+Open the project in Visual Studio, right-click the project, choose **Add > New Item > HTTP File**, name it `PhotoDrop.Api.http`, and write:
+
+```text
+@host = https://localhost:7080
+
+GET {{host}}/albums
+Accept: application/json
+
+###
+
+GET {{host}}/albums/99
+
+###
+
+POST {{host}}/albums
+Content-Type: application/json
+
+{
+  "name": "Mountains"
+}
+
+###
+
+GET {{host}}/echo
+X-Demo: hello from the http file
+```
+
+The syntax is HTTP itself (Part 2) with three additions: `@host = ...` defines a variable, double braces insert it, and `###` separates requests. With the app running, select **Send request** above any request. The response pane shows the status, the headers and the formatted body. The last request shows your custom `X-Demo` header coming back inside the echo, proof that headers are just named text the client chooses.
+
+<Callout label="Watch out">`.http` files are often committed to source control. Never write a real token or password in one. Visual Studio can read secrets from user secrets, Azure Key Vault or an environment file that stays on your machine instead.</Callout>
+
+## Watching with Edge DevTools
+
+### The Network tool
+
+Open `https://localhost:7080/albums` in Edge. The JSON appears; press F12, select **Network**, and reload. Select the `albums` request:
+
+- **Headers** shows the request and response headers. Note how many more headers a browser sends than curl did: `User-Agent`, `Accept`, `Accept-Language`, `Accept-Encoding`, and the `Sec-Fetch-*` family that tells the server what kind of request this is.
+- Add the **Protocol** column (Part 12) and it shows `h2`: over HTTPS, Edge and Kestrel agreed on HTTP/2 through ALPN. Open `http://localhost:5080/albums` instead and it shows `http/1.1`, because browsers only use HTTP/2 over TLS.
+- **Timing** shows the connection setup on the first request and none on the next ones, because the connection was reused.
+
+Then open `https://localhost:7080/echo` and compare its list of headers with what `curl.exe` sent to the same endpoint. The server sees only what the client chose to send.
+
+### A real CORS failure
+
+Part 10 explained the same-origin policy. Here it is for real. Open the plain HTTP page at `http://localhost:5080/`. It shows "PhotoDrop API is running." Its **origin** is `http://localhost:5080`. The HTTPS endpoint `https://localhost:7080` has a different scheme and a different port, so it is a **different origin**, even though it is the same app on the same machine.
+
+In DevTools, open **Console** on that page and run:
+
+```javascript
+await fetch("https://localhost:7080/albums").then(r => r.json())
+```
+
+```text
+Access to fetch at 'https://localhost:7080/albums' from origin 'http://localhost:5080' has been
+blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the requested resource.
+```
+
+Now look at **Network**: the request was sent, and the server answered 200 with the full JSON. The server's own log in the first window shows it handled the request. The **browser** received the response and refused to give it to the page's script, because the response did not say that `http://localhost:5080` was allowed to read it. That is Part 10's central point, seen directly: CORS is enforced by the browser, on reads, after the fact.
+
+Try a POST with JSON from the same console:
+
+```javascript
+await fetch("https://localhost:7080/albums", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ name: "From the browser" })
+})
+```
+
+This time **Network** shows an `OPTIONS` request first: the **preflight** from Part 10, sent because `Content-Type: application/json` is not one of the "simple" content types. The server has no answer for `OPTIONS` on that path, the preflight fails, and the POST itself is never sent. No album is created.
+
+### The fix
+
+Allow the page's origin, and only that origin. In `Program.cs`, add the CORS service before `builder.Build()` and the middleware straight after it:
+
+```csharp
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddCors(options =>
+{
+    options.AddPolicy("LocalWebPage", policy =>
+        policy.WithOrigins("http://localhost:5080")
+              .WithMethods("GET", "POST")
+              .WithHeaders("Content-Type"));
+});
+
+var app = builder.Build();
+
+app.UseCors("LocalWebPage");
+
+// ...the rest of Program.cs is unchanged
+```
+
+Stop the app with Ctrl+C, run it again, and repeat both `fetch` calls. The GET returns the albums. In **Network**, its response now includes `Access-Control-Allow-Origin: http://localhost:5080`. The POST shows a successful `OPTIONS` preflight (status 204, with `Access-Control-Allow-Methods` and `Access-Control-Allow-Headers`) followed by the real POST returning 201.
+
+Then confirm what CORS does **not** do: run the earlier `curl.exe` commands again. They worked before the fix and still work, because curl is not a browser and does not enforce CORS. CORS protects users' browsers from other websites, not your API from callers.
+
+## Watching with Fiddler
+
+**Fiddler** is a debugging proxy: a program that sits between your HTTP clients and the network, records every request and response, and lets you inspect, replay and even edit them. It is a forward proxy in Part 14's terms, one that you run on purpose. It comes in two editions from the same vendor: **Fiddler Classic**, a long-standing free Windows application, and **Fiddler Everywhere**, the newer cross-platform, subscription-based app. Both work the same way for this exercise. The steps below use Fiddler Classic, which listens on port 8888 by default.
+
+### Capturing plain HTTP
+
+When Fiddler starts, it registers itself as the Windows system proxy, so browsers and many apps send their traffic through it. But most clients, Edge included, **never use a proxy for `localhost`**, so local traffic skips Fiddler. The simplest reliable way to capture this exercise is to tell curl to use Fiddler as its proxy explicitly with `-x`:
+
+```powershell
+curl.exe -x http://127.0.0.1:8888 http://localhost:5080/albums
+```
+
+The request appears in Fiddler's session list. Select it and open **Inspectors**: the top half shows the request in **Raw** view, the bottom half the response, byte for byte as Part 2 drew them. Right-click the session and choose **Replay > Reissue Requests** to send it again; use the **Composer** tab to edit a request (change the method, add a header) and resend it. This is the fastest way to answer "what happens if the client sends this instead?"
+
+### Decrypting HTTPS, and the caution that comes with it
+
+Try the HTTPS address through Fiddler:
+
+```powershell
+curl.exe -x http://127.0.0.1:8888 https://localhost:7080/albums
+```
+
+Fiddler shows only a `CONNECT localhost:7080` tunnel (Part 14): it relays encrypted bytes it cannot read. To see inside, Fiddler must act as the server to the client and as the client to the server, which means presenting its own certificate for `localhost`. For the client to accept that certificate, Fiddler needs a **root certificate** of its own trusted by Windows.
+
+In Fiddler Classic, **Tools > Options > HTTPS > Decrypt HTTPS traffic** generates that root certificate (named `DO_NOT_TRUST_FiddlerRoot`) and asks Windows to trust it. After you accept the Windows security prompt, repeat the curl command: the request and response now appear in full, decrypted. If `curl.exe` instead fails with a message that the revocation function was unable to check revocation, that is Schannel trying to check whether Fiddler's made-up certificate has been revoked, which it cannot; for this local test only, add `--ssl-no-revoke` to the command.
+
+This is exactly the interception Part 11 warned about, done deliberately. It works because you told Windows to trust Fiddler's root. That has consequences:
+
+<Callout label="Watch out">While Fiddler's root certificate is trusted, any program that holds its private key can impersonate **any** HTTPS site to your user account. The key lives on your machine, so the risk is local, but it is real. Turn HTTPS decryption on only when you need it, and remove the certificate when you are done: in Fiddler Classic, **Tools > Options > HTTPS > Actions > Reset All Certificates** (or remove interception certificates), then check that the root has gone from the Current User Trusted Root store with `certmgr.msc`. Never install a debugging root certificate on someone else's machine or a server.</Callout>
+
+Decrypted sessions are also where you most clearly see why secrets in headers must be protected at both ends: Fiddler shows any `Authorization` header in plain text. Do not share Fiddler capture files (`.saz`) without removing them.
+
+## Watching with Wireshark
+
+Fiddler shows HTTP as an HTTP program sees it. **Wireshark** shows the packets on the wire (Part 12 introduced it). On Windows, capturing local traffic needs the **Npcap** driver's loopback adapter, which the Wireshark installer offers; choose to install it with loopback support.
+
+### Plain HTTP: everything visible
+
+1. Start Wireshark and double-click the interface named **Adapter for loopback traffic capture**.
+2. In the display filter bar, type `tcp.port == 5080` and press Enter.
+3. Run `curl.exe http://localhost:5080/albums`.
+
+You see the whole life of the connection: the TCP three-way handshake (SYN, SYN-ACK, ACK) from the Networking series, then a packet Wireshark labels `HTTP GET /albums HTTP/1.1`, the response labelled `HTTP/1.1 200 OK`, the ACKs, and the closing FIN packets. Right-click the GET packet and choose **Follow > HTTP Stream** (or **TCP Stream**): Wireshark reassembles the bytes and shows the request and response as text, identical to curl's `-v` output. Anyone capturing on a network path sees exactly this, which is the coffee shop from Part 11.
+
+### HTTPS: nothing visible
+
+Change the filter to `tcp.port == 7080` and run `curl.exe https://localhost:7080/albums`. After the TCP handshake comes a `Client Hello`. Expand it and you can read the **server name** (`localhost`) in the SNI extension and the **ALPN** list of HTTP versions: the parts Part 11 said TLS does not hide. Then `Server Hello`, and after that only records labelled **Application Data**. Follow the stream and it is unreadable bytes. The same request, the same server, the same machine: the difference is TLS.
+
+## The checklist
+
+Every earlier part, matched to what this exercise showed:
+
+| Part | Idea | Where you saw it |
+| --- | --- | --- |
+| 1 | HTTP is text over a TCP connection, request then response | Wireshark's Follow HTTP Stream on port 5080 |
+| 2 | Start line, headers, blank line, body; message framing | `curl.exe -v`; `Transfer-Encoding: chunked` on the JSON responses |
+| 3 | URL pieces: scheme, host, port, path | Ports 5080 and 7080; `/albums/3`; the route parameter |
+| 4 | Methods, safety and idempotency | Repeating POST created a new album; PUT gave 405 with `Allow` |
+| 5 | Status codes | 200, 201 with `Location`, 400, 404, 405, 415 |
+| 6 | Headers that matter | `Content-Type` decided 415 versus 201; the echo endpoint; browser `Sec-Fetch-*` headers |
+| 7 | Bodies and formats | JSON in and out; camelCase property names; parsing errors |
+| 8 | Stateless servers | Each request handled on its own; the in-memory list was the only state, lost on restart |
+| 9 | Credentials on each request | Fiddler showing headers in plain text; the warning about `.http` files |
+| 10 | Same-origin and CORS | The blocked `fetch`, the preflight `OPTIONS`, the fix, and curl ignoring CORS |
+| 11 | HTTPS and certificates | The trusted dev certificate; Wireshark seeing only Application Data; Fiddler's root certificate |
+| 12 | HTTP versions | DevTools Protocol column: `h2` on 7080, `http/1.1` on 5080 |
+| 13 | Long-running responses | Chunked streaming of the JSON; Part 13's own SSE demo runs the same way |
+| 14 | Middle boxes | Fiddler as a forward proxy, `CONNECT` tunnels, TLS interception, and the echo endpoint ready for deployment behind a proxy |
+
+## Cleaning up
+
+- Stop the app with Ctrl+C.
+- If you enabled HTTPS decryption in Fiddler, remove its root certificate as described above.
+- If you set `SSLKEYLOGFILE` for Wireshark in Part 12, delete the key file and the variable.
+- Delete `new-album.json`, and the `/echo` endpoint from anything you deploy.
+
+## Further reading
+
+- [Tutorial: Create a minimal API with ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/tutorials/min-web-api), Microsoft Learn.
+- [Use .http files in Visual Studio 2022](https://learn.microsoft.com/en-us/aspnet/core/test/http-files), Microsoft Learn.
+- [Enable Cross-Origin Requests (CORS) in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/cors), Microsoft Learn.
+- [Enforce HTTPS in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/enforcing-ssl), Microsoft Learn: the development certificate.
+
+## Common questions
+
+**Why does `localhost` connect to `::1` instead of `127.0.0.1`?**
+`localhost` resolves to both the IPv6 loopback `::1` and the IPv4 loopback `127.0.0.1`, and Windows prefers IPv6. Kestrel listens on both for `localhost` addresses. It matters when a tool connects to `127.0.0.1` explicitly, or when a firewall rule or `KnownProxies` entry (Part 14) names one address but traffic uses the other.
+
+**Why did the JSON come back with lowercase property names?**
+ASP.NET Core's JSON settings for web apps use camelCase by default, the usual convention for JSON APIs, so `PhotoCount` becomes `photoCount`. Incoming JSON is matched without regard to case, so clients can send either. The setting can be changed, but most APIs keep the default.
+
+**Why did Edge use HTTP/2 when curl used HTTP/1.1 on the same server?**
+Kestrel offers both over HTTPS, and the version is negotiated through ALPN. Edge asks for `h2` first; the curl that ships with Windows may only offer `http/1.1` (Part 12). On the plain HTTP port, both use HTTP/1.1, because browsers do not use HTTP/2 without TLS.
+
+**The CORS fix allows `http://localhost:5080`. Is that what production code looks like?**
+The shape is the same, the value is not. In production, the policy would list the web app's real origin, `https://photodrop.example`, ideally read from configuration so each environment can differ. `AllowAnyOrigin` is tempting during development and dangerous when combined with credentials; listing exact origins is the habit to keep.
+
+**Why can Fiddler see HTTPS traffic if TLS is supposed to stop that?**
+Because you allowed it. TLS checks that the certificate chains to a trusted root, and you added Fiddler's root to the trusted list. Fiddler then holds two separate TLS connections, one with the client and one with the server, and reads the traffic between them. An attacker cannot do this to you without getting their own root certificate trusted on your device, which is why that trust list is so valuable.
+
+**Why can Wireshark not decrypt the HTTPS capture, when Fiddler could?**
+Wireshark only watches; it never takes part in the connection, so it never has the session keys. Fiddler takes part, as a man in the middle you invited. Wireshark can decrypt traffic only if a program hands it the keys, such as a browser writing them to an `SSLKEYLOGFILE`.
+
+**Why keep data in a list instead of a database?**
+To keep the focus on HTTP. A database would add a connection string, a schema and a library, none of which change what crosses the wire. The list also shows Part 8's point about state: restart the app and the albums created during the session are gone, because the server's memory was the only place they lived.
+
+**Can this be deployed to App Service as it is?**
+It would run, but three things should change first. Remove `/echo`, which exposes every header including tokens. Replace the in-memory list with real storage, because App Service may run several instances and restart them at any time. And set the CORS origin to the real web app. Behind App Service's front ends, the request arrives as plain HTTP from a platform address, so if you add HTTPS redirection, Part 14's Forwarded Headers advice applies too.

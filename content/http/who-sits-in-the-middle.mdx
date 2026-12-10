@@ -1,0 +1,275 @@
+---
+title: "Who sits in the middle: proxies, load balancers, gateways and CDNs"
+date: 2026-12-05
+status: written
+minutes: 18
+order: 14
+lead: "A request rarely travels straight from a browser to your code. Proxies, load balancers, API gateways and CDNs sit in between, each ending one connection and opening another. This part explains what each kind of middle box does and can see, why an app behind them believes every request is plain HTTP from the same address, how forwarded headers and ASP.NET Core's Forwarded Headers middleware fix that safely, why stateless servers avoid sticky sessions, and how it all maps to Azure."
+---
+
+The diagrams so far have shown two boxes: a client and a server. In real deployments, a request to `api.photodrop.example` passes through several machines that are neither. They are deliberately placed there to spread load, cache answers, block attacks, or check tokens, and each one changes the request a little on its way through.
+
+A developer meets these machines mostly through puzzling bugs: an app that redirects forever, logs where every visitor has the same IP address, sign-in redirects that point to `http://` instead of `https://`, or a stream that dies after exactly four minutes. All of them come from the same idea, which is the centre of this part: **a middle box ends one connection and starts another**.
+
+## Two connections, not one
+
+Part 11 showed that TLS protects a connection from end to end. Part 12 showed HTTP versions are chosen per connection. When a middle box sits between the client and the server, there are **two connections**, and the server only ever sees the second:
+
+```text
+browser                         middle box                       your app
+203.0.113.50                    10.0.0.4                         10.0.1.7
+   |                               |                                |
+   |== TLS, HTTP/2, port 443 =====>|                                |
+   |   Host: api.photodrop.example |== plain HTTP/1.1, port 8080 ==>|
+   |                               |   from 10.0.0.4                 |
+```
+
+From the app's point of view, the caller is `10.0.0.4`, the scheme is `http`, and the port is 8080. All three are true of the second connection and wrong about the real request. Keep this picture in mind for the rest of the part.
+
+## Forward proxies and reverse proxies
+
+A **proxy** is any program that receives HTTP requests and sends them on to somewhere else. Which side it works for gives it its name.
+
+A **forward proxy** works for **clients**. A company might send all employees' web traffic through one, to filter sites, cache common downloads, or log what leaves the network. The client is configured to use it (Windows has proxy settings for exactly this), and the websites see requests coming from the proxy, not from each employee. For an `https://` URL, the client asks the proxy to open a tunnel with the `CONNECT` method and then runs TLS through it, so the proxy sees only the host name and the amount of data, unless the company has installed its own root certificate to decrypt traffic, as Part 11 described.
+
+A **reverse proxy** works for **servers**. It sits in front of one or more servers, and clients talk to it as if it were the site itself; they usually have no idea it is there. Nginx, IIS with its Application Request Routing module, YARP (Microsoft's reverse proxy library for .NET), and every cloud entry service in this part are reverse proxies. Everything else in this part is a particular kind of reverse proxy.
+
+<Diagram title="Who the proxy works for">
+  <DiagramRow>
+    <DiagramNode title="Forward proxy" sub="chosen by the client side" items="company filtering, caching downloads, hides clients from sites" />
+    <DiagramNode title="Reverse proxy" sub="chosen by the server side" items="load balancing, TLS, caching, security, hides servers from clients" />
+  </DiagramRow>
+</Diagram>
+
+## Load balancers: layer 4 and layer 7
+
+When PhotoDrop runs three copies of its API, something must decide which copy gets each request. That is a **load balancer**. The Networking series' OSI model gives the two main kinds their names.
+
+A **layer 4 load balancer** works with TCP and UDP connections (layer 4 is the transport layer). It looks only at addresses and ports, picks a server, and forwards the packets of that connection to it. It never reads the HTTP inside, so it cannot route by URL, cannot read headers, and cannot terminate TLS. Many layer 4 balancers **pass connections through**, so the server sees the client's real IP address, and TLS runs end to end from the browser to the server. It is fast, simple, and works for any protocol.
+
+A **layer 7 load balancer** understands HTTP (layer 7 is the application layer). It ends the client's connection, reads the request, and opens its own connection to a server. Because it reads the request, it can:
+
+- route by path or host name (`/photos` to one pool of servers, `/albums` to another),
+- terminate TLS and hold the certificate in one place,
+- add, remove or rewrite headers,
+- send health-check requests and stop routing to servers that fail them,
+- keep a client on one server with a cookie (sticky sessions, below).
+
+The price is the two-connections picture: the server sees the balancer as its caller.
+
+## API gateways
+
+An **API gateway** is a layer 7 reverse proxy specialised for APIs. Besides routing, it applies policies that would otherwise be repeated in every API: checking API keys or bearer tokens (Part 9) before a request reaches your code, rate limiting ("100 requests per minute per key"), transforming requests and responses, combining several back-end APIs under one address, and recording usage. It sees every request and response in full, because doing that is its job.
+
+## CDNs and edge caching
+
+A **CDN** (content delivery network) is a large set of reverse proxies spread across the world, at locations called **edges** or **points of presence**. DNS (Networking series) sends each user to a nearby edge. The edge answers from its **cache** if it holds a fresh copy of the response, using the `Cache-Control`, `Age` and `ETag` headers from Part 6, and otherwise fetches it from the real server (the **origin**), keeps a copy, and returns it.
+
+For PhotoDrop, a thumbnail requested by users in Tokyo is fetched once from the origin in Europe, then served from the Tokyo edge in a few milliseconds. Even for responses that cannot be cached, such as the personal album list, a nearby edge helps: the slow TLS handshake happens over a short distance, and the edge reaches the origin over the provider's own fast network on an already-open connection.
+
+Caching is also a risk: a response that depends on the user must never be cached and served to someone else. `Cache-Control: private` or `no-store` on personal responses is what prevents it.
+
+## TLS termination: who can see what
+
+Where TLS ends decides who can read the traffic. **TLS termination** means a middle box decrypts the request: it holds the site's certificate and private key, and the browser's TLS connection ends there.
+
+| Setup | Browser to middle box | Middle box to app | What the middle box can see |
+| --- | --- | --- | --- |
+| Layer 4 pass-through | TLS straight through to the app | (same connection) | Addresses, ports, and the host name in SNI, nothing else |
+| TLS termination | TLS | Plain HTTP on a private network | Everything: URL, headers, tokens, bodies |
+| TLS re-encryption (end-to-end TLS) | TLS | A new TLS connection | Everything, because it decrypts in between |
+
+Termination is common and reasonable: certificates live in one place, the middle box can route, cache and inspect, and the second hop runs inside a private network. But it means every terminating box is a place where bearer tokens appear in plain text. That is why their logs, their access, and their configuration deserve the same care as the app.
+
+## Forwarded headers
+
+Back to the two-connections picture. The app sees the proxy's address, the plain `http` scheme, and perhaps an internal host name. Many app behaviours depend on the real values:
+
+- **Redirects and links.** Part 11's `UseHttpsRedirection` sees `http` on every request and redirects, forever. Sign-in flows build their callback URL from the scheme and host; with the wrong values they send users to `http://10.0.1.7:8080/signin-callback`.
+- **Logging and security.** Every log line shows the proxy's IP. Rate limiting by IP throttles everyone at once.
+- **Geography.** Country detection by IP sees only the data centre.
+
+The fix is for the proxy to **write the original values into headers** before passing the request on. By convention:
+
+```text
+GET /albums HTTP/1.1
+Host: 10.0.1.7:8080
+X-Forwarded-For: 203.0.113.50
+X-Forwarded-Proto: https
+X-Forwarded-Host: api.photodrop.example
+```
+
+- **`X-Forwarded-For`** lists the client's address. If the request passes through several proxies, each one appends the address it received the request from, so the list reads left to right from the original client towards the app: `203.0.113.50, 198.51.100.7`. The last proxy's own address is not in the list; it is the address of the connection the app sees.
+- **`X-Forwarded-Proto`** carries the original scheme, `https`.
+- **`X-Forwarded-Host`** carries the original `Host` header, when the proxy changes it.
+
+These `X-` names began as conventions. A standard header, **`Forwarded`** (RFC 7239), carries the same information in one place:
+
+```text
+Forwarded: for=203.0.113.50;proto=https;host=api.photodrop.example
+Forwarded: for=203.0.113.50, for="[2001:db8:cafe::17]"
+```
+
+In practice the `X-Forwarded-*` headers remain far more common, and most platforms, Azure's included, send those.
+
+### The trust problem
+
+Forwarded headers are just headers, and Part 6 established that a client can send any header it likes. Anyone can send `X-Forwarded-For: 127.0.0.1` straight to an exposed app and pretend to be a local caller, or rotate fake addresses to dodge rate limits. **An app must only believe forwarded headers that were added by a proxy it trusts**, and only the parts that proxy added.
+
+### ASP.NET Core's Forwarded Headers middleware
+
+ASP.NET Core ships a middleware that does exactly this. It reads the forwarded headers and rewrites the request so the rest of the app sees the real values: `HttpContext.Connection.RemoteIpAddress` gets the client address, `Request.Scheme` gets `https`, and `Request.Host` gets the original host. The values it replaced are kept in `X-Original-For`, `X-Original-Proto` and `X-Original-Host` headers, for debugging.
+
+It is careful by default:
+
+- It does nothing until you choose which headers to process (the default is none).
+- It only accepts headers from **known proxies**, and by default the only known proxy is the loopback address, meaning a proxy on the same machine.
+- It processes only **one** entry from the right of each header (`ForwardLimit` is 1), so a client cannot smuggle extra fake entries in front.
+
+```csharp
+using System.Net;
+using Microsoft.AspNetCore.HttpOverrides;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders =
+        ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+
+    // Trust only the proxy PhotoDrop actually runs behind.
+    options.KnownProxies.Add(IPAddress.Parse("10.0.0.4"));
+    // Or a whole private subnet that only contains trusted proxies:
+    // options.KnownNetworks.Add(new Microsoft.AspNetCore.HttpOverrides.IPNetwork(IPAddress.Parse("10.0.0.0"), 24));
+});
+
+var app = builder.Build();
+
+app.UseForwardedHeaders();     // first, before anything that reads scheme, host or IP
+app.UseHsts();
+app.UseHttpsRedirection();
+
+app.MapGet("/whoami", (HttpContext c) =>
+    $"{c.Request.Scheme}://{c.Request.Host} from {c.Connection.RemoteIpAddress}");
+
+app.Run();
+```
+
+Order matters: `UseForwardedHeaders` must run before HSTS, HTTPS redirection, authentication and anything else that reads the scheme, host or client address. When a request arrives from a proxy that is not in the lists, the middleware ignores the headers and logs a debug message naming the unknown proxy address, which is the first thing to look for when it seems to do nothing. (Newer .NET versions rename `KnownNetworks`; the idea is unchanged.)
+
+There is also a shortcut: setting the environment variable `ASPNETCORE_FORWARDEDHEADERS_ENABLED` to `true` switches the middleware on for `X-Forwarded-For` and `X-Forwarded-Proto` with settings designed for cloud platforms. Microsoft warns that it does not restrict which addresses may send the headers, so it is only appropriate when the network itself guarantees that requests can only arrive through the platform's proxy.
+
+## Sticky sessions, and why stateless servers avoid them
+
+Suppose an app keeps a user's state in the memory of the server instance that handled their sign-in (an in-memory session, from Part 8). With three instances behind a load balancer, the user's next request lands on a different instance, which has never heard of them.
+
+The quick fix is **sticky sessions** (also called **session affinity**): the layer 7 balancer sets a cookie recording which instance served the user, and sends every later request with that cookie to the same instance. App Service does this with a cookie named `ARRAffinity`.
+
+It works, at a cost:
+
+- **Uneven load.** Users cannot be rebalanced; a busy instance stays busy.
+- **Lost state.** When an instance restarts, is redeployed or is removed by scale-in, its users lose their sessions anyway.
+- **Harder scaling.** New instances only receive new users.
+
+The better design is a **stateless** server: keep nothing about the user in one instance's memory. The request itself carries who the user is (a cookie or a token, Parts 8 and 9), and shared state lives in a database or a shared cache. Then any instance can answer any request, instances can be added and removed freely, and affinity can be switched off. App Service's own documentation suggests turning session affinity **off** for stateless apps. The MCP series in this notebook reaches the same conclusion for MCP servers.
+
+Long-lived connections from Part 13 are a partial exception: a WebSocket or event stream is attached to one instance for its whole life, simply because it is one connection. That is a property of the connection, not stored session state, and services like Azure SignalR Service exist to move those connections out of your app.
+
+## The Azure map
+
+Each idea in this part has a named service in Azure. Several are often combined.
+
+| Azure service | What it is, in this part's terms | Layer | Scope |
+| --- | --- | --- | --- |
+| **App Service front ends** | The reverse proxies built into App Service. They terminate TLS (Part 11), balance across your instances, add `X-Forwarded-For` and `X-Forwarded-Proto`, and offer the `ARRAffinity` cookie | 7 | Per app, built in |
+| **Azure Application Gateway** | A regional layer 7 load balancer: path-based routing, TLS termination or re-encryption, cookie affinity, and an optional **WAF** (web application firewall, which inspects requests and blocks common attacks such as SQL injection) | 7 | One region |
+| **Azure Front Door** | A global entry point and CDN: edges around the world, caching, TLS at the edge, routing to the nearest healthy origin across regions, and an optional WAF | 7 | Global |
+| **Azure Load Balancer** | A layer 4 load balancer for any TCP or UDP traffic, mainly in front of virtual machines; passes connections through without reading HTTP | 4 | Regional, or cross-region |
+| **Azure API Management** | An API gateway: keys and token validation, rate limits, transformations, a developer portal | 7 | Regional or multi-region |
+
+A typical PhotoDrop deployment might be: Front Door at the edge (global entry, caching thumbnails, WAF), then API Management (token checks and rate limits), then App Service (its own front ends, then your code). That is three layers of reverse proxies before the first line of C# runs, and every one of them ends a connection and opens another. Each also has its own idle timeout, which is why Part 13's advice about keep-alive messages matters.
+
+## Seeing it for real
+
+### An echo endpoint
+
+The single most useful tool for understanding middle boxes is an endpoint that returns exactly what the app received. Part 15 builds one into a small PhotoDrop API; this is its core:
+
+```csharp
+app.MapGet("/echo", (HttpContext c) => new
+{
+    scheme = c.Request.Scheme,
+    host = c.Request.Host.Value,
+    remoteIp = c.Connection.RemoteIpAddress?.ToString(),
+    headers = c.Request.Headers.ToDictionary(h => h.Key, h => h.Value.ToString())
+});
+```
+
+Called directly on your laptop, it shows `http` or `https`, `localhost`, `::1` or `127.0.0.1`, and only the headers your client sent. Deployed behind App Service, the same call typically shows the scheme as `http`, a remote address belonging to the platform, and a list of extra headers your browser never sent:
+
+```json
+{
+  "scheme": "http",
+  "host": "api.photodrop.example",
+  "remoteIp": "10.0.0.4",
+  "headers": {
+    "Accept": "application/json",
+    "Host": "api.photodrop.example",
+    "X-Forwarded-For": "203.0.113.50:52114",
+    "X-Forwarded-Proto": "https",
+    "X-Original-URL": "/echo",
+    "X-ARR-SSL": "...",
+    "X-AppService-Proto": "https",
+    "Max-Forwards": "10"
+  }
+}
+```
+
+The exact names and values depend on the platform and its version; this example is illustrative. The lesson is in the pattern: the scheme and remote address describe the hop from the front end, and the forwarded headers describe the real request. Some platforms include the client's port in `X-Forwarded-For`, as above.
+
+<Callout label="Watch out">An echo endpoint shows every request header, including cookies and `Authorization` tokens. It is a debugging tool for your own test calls. Never leave one deployed on a real service.</Callout>
+
+### Response headers reveal the middle
+
+Middle boxes also leave marks on the **response**. In Edge DevTools, open **Network**, select a request to a large site, and read **Response Headers**. Common marks, in general terms:
+
+- **`Via`** is the standard header a proxy adds to say it handled the message.
+- **`Age`** says how many seconds a cached response has been sitting in a cache. A non-zero `Age` means you were answered by a cache, not the origin.
+- **`X-Cache`** with values like `HIT` or `MISS` (sometimes `TCP_HIT`, `TCP_MISS`) is a common, non-standard way for CDNs to report whether the edge answered from its cache.
+- **`x-azure-ref`** is a reference ID that Azure Front Door adds to each response. It identifies that request in Front Door's logs, so it is the value to quote when asking for help with a request that passed through Front Door.
+- **`Server`** sometimes names the proxy rather than your app.
+
+The same headers appear in `curl.exe -sI https://...` output. Reading them is often the fastest way to learn which middle boxes a site has, without any access to its configuration.
+
+## Further reading
+
+- [Configure ASP.NET Core to work with proxy servers and load balancers](https://learn.microsoft.com/en-us/aspnet/core/host-and-deploy/proxy-load-balancer), Microsoft Learn: the Forwarded Headers middleware in depth.
+- [Forwarded](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Forwarded), MDN Web Docs.
+- [Load balancing options](https://learn.microsoft.com/en-us/azure/architecture/guide/technology-choices/load-balancing-overview), Azure Architecture Center: Front Door, Application Gateway, Load Balancer, Traffic Manager and API Management compared.
+- [Azure Front Door overview](https://learn.microsoft.com/en-us/azure/frontdoor/front-door-overview), Microsoft Learn.
+
+## Common questions
+
+**Why does an app redirect forever after being deployed behind a proxy?**
+The proxy terminates HTTPS and forwards plain HTTP. Your app sees `http`, `UseHttpsRedirection` redirects the browser to `https`, the browser comes back through the proxy, the app sees `http` again, and so on until the browser gives up with "too many redirects". The fix is the Forwarded Headers middleware, configured to trust that proxy and placed before the redirection middleware, so the app sees the original `https`.
+
+**Why do all the log entries show the same IP address?**
+They show the address of the last middle box, because that is the connection your app actually has. The real client address is in `X-Forwarded-For`. Once the Forwarded Headers middleware is configured with the right known proxies, `RemoteIpAddress` holds the client address and logs become meaningful.
+
+**Can X-Forwarded-For simply be trusted from anyone?**
+No. It is an ordinary header that any client can set. If the app is reachable without going through the proxy, or if the app trusts the leftmost entry in a list that clients can prefix, an attacker can pick their own apparent address. Trust only proxies you know, process only the entries they added, and prefer network rules that make the proxy the only way in.
+
+**What is the difference between a load balancer and a reverse proxy?**
+A load balancer's defining job is spreading traffic across several servers. A reverse proxy's defining feature is standing in for servers. A layer 7 load balancer is a reverse proxy whose main job is balancing; a layer 4 load balancer is not a proxy in the HTTP sense, because it never reads HTTP. Products overlap heavily, so the names describe roles more than boxes.
+
+**Are Front Door and Application Gateway and API Management all needed?**
+Not by default. Each solves a specific need: Front Door for global users, multiple regions or edge caching; Application Gateway for regional layer 7 routing and WAF in front of private resources; API Management for API policies such as keys, quotas and token checks. A single App Service app already has front ends with TLS and balancing built in. Add layers when a need appears, because each adds cost, configuration and another timeout.
+
+**If the proxy decrypts traffic, is HTTPS pointless?**
+No. HTTPS protects the journey across networks you do not control: the coffee shop, the internet providers, the routers in between. Termination happens at a box you chose and operate, usually followed by a private network or a second TLS connection. What changes is where your trust boundary sits, which is why terminating boxes need careful access control and logging.
+
+**Why does session affinity exist if stateless servers are better?**
+Because many existing apps keep state in memory, and moving that state to a shared store takes work. Affinity lets such apps run on several instances today. For new code, designing the server to be stateless is simpler in the long run and makes scaling and deployments painless.
+
+**What does "terminating load balancer" mean in Azure documentation?**
+It is the opposite of pass-through: the client's connection ends at the load balancer, and the load balancer opens a separate connection to the server, exactly the two-connections picture from the start of this part. Application Gateway and Front Door are terminating; Azure Load Balancer is pass-through.

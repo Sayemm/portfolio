@@ -1,0 +1,310 @@
+---
+title: "Long-running responses: streaming, server-sent events and WebSockets"
+date: 2026-12-05
+status: written
+minutes: 16
+order: 13
+lead: "HTTP was built for one question and one answer. Many apps need something else: progress updates, live notifications, an AI reply that appears word by word. This part covers the ways to get updates over time, from polling and long polling to streamed responses, server-sent events and WebSockets, shows each on the wire, explains the timeouts that cut long connections, and ends with how to choose."
+---
+
+Everything so far follows one rhythm: the client sends a request, the server works out the answer, the server sends the whole response, done. Part 1 called this request and response, and Part 8 showed that the server then forgets the client entirely.
+
+That rhythm breaks down when the answer is not ready in one go:
+
+- A PhotoDrop user uploads a 300-photo album, and the server spends a minute generating thumbnails. The web app wants to show a progress bar.
+- A friend adds photos to a shared album, and the user's open page should show them without a reload.
+- PhotoDrop adds an AI assistant that describes photos. Its answer takes ten seconds to generate, and users expect to see the words appear as they are produced, not a blank box for ten seconds.
+
+In all three, the **server** has new information at moments the client cannot predict. Plain HTTP has no way for a server to speak first: a response only exists as the answer to a request. This part looks at the techniques, from the simplest to the most capable, that make updates over time work anyway.
+
+## Polling
+
+The simplest answer is to ask repeatedly. Every two seconds, the web app sends:
+
+```text
+GET /uploads/8812/progress HTTP/1.1
+Host: api.photodrop.example
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"percent":40}
+```
+
+This is **polling**. It works with any server, any proxy and any client, and each request is an ordinary, stateless request that any copy of the server can answer.
+
+Its costs grow with the number of users. Most polls return "nothing new", yet each one pays for headers, authentication and a server round trip. And updates arrive late by up to one polling interval: poll every ten seconds and a notification can be ten seconds old. Shortening the interval makes it fresher and more expensive at the same time. For a progress bar seen by a few users, polling is often the right, boring choice.
+
+## Long polling
+
+**Long polling** keeps the request but changes when the server answers. The client asks "anything new since event 41?" and the server **does not answer until there is something** (or until a time limit, say 30 seconds, passes):
+
+```text
+client                                   server
+  | GET /albums/7/changes?after=41 ------->|
+  |                                        |  waits... nothing yet
+  |                                        |  waits... a friend adds a photo
+  |<------------- 200 {"id":42,"photo":..} |
+  | GET /albums/7/changes?after=42 ------->|  (immediately asks again)
+  |                                        |  waits... 30 seconds, nothing
+  |<------------------------ 204 No Content |
+  | GET /albums/7/changes?after=42 ------->|
+```
+
+Updates now arrive almost immediately, and empty answers are rare. The price is that the server holds one open request per waiting client, and every update still costs a full request and response. Long polling was the standard trick for chat and notifications before the techniques below existed, and it remains a fallback when nothing better gets through.
+
+## Streaming a response
+
+The next step is to stop thinking of a response as a single block. Part 2 explained that a receiver needs to know where a response ends: either a `Content-Length` header, or **chunked transfer encoding**, where the body is sent as a series of chunks, each preceded by its size, and a zero-size chunk marks the end.
+
+Chunked encoding means a server can start sending a response **before it knows how long it will be**, and keep sending pieces as they are ready:
+
+```text
+HTTP/1.1 200 OK
+Content-Type: text/plain
+Transfer-Encoding: chunked
+
+10
+processing 1/300
+
+10
+processing 2/300
+
+...
+0
+
+```
+
+Each chunk starts with its length in hexadecimal (`10` is 16 bytes), then the bytes, then a line break. HTTP/2 and HTTP/3 do not use chunked encoding at all; they simply send more `DATA` frames on the stream (Part 12), with a flag on the last one. The idea is the same: one response, delivered over time.
+
+A streamed response is still one request and one response, so it passes through anything that handles ordinary HTTP. What it lacks is **structure**: the client receives a stream of bytes and must decide for itself where one update ends and the next begins. Server-sent events add that structure.
+
+## Server-sent events
+
+**Server-sent events (SSE)** is a small standard, part of the HTML specification, that defines a text format for a streamed response and a browser API for reading it. The response has the content type `text/event-stream` and stays open; the server writes events into it whenever it has them.
+
+### The format, raw
+
+An event stream is UTF-8 text made of **fields**, one per line, written as `name: value`. A **blank line** ends an event. That is nearly the whole format:
+
+```text
+HTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-cache
+
+: connected, progress for upload 8812
+
+event: progress
+id: 1
+data: {"percent":20}
+
+event: progress
+id: 2
+data: {"percent":40}
+
+retry: 5000
+event: done
+id: 3
+data: {"thumbnails":300}
+
+```
+
+The fields mean:
+
+| Field | Meaning |
+| --- | --- |
+| `data:` | The payload. Several `data:` lines in a row are joined with line breaks into one value |
+| `event:` | The event's type. Without it, the event is a plain "message" |
+| `id:` | An identifier the browser remembers as the "last event ID" |
+| `retry:` | How many milliseconds the browser should wait before reconnecting |
+| a line starting with `:` | A comment, ignored by the client; useful as a keep-alive |
+
+### Reconnecting
+
+The browser API for SSE is `EventSource`. Its most useful feature is automatic reconnection: if the connection drops, the browser waits (the `retry` value, or its own default) and reconnects by itself. On that reconnect it sends the last `id:` it received in a request header:
+
+```text
+GET /uploads/8812/progress HTTP/1.1
+Host: api.photodrop.example
+Accept: text/event-stream
+Last-Event-ID: 2
+```
+
+A server that keeps recent events can resume from event 3 and nothing is lost. In JavaScript, using it is short:
+
+```javascript
+const source = new EventSource("https://api.photodrop.example/uploads/8812/progress");
+source.addEventListener("progress", e => console.log(JSON.parse(e.data).percent));
+source.addEventListener("done", () => source.close());
+```
+
+### One-way, and why that is often enough
+
+SSE is **one-way**: server to client. The client cannot send messages up the same stream; if it needs to say something, it makes an ordinary request. That sounds like a limit, but most "live" features are exactly this shape: progress, notifications, feeds, and generated text.
+
+That is why **AI chat interfaces** commonly stream their replies with SSE: the user's question goes up as one ordinary POST, and the answer comes back as a stream of events, each carrying the next few words. It is also why the **Model Context Protocol's Streamable HTTP** transport uses it: every client message is an ordinary POST, and when the server has several messages for one request (progress notifications followed by the final result, for example), it can answer that POST with a `text/event-stream` response instead of a single JSON body. SSE fits well because it is plain HTTP: it passes through proxies, works with ordinary authentication headers (Part 9), and needs no special server support beyond not buffering the response.
+
+A practical note: under HTTP/1.1, each open event stream occupies one of the browser's roughly six connections to that host (Part 12), across all tabs, so a few open tabs can starve the rest of the site. Under HTTP/2, a stream is one of many on a shared connection, and the problem disappears.
+
+## WebSockets
+
+Some features need messages in **both** directions at any moment: a chat room, a collaborative editor, a multiplayer game. For those there is **WebSocket** (RFC 6455): a separate protocol that starts life as an HTTP request and then takes over the connection.
+
+### The Upgrade handshake, raw
+
+The client sends an ordinary HTTP/1.1 GET with headers asking to switch protocols:
+
+```text
+GET /albums/7/live HTTP/1.1
+Host: api.photodrop.example
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+Sec-WebSocket-Version: 13
+Origin: https://photodrop.example
+```
+
+A server that agrees answers with status **101 Switching Protocols**:
+
+```text
+HTTP/1.1 101 Switching Protocols
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+```
+
+`Sec-WebSocket-Key` is a random value from the client. The server proves it really understands WebSockets (and is not an ordinary HTTP server or cache replaying an old response) by combining that key with a fixed value from the standard, hashing it with SHA-1 and Base64-encoding the result into `Sec-WebSocket-Accept`. Hashing and Base64 are covered in the Cryptography series; here it is only a proof of understanding, not security.
+
+After the 101, **HTTP is over on this connection**. The same TCP connection (inside TLS, for `wss://` URLs) now carries WebSocket **frames**. Each frame has a small binary header saying whether it is the last piece of a message, its type (text, binary, close, **ping** or **pong**) and its length. Either side can send a frame at any time. Frames from the browser are masked with a random key, a measure that stops confused proxies from treating WebSocket bytes as HTTP. Note the `Origin` header in the request: browsers always send it, and because the same-origin rules from Part 10 do not apply to WebSockets the way they apply to `fetch`, the server must check it itself.
+
+### Microsoft's options
+
+Writing raw WebSocket code means handling reconnection, message formats, and fan-out to many clients yourself. In the Microsoft world, three options sit on top:
+
+- **ASP.NET Core SignalR**, a library for real-time messaging. Clients and server call methods on each other through a **hub**. SignalR picks the best transport the client and network support, preferring WebSockets, then falling back to server-sent events, then to long polling, so everything in this part shows up inside it.
+- **Azure SignalR Service**, a managed service that holds the client connections for a SignalR app. Your servers no longer keep thousands of open connections themselves, and messages reach clients connected to any server.
+- **Azure Web PubSub**, a managed service for plain WebSocket clients and publish-subscribe messaging, without requiring the SignalR library on the client.
+
+## Timeouts and keeping connections alive
+
+A long-lived response is only as long-lived as the most impatient machine on its path. Part 14 describes those machines in detail (proxies, load balancers, gateways); what matters here is that almost every one of them has an **idle timeout**: if no bytes move on a connection for a while, it closes it to free resources.
+
+Azure App Service is a clear example. Microsoft documents that when an app does not return a response within about four minutes, the platform returns a timeout to the client: **230 seconds for Windows apps and 240 seconds for Linux apps**, which comes from the four-minute idle timeout of Azure's load balancer. This is not a setting you can raise. Corporate proxies, mobile networks and home routers have their own, often shorter, limits.
+
+Two habits follow:
+
+- **Keep long connections busy.** An event stream that may be quiet for minutes should send a comment line (`: ping`) every 15 to 30 seconds. WebSockets have ping and pong frames for the same purpose, and SignalR sends keep-alive messages for you. Bytes on the wire reset idle timers along the path.
+- **Do not hold a request open for slow work.** If generating thumbnails takes ten minutes, a single request waiting for the answer will be cut. The standard pattern is to accept the work quickly (`202 Accepted` with a URL to check, from Part 5), run it in the background, and report progress by polling, SSE or a notification. Microsoft's own advice for long processing in App Service is background processing, for example with WebJobs.
+
+<Callout label="Watch out">Buffering defeats streaming. If any component collects the whole response before sending it on, the client receives nothing until the end, and every update arrives at once. In ASP.NET Core, response compression middleware can buffer; some reverse proxies buffer by default. The symptom is unmistakable: events that should appear one per second all appear together after the request finishes.</Callout>
+
+## Choosing between them
+
+| Need | Good fit | Why |
+| --- | --- | --- |
+| Occasional status checks, few users | Polling | Simplest; works everywhere; stateless |
+| Infrequent updates where SSE or WebSockets are blocked | Long polling | Near real time over plain request and response |
+| A large result produced gradually, such as an export | Streamed response | One request, bytes as they are ready |
+| Server-to-client updates: progress, notifications, AI text | Server-sent events | Plain HTTP, built-in reconnect, simple format |
+| Frequent messages in both directions: chat, collaboration, games | WebSockets, usually through SignalR | Two-way, low overhead per message |
+| Work that takes minutes or more | 202 Accepted, background job, then any of the above for progress | No request has to survive a timeout |
+
+A useful default: start with the simplest option that meets the need, and remember that every option above polling holds a connection open, which affects how the server scales (Part 14 returns to this).
+
+## Seeing it for real
+
+### A tiny SSE endpoint in ASP.NET Core
+
+This minimal API streams upload progress as server-sent events. It targets .NET 8. Create it with `dotnet new web -n ProgressDemo` and replace `Program.cs`:
+
+```csharp
+var builder = WebApplication.CreateBuilder(args);
+var app = builder.Build();
+
+app.MapGet("/uploads/{id}/progress", async (string id, HttpContext context) =>
+{
+    var ct = context.RequestAborted;              // cancelled if the client disconnects
+    context.Response.ContentType = "text/event-stream";
+    context.Response.Headers.CacheControl = "no-cache";
+
+    await context.Response.WriteAsync($": progress for upload {id}\n\n", ct);
+
+    for (var percent = 20; percent <= 100; percent += 20)
+    {
+        await Task.Delay(1000, ct);               // pretend to make thumbnails
+        await context.Response.WriteAsync("event: progress\n", ct);
+        await context.Response.WriteAsync($"id: {percent / 20}\n", ct);
+        await context.Response.WriteAsync($"data: {{\"percent\":{percent}}}\n\n", ct);
+        await context.Response.Body.FlushAsync(ct);   // send it now, do not wait
+    }
+
+    await context.Response.WriteAsync("event: done\ndata: {}\n\n", ct);
+});
+
+app.Run();
+```
+
+The important lines are the content type, which tells the client this is an event stream, and `FlushAsync`, which pushes each event onto the network immediately. In the interpolated string, `{{` and `}}` produce literal braces in the JSON. If the client disconnects, `RequestAborted` is cancelled, the `await` throws, and the loop stops instead of writing to nobody.
+
+Run it with `dotnet run` and note the `http://localhost:` address it prints (the port comes from `Properties/launchSettings.json`).
+
+### curl.exe -N: watching events arrive
+
+`-N` tells curl not to buffer its output, so each event prints the moment it arrives (use your own port in place of 5080):
+
+```powershell
+curl.exe -N http://localhost:5080/uploads/8812/progress
+```
+
+```text
+: progress for upload 8812
+
+event: progress
+id: 1
+data: {"percent":20}
+
+event: progress
+id: 2
+data: {"percent":40}
+...
+event: done
+data: {}
+```
+
+The lines appear one second apart. Run it again with `-v` and look at the response headers: `Content-Type: text/event-stream` and `Transfer-Encoding: chunked`, because Kestrel did not know the length in advance. Remove the `FlushAsync` line, run again, and watch the delay change.
+
+### Edge DevTools: EventStream and WebSocket messages
+
+Open the app's address in Edge, press F12, open **Console**, and paste the three-line `EventSource` snippet from earlier, with your local URL in place of the PhotoDrop one. Then in **Network**, select the `progress` request. Edge shows an **EventStream** tab listing each event with its id, type, data and time, which makes it easy to check that events arrive spread out, not in one lump.
+
+For WebSockets, any page that uses them (many live chat widgets and collaborative tools do) shows the connection in **Network** with type `websocket` and status `101`. Select it and open the **Messages** tab: each frame is listed with its direction (an up or down arrow), content, length and time, including the ping and pong keep-alives. The **Headers** tab shows the Upgrade handshake from this part, header for header.
+
+## Further reading
+
+- [Using server-sent events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events), MDN Web Docs: the event stream format and `EventSource`.
+- [Writing WebSocket servers](https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API/Writing_WebSocket_servers), MDN Web Docs: the handshake and frames.
+- [Overview of ASP.NET Core SignalR](https://learn.microsoft.com/en-us/aspnet/core/signalr/introduction), Microsoft Learn.
+- [Web request times out in Azure App Service](https://learn.microsoft.com/en-us/troubleshoot/azure/app-service/web-request-times-out-app-service), Microsoft Learn.
+
+## Common questions
+
+**Is server-sent events the same as a streamed response?**
+An event stream is a streamed response with an agreed format. Any streamed response delivers bytes over time; SSE adds the `text/event-stream` content type, the field-and-blank-line structure, event ids, and a browser API that parses events and reconnects for you. You can stream without SSE, but then the client must invent its own way to split the stream into messages.
+
+**Why not always use WebSockets, since they can do everything?**
+Because they cost more. A WebSocket leaves HTTP behind after the handshake, so ordinary HTTP machinery does not apply: caching, standard status codes, many logging and security tools, and some proxies that do not support the upgrade. Each connection is also a long-lived resource on the server. When updates only flow from server to client, SSE gives the same result with plain HTTP.
+
+**Can SSE send authentication headers?**
+From code such as `fetch` or a server-side client, yes: an event stream is an ordinary GET, and any header can be sent. The browser's built-in `EventSource` cannot set custom headers, so browser apps either rely on cookies (Part 8), which `EventSource` can send, or read the stream with `fetch` and parse the events themselves, which is what many AI chat front ends do.
+
+**What happens to an SSE stream when the server is redeployed?**
+The connection drops, and `EventSource` reconnects after the retry delay, sending `Last-Event-ID`. If the new server can replay events after that id, the user sees nothing but a short pause. If it cannot, events in the gap are lost, which is why important state should also be fetchable with an ordinary request.
+
+**Does a long-lived connection stop an app from scaling out?**
+It changes how scaling works. A client with an open stream stays attached to one server instance for the life of the connection, so instances cannot be removed without dropping it, and a message for that client must reach that particular instance. This is the problem Azure SignalR Service and Azure Web PubSub solve by holding the connections for you. Part 14 discusses the related idea of sticky sessions.
+
+**Why does a stream work locally but arrive all at once in production?**
+Something in the path is buffering: response compression, a reverse proxy, or a gateway that collects whole responses before passing them on. Check each layer for a buffering setting, and send a `Cache-Control: no-cache` header, which some proxies respect. Testing with `curl.exe -N` against each hop narrows down which layer is responsible.
+
+**Is the 230-second limit in App Service a problem for SSE?**
+Only for silent streams. The limit concerns a request with no response; a stream that has started its response and keeps sending events or keep-alive comments is moving bytes, so idle timers along the path are reset. A stream that goes quiet for minutes risks being cut by App Service or by any other middle box, so send a comment line every few tens of seconds.

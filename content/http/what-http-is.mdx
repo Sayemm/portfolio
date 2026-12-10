@@ -1,0 +1,304 @@
+---
+title: "What HTTP is, and why the web runs on it"
+date: 2026-12-05
+status: written
+minutes: 18
+order: 1
+lead: "HTTP is the agreement that lets any client ask any server for something and understand the answer. This part explains the problem it solves, clients and servers, how a request and a response travel over a TCP connection, why HTTP/1.1 is plain text you can type by hand, what stateless means, and then sends a real request by hand and reads every line of the reply."
+---
+
+The Networking series ends with a working connection: two programs on two machines, joined by a TCP connection that delivers bytes reliably and in order. That is a remarkable thing, and also a useless one on its own. TCP moves bytes. It says nothing about what the bytes **mean**.
+
+Suppose the PhotoDrop web app in your browser has a TCP connection open to PhotoDrop's server. The browser wants the list of albums. What bytes should it send? How does the server know where the question ends? How does the server say "here they are", or "you are not signed in", or "that album does not exist"? How does the browser know whether the answer is a web page, a JSON document or a photo?
+
+If every program invented its own answers, a browser would need custom code for every website in the world. HTTP is the shared answer. It is a **protocol**: a set of rules that both sides agree to follow, so that any client can talk to any server it has never seen before.
+
+## The problem HTTP solves
+
+Before the web, the internet already had protocols for specific jobs: one for email, one for copying files, one for logging in to a remote machine. Each had its own commands and its own replies. In 1989 and 1990, Tim Berners-Lee at CERN wanted something simpler: a way to fetch a **document** by name and follow links from one document to another, across any number of servers.
+
+That needed three things:
+
+1. **A way to name a document anywhere on the internet.** That became the **URL**, such as `https://photodrop.example/albums/42`.
+2. **A format for documents that can link to each other.** That became **HTML**.
+3. **A tiny conversation for fetching a named document.** That became **HTTP**, the Hypertext Transfer Protocol.
+
+The conversation was designed to be as small as possible: the client says what it wants, the server answers, done. That small design turned out to fit far more than documents. Today the same conversation fetches images, video, JavaScript, JSON for APIs, and the messages an AI assistant sends to an MCP server. The "hypertext" in the name is mostly history.
+
+## Clients and servers
+
+HTTP has two roles.
+
+- A **client** is the program that starts the conversation by sending a request. A browser is a client. So is the PhotoDrop phone app, `curl.exe`, a PowerShell script, and an `HttpClient` inside a C# program.
+- A **server** is the program that waits for requests and answers them. PhotoDrop's API is a server. So is every website.
+
+The roles are about **who asks**, not about the hardware. A "server" is a program, not a big machine in a rack. A web API running on your laptop with `dotnet run` is a server. And one program can play both roles: when the PhotoDrop API calls a storage service to save a photo, the API is the client of that second conversation.
+
+HTTP calls a client that acts on behalf of a person a **user agent**. A browser is the classic user agent. The term appears in a header covered in Part 6.
+
+<Diagram title="One HTTP exchange">
+  <DiagramRow>
+    <DiagramNode title="Client" sub="browser, app, curl.exe" items="opens the connection, sends the request" />
+    <DiagramArrow label="request" />
+    <DiagramNode title="Server" sub="api.photodrop.example" items="waits, reads, answers" />
+  </DiagramRow>
+  <DiagramRow>
+    <DiagramNode title="Client" sub="reads the answer" items="status, headers, body" />
+    <DiagramArrow label="response" />
+    <DiagramNode title="Server" sub="sends back" items="one response per request" />
+  </DiagramRow>
+</Diagram>
+
+## Request and response
+
+Every HTTP exchange has the same shape: **one request, one response**.
+
+- The **request** says what the client wants: an action (such as "get" or "create"), which thing it wants it done to, and any extra details.
+- The **response** says what happened: a numeric status (such as 200 for success or 404 for "not found"), extra details about the answer, and usually the content itself.
+
+The server never speaks first. It never sends a response nobody asked for. This one rule explains a lot of later design: why a browser has to keep asking to see new messages, and why Part 13 needs special techniques for servers that want to push updates.
+
+The pieces of a message (the start line, headers and body) are taken apart in Part 2. For now the key idea is that a request is a small, self-contained message, and so is a response.
+
+## Riding on a TCP connection
+
+HTTP does not move bytes across the network itself. It hands that job to **TCP**, which the Networking series built up:
+
+- [Part 16](/notes/networking/opening-a-tcp-connection) showed how a client opens a TCP connection with the three-way handshake.
+- [Part 17](/notes/networking/how-tcp-keeps-data-in-order) showed how TCP numbers bytes, acknowledges them and resends lost ones, so the receiver gets exactly what was sent, in order.
+- [Part 18](/notes/networking/ports-and-sockets-on-your-machine) showed how a port number picks out one program on a machine.
+
+So an HTTP exchange looks like this from the bottom up:
+
+1. The client finds the server's IP address (DNS, Networking Part 21).
+2. The client opens a TCP connection to that address, on **port 80** for plain HTTP or **port 443** for HTTPS. These are the well-known ports for HTTP; a server can listen on any port, but these are the defaults everybody expects.
+3. For HTTPS, the two sides set up encryption on top of the connection (TLS, covered from the outside in Part 11).
+4. The client writes its request into the connection as bytes.
+5. The server reads the request, does the work, and writes its response back into the same connection.
+6. The connection is either closed or kept open for the next request (Part 12 covers keep-alive).
+
+In networking terms, HTTP is an **application-layer** protocol. TCP is its transport. HTTP trusts TCP to deliver bytes, and concentrates on what the bytes mean.
+
+```text
+   Client                                         Server
+     |  ---- TCP handshake (SYN, SYN-ACK, ACK) ---->|
+     |  ---- TLS setup (only for HTTPS) ----------->|
+     |                                              |
+     |  ---- HTTP request bytes ------------------->|
+     |  <--- HTTP response bytes -------------------|
+     |                                              |
+     |  ---- close, or reuse for the next request --|
+```
+
+<Callout label="Watch out">HTTP/3, the newest version, does not use TCP. It runs over a protocol called QUIC, which runs over UDP. The meaning of requests and responses is the same; only the transport underneath changes. Part 12 explains why. Until then, "HTTP over TCP" is the right picture.</Callout>
+
+## HTTP/1.1 is text
+
+Here is the most useful fact for a beginner: in HTTP/1.1, the version still used by every server and most tools, **a request is plain text**. Readable words, one per line, ending with an empty line. A complete request for the PhotoDrop album list could be:
+
+```text
+GET /albums HTTP/1.1
+Host: api.photodrop.example
+Accept: application/json
+
+```
+
+Three lines and an empty line. Read aloud: "Get me `/albums`, I am speaking HTTP version 1.1, I mean the site called `api.photodrop.example`, and I would like JSON back." The empty line at the end says "that is the whole request".
+
+And a response could be:
+
+```text
+HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: 57
+
+[{"id":42,"name":"Holiday 2026"},{"id":43,"name":"Cats"}]
+```
+
+"Version 1.1, status 200, everything is OK. What follows is JSON, and it is 57 bytes long." Then an empty line, then the JSON itself.
+
+Because it is text, you can type a request by hand into a raw TCP connection and get a real answer back. That is done later in this part. Each line ends with two invisible characters, a **carriage return** and a **line feed** (written `\r\n` in most programming languages, CRLF for short). That is a convention from old teletype machines that HTTP inherited.
+
+HTTP/2 and HTTP/3 send the **same messages** in a compact binary form instead of text, for speed. Tools such as Edge DevTools and `curl.exe` translate them back into the familiar text shape when they show them, so learning the text form teaches you all three.
+
+## Stateless: each request stands alone
+
+HTTP is **stateless**. The server is not required to remember anything about a client between one request and the next. Each request must carry everything needed to answer it.
+
+A takeaway counter is a good picture. Each order slip says everything: what you want and how you want it. Any cashier can handle any slip, and nobody needs to remember you from five minutes ago. A sit-down restaurant with a waiter who learns your name and allergies once, and relies on that memory for the rest of the meal, is the opposite: stateful.
+
+Statelessness is a deliberate choice, and a good one:
+
+- **Any server can answer any request.** A busy service runs many identical copies behind a load balancer (Part 14). If no copy has to remember you, the load balancer can send each request to whichever copy is free.
+- **Failures are cheap.** If one copy crashes, nothing is lost that the next request does not already carry.
+- **Requests can be retried, cached and inspected** one at a time, because each one makes sense on its own.
+
+This raises an obvious question. If the server forgets you after every request, how does PhotoDrop know you are signed in when you click from your albums to a single photo? The answer is that the client sends something on **every** request that identifies it: a cookie (Part 8) or a token (Part 9). The protocol stays stateless; the client carries the state.
+
+<NoteToSelf>"Stateless" describes the protocol, not the application. PhotoDrop obviously stores albums and photos in a database. What HTTP does not require is that the server remember **the conversation**: each request is understood without knowing what came before it on that connection.</NoteToSelf>
+
+## Resources and URLs, in one paragraph
+
+HTTP calls the things a client asks about **resources**. A resource is anything with a name: an album, a photo, the list of all albums, a user's profile, the result of a search. The name is a **URL** (Uniform Resource Locator), such as `https://api.photodrop.example/albums/42`. A URL says which protocol to use (`https`), which server to talk to (`api.photodrop.example`), and which resource on that server is meant (`/albums/42`). A resource is not necessarily a file: `/albums/42` might be built from a database row on every request. Part 3 takes URLs apart piece by piece.
+
+## A short history, only as far as it helps
+
+You will meet version numbers in output from every tool, so it helps to know what they are:
+
+| Version | Year | What it added |
+| --- | --- | --- |
+| HTTP/0.9 | about 1991 | One line: `GET /page`. No headers, no status codes, HTML only. |
+| HTTP/1.0 | 1996 | Headers, status codes, content types other than HTML. A new TCP connection per request. |
+| HTTP/1.1 | 1997, revised since | The `Host` header (many sites on one IP address), connections kept open for several requests, chunked responses. Still everywhere. |
+| HTTP/2 | 2015 | The same messages in binary frames, many requests at once over one connection. |
+| HTTP/3 | 2022 | The HTTP/2 ideas carried over QUIC on UDP instead of TCP. |
+
+Today the meaning of HTTP (methods, status codes, headers) is written down once, in **RFC 9110**, "HTTP Semantics". Each version has its own short document saying how those same messages are put on the wire: RFC 9112 for HTTP/1.1, RFC 9113 for HTTP/2, RFC 9114 for HTTP/3. An **RFC** ("Request for Comments") is the name for a numbered standards document published by the IETF, the body that maintains internet protocols. Part 12 compares the versions properly.
+
+## Hands-on: see it for real
+
+Three steps: check that the server is reachable, watch a real exchange with `curl.exe`, and finally type a request by hand.
+
+### Step 1: is the server reachable at all?
+
+Before any HTTP can happen, a TCP connection must open. PowerShell's `Test-NetConnection` cmdlet tries exactly that: it resolves the name, opens a TCP connection to a port, and reports whether it worked. It sends no HTTP at all.
+
+```powershell
+Test-NetConnection example.com -Port 443
+```
+
+```text
+ComputerName     : example.com
+RemoteAddress    : 203.0.113.10
+RemotePort       : 443
+InterfaceAlias   : Wi-Fi
+SourceAddress    : 192.168.1.20
+TcpTestSucceeded : True
+```
+
+`TcpTestSucceeded : True` means a server is listening on port 443 and the TCP handshake from Networking Part 16 completed. (Your output shows a real public address; documentation addresses are used here.) If this says `False`, no amount of HTTP debugging will help: the problem is DNS, a firewall or the server being down. This is the first check worth making whenever "the API does not respond".
+
+<Callout label="Watch out">`Test-NetConnection` may also print a warning that ping failed. Many servers ignore ping, so that warning is usually irrelevant. The line that matters for HTTP is `TcpTestSucceeded`.</Callout>
+
+### Step 2: watch a real exchange with curl.exe
+
+**curl** is a command-line HTTP client used by developers on every operating system. Windows 10 and 11 include it as `curl.exe`. Always type the `.exe`: in Windows PowerShell 5.1, plain `curl` is an alias for `Invoke-WebRequest`, a different command with different options.
+
+The `-v` option ("verbose") makes curl print everything it does. Add `-o NUL` to throw away the HTML body so the conversation itself is easier to read:
+
+```powershell
+curl.exe -v https://example.com -o NUL
+```
+
+```text
+* Host example.com:443 was resolved.
+* IPv4: 203.0.113.10
+*   Trying 203.0.113.10:443...
+* ALPN: curl offers http/1.1
+* ALPN: server accepted http/1.1
+* Established connection to example.com (203.0.113.10 port 443) from 192.168.1.20 port 61752
+* using HTTP/1.x
+> GET / HTTP/1.1
+> Host: example.com
+> User-Agent: curl/8.19.0
+> Accept: */*
+>
+* Request completely sent off
+< HTTP/1.1 200 OK
+< Date: Sun, 06 Dec 2026 01:42:51 GMT
+< Content-Type: text/html; charset=utf-8
+< Transfer-Encoding: chunked
+< Connection: keep-alive
+< Last-Modified: Tue, 01 Dec 2026 17:44:20 GMT
+< Age: 5090
+<
+* Connection #0 to host example.com:443 left intact
+```
+
+curl marks each line with a prefix, and the prefixes are the whole lesson:
+
+- **Lines starting with `*`** are curl's own notes about what it is doing below HTTP: resolving the name, trying an address on port 443, setting up TLS and agreeing on a version (the `ALPN` lines), and finally "Established connection". That is the TCP and TLS part of the drawing earlier.
+- **Lines starting with `>`** are the request, exactly as curl sent it. `GET / HTTP/1.1`: get the resource `/` (the home page) using HTTP/1.1. Then three headers. Then an empty `>` line: the end of the request. Four lines of text was the whole question.
+- **Lines starting with `<`** are the response as it came back. `HTTP/1.1 200 OK` is the status line. Then headers describing the answer: when it was produced, that it is HTML in UTF-8, that it is sent in chunks (Part 2 explains why), and that the connection is kept open. An empty `<` line ends the headers; the body (the HTML) followed, but `-o NUL` discarded it.
+- **"left intact"** means curl kept the TCP connection open, ready for another request, before exiting.
+
+Notice what curl did **not** show: the bytes of the TLS encryption. curl shows the HTTP messages before encryption and after decryption. Wireshark, in Part 15, shows the encrypted bytes on the wire.
+
+### Step 3: type a request by hand
+
+To prove there is no magic, you can open a raw TCP connection and write the request text yourself. This uses plain HTTP on port 80, because HTTPS would need TLS first. example.com still answers on port 80.
+
+PowerShell can use .NET's `TcpClient` class, which opens a TCP connection and gives you a stream to write bytes into and read bytes from:
+
+```powershell
+$client = [System.Net.Sockets.TcpClient]::new("example.com", 80)
+$stream = $client.GetStream()
+
+$request = "GET / HTTP/1.1`r`nHost: example.com`r`nConnection: close`r`n`r`n"
+$bytes = [System.Text.Encoding]::ASCII.GetBytes($request)
+$stream.Write($bytes, 0, $bytes.Length)
+
+$reader = [System.IO.StreamReader]::new($stream)
+$reader.ReadToEnd()
+$client.Close()
+```
+
+Line by line:
+
+- `TcpClient::new("example.com", 80)` resolves the name and performs the TCP handshake to port 80. No HTTP yet.
+- `$request` is the request text. In PowerShell, `` `r`n `` inside double quotes is a carriage return and line feed, the CRLF every HTTP/1.1 line must end with. The final `` `r`n`r`n `` is the end of the last header line plus the empty line that ends the request.
+- `Connection: close` asks the server to close the connection after answering, so that `ReadToEnd()` knows when to stop reading.
+- `GetBytes` turns the text into bytes, and `Write` pushes them into the TCP connection. That is literally all a browser does, give or take some headers.
+
+The reply, shortened:
+
+```text
+HTTP/1.1 200 OK
+Date: Sun, 06 Dec 2026 01:43:58 GMT
+Content-Type: text/html; charset=utf-8
+Transfer-Encoding: chunked
+Connection: close
+Last-Modified: Tue, 01 Dec 2026 17:44:20 GMT
+
+241
+<!doctype html><html lang=en><head><meta charset=utf-8>...
+```
+
+That is the same response curl showed, but now raw: the status line, headers, an empty line, and then the body. The odd `241` before the HTML is a chunk size written in hexadecimal (0x241 is 577 bytes). Part 2 explains chunked framing.
+
+Try breaking it on purpose: remove the `Host` line and send again. HTTP/1.1 requires `Host`, so the server answers `400 Bad Request`. Or ask for `/nothing-here` and read the `404 Not Found` that comes back. Each experiment is just editing a line of text.
+
+<Callout label="Watch out">example.com is reserved for documentation and asks not to be used for testing or monitoring. A handful of manual requests while learning is fine; don't point scripts or loops at it.</Callout>
+
+## Further reading
+
+- [Overview of HTTP (MDN)](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Overview): clients, servers, statelessness and the protocol's design in one page.
+- [HTTP messages (MDN)](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Messages): a first look at the request and response format that Part 2 takes apart.
+- [RFC 9110: HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110): the standard that defines what HTTP messages mean, for every version.
+- [RFC 9112: HTTP/1.1](https://www.rfc-editor.org/rfc/rfc9112): how HTTP/1.1 puts those messages on a connection as text.
+
+## Common questions
+
+**Is HTTP the same thing as the internet?**
+No. The internet is the network of networks that moves packets between IP addresses, with TCP and UDP on top. HTTP is one application protocol that uses it, alongside email (SMTP), DNS, SSH and many others. The web is the collection of resources reachable over HTTP. Most of what people do online happens over HTTP, which is why the words get mixed up, but a video call or an email transfer can cross the internet without using HTTP at all.
+
+**What is the difference between HTTP and HTTPS?**
+HTTPS is HTTP sent through an encrypted TLS connection. The requests and responses are exactly the same messages; TLS wraps them so nobody in between can read or change them, and so the client can check it is talking to the real server. The default port also differs: 80 for HTTP, 443 for HTTPS. Part 11 covers what TLS promises, and the Cryptography series covers how it works.
+
+**Why does the server never start the conversation?**
+Because HTTP was designed as a question-and-answer protocol, and that makes servers simple: they only ever react. It also fits the network: a client behind a home router (NAT, Networking Part 20) can open connections out, but a server usually cannot open a connection in to it. When a server needs to push updates, it answers a request slowly and keeps the response open, or switches the connection to another protocol. Part 13 covers those techniques.
+
+**If HTTP is stateless, how do websites keep people signed in?**
+The browser sends a small piece of identifying data with every request, usually a cookie that the server handed out when you signed in. The server reads it each time and looks up who you are. The protocol itself still forgets everything between requests; the cookie or token carries the memory. Parts 8 and 9 explain cookies, sessions and tokens.
+
+**Does every request open a new TCP connection?**
+Not any more. HTTP/1.0 did, which was slow because every connection costs a handshake (and for HTTPS, a TLS setup too). HTTP/1.1 keeps connections open by default so several requests can reuse one, which is what curl's "left intact" line meant. HTTP/2 goes further and runs many requests at the same time over one connection. Part 12 compares them.
+
+**Why learn the text form if modern sites use HTTP/2 or HTTP/3?**
+Because the messages are the same; only their packaging differs. A request still has a method, a path, headers and maybe a body, whichever version carries it. Every debugging tool shows HTTP/2 and HTTP/3 traffic in the HTTP/1.1 text shape, and most server-side code never sees the difference. The text form is the easiest way to see what is really being said.
+
+**Is a web server the same thing as a web API?**
+Both are HTTP servers; the difference is who reads the answer. A website mostly returns HTML for a browser to display to a person. An API mostly returns data, usually JSON, for another program to use. The PhotoDrop web app at `photodrop.example` is the first kind and calls the API at `api.photodrop.example`, which is the second. They speak the same protocol and often run on the same kind of hosting.
+
+**Why did the request fail when the Host line was removed?**
+Many websites can share one IP address and one port. The `Host` header tells the server which of those sites you mean. HTTP/1.1 made it mandatory for exactly that reason, so a server must reject a request without it with 400 Bad Request. Browsers and curl add it automatically from the URL, so you only notice it when typing requests by hand.

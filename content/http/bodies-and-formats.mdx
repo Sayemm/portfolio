@@ -1,0 +1,397 @@
+---
+title: "Bodies and formats"
+date: 2026-12-05
+status: written
+minutes: 18
+order: 7
+lead: "The body is where the actual data travels: a JSON object, a filled-in form, a photo. This part explains the formats a developer meets every day, shows a multipart upload byte by byte, explains how a server decides which parser to use and what happens when it cannot, and sends each kind of body with Postman, PowerShell and a Visual Studio .http file."
+---
+
+Part 2 described an HTTP message as a start line, headers, a blank line, and then an optional **body**. Part 6 covered the headers. This part is about what comes after that blank line.
+
+The body is where the data lives. When a PhotoDrop user renames an album, the new name travels in a request body. When the app loads an album, the photo list travels in a response body. When the user uploads a picture, the picture itself is the body. Headers are the label on the envelope; the body is the letter.
+
+## What a body is
+
+A body is a sequence of bytes, nothing more. HTTP does not care what those bytes mean. It only needs two things to move them correctly:
+
+1. **Where the body ends.** `Content-Length` (Part 6) gives the size in bytes, or `Transfer-Encoding: chunked` sends it in sized pieces.
+2. **What the bytes mean.** `Content-Type` names the format, so the receiver knows how to read them.
+
+Not every message has a body. `GET`, `HEAD` and `DELETE` requests normally do not; `POST`, `PUT` and `PATCH` requests normally do (Part 4). Responses usually have one, except for a few status codes that never do, such as `204 No Content` and `304 Not Modified`.
+
+Here is a complete request with a body:
+
+```http
+POST /albums/42/photos HTTP/1.1
+Host: api.photodrop.example
+Content-Type: application/json
+Content-Length: 72
+
+{"title":"Beach day","albumId":42,"tags":["sea","sun"],"isPublic":false}
+```
+
+Count the bytes of the last line and you get 72. The server reads the headers, sees `Content-Type: application/json`, reads exactly 72 more bytes, and hands them to a JSON parser.
+
+## JSON: the default language of APIs
+
+**JSON** (JavaScript Object Notation) is a text format for structured data. It came from the syntax JavaScript uses for object literals, but every language can read and write it today, and it is the format almost every web API uses for request and response bodies.
+
+### The shape
+
+JSON has exactly six kinds of value:
+
+| Kind | Example | Notes |
+| --- | --- | --- |
+| **Object** | `{"name":"Holidays","photoCount":18}` | Unordered set of name/value pairs. Names are always strings in double quotes. |
+| **Array** | `["sea","sun"]` | Ordered list of values. |
+| **String** | `"Beach day"` | Double quotes only. Special characters are escaped: `\"`, `\\`, `\n`. |
+| **Number** | `42`, `-3.5`, `1.2e3` | No distinction between integers and decimals. No leading zeros. |
+| **Boolean** | `true`, `false` | Lowercase. |
+| **Null** | `null` | "No value". |
+
+Values nest freely, so an object can hold arrays of objects:
+
+```json
+{
+  "id": 42,
+  "name": "Holidays",
+  "owner": { "id": 7, "displayName": "Alice" },
+  "photos": [
+    { "id": 9001, "title": "Beach day", "takenAt": "2026-07-14T10:32:00Z" },
+    { "id": 9002, "title": "Harbour", "takenAt": null }
+  ]
+}
+```
+
+Spaces and line breaks between values do not matter, so the pretty layout above and a single compact line mean the same thing. APIs send the compact form to save bytes; tools show the pretty form for humans.
+
+### What JSON does not have
+
+Knowing the gaps saves debugging time:
+
+- **No date type.** Dates travel as strings, by convention in ISO 8601 format like `"2026-07-14T10:32:00Z"`. Both sides must agree on the format.
+- **No comments.** A JSON file with `// a note` in it is invalid, although some tools (including `appsettings.json` loading in .NET) tolerate them.
+- **No trailing commas.** `[1, 2, ]` is invalid.
+- **No single quotes.** `{'name':'x'}` is invalid.
+- **Number precision is up to the reader.** Very large integers (above about 9 quadrillion) can lose precision when read by JavaScript, so some APIs send big ids as strings.
+
+### Why APIs chose it
+
+Before JSON, XML was the common choice for structured data over HTTP. JSON won for web APIs because it is shorter, maps directly onto the objects and lists that programming languages already have, and can be read by JavaScript in the browser with no extra library. It is also plain text, so it is easy to read in DevTools or a log.
+
+In .NET, **System.Text.Json** turns objects into JSON (**serialization**) and JSON back into objects (**deserialization**). ASP.NET Core uses it automatically. One default worth knowing: ASP.NET Core writes property names in **camelCase**, so a C# property `PhotoCount` becomes `"photoCount"` in JSON, and reading is case-insensitive.
+
+## Form bodies: what HTML forms send
+
+Long before APIs, browsers needed to send data from HTML forms. The default format for that is **`application/x-www-form-urlencoded`**, and it looks exactly like a URL query string (Part 3):
+
+```http
+POST /albums HTTP/1.1
+Host: photodrop.example
+Content-Type: application/x-www-form-urlencoded
+Content-Length: 26
+
+title=Beach+day&albumId=42
+```
+
+The rules are the same as for query strings: `name=value` pairs joined with `&`, spaces written as `+`, and any other special character **percent-encoded** (`é` becomes `%C3%A9`, `&` inside a value becomes `%26`). Everything is a string; there are no numbers, booleans or nesting.
+
+This format is simple and still everywhere: sign-in pages, search boxes, and the OAuth token endpoint that later topics use all send it. Its weakness is binary data. Percent-encoding a photo would roughly triple its size, because most bytes in an image would become three characters. Files need a different format.
+
+## multipart/form-data: uploading a photo
+
+When an HTML form contains a file input, the browser switches to **`multipart/form-data`**. The idea is simple: the body is split into **parts**, one per form field, and each part has its own small set of headers followed by its own content. A file part carries the file's raw bytes, with no encoding at all.
+
+The parts need a separator that cannot appear in the content. The sender picks a random string, called the **boundary**, and announces it in the `Content-Type` header.
+
+Here is a PhotoDrop upload of one photo with a title and an album id, shown raw. The photo's bytes are shortened, since they are not printable text:
+
+```http
+POST /albums/42/photos HTTP/1.1
+Host: api.photodrop.example
+Content-Type: multipart/form-data; boundary=----PhotoDropBoundary7MA4YWxk
+Content-Length: 245873
+
+------PhotoDropBoundary7MA4YWxk
+Content-Disposition: form-data; name="title"
+
+Beach day
+------PhotoDropBoundary7MA4YWxk
+Content-Disposition: form-data; name="albumId"
+
+42
+------PhotoDropBoundary7MA4YWxk
+Content-Disposition: form-data; name="photo"; filename="beach.jpg"
+Content-Type: image/jpeg
+
+(245,500 or so bytes of JPEG data, starting with FF D8 FF E0 ...)
+------PhotoDropBoundary7MA4YWxk--
+```
+
+Read it line by line:
+
+- **`boundary=----PhotoDropBoundary7MA4YWxk`** in the main header declares the separator.
+- Each part starts with **two dashes plus the boundary**. (The boundary here itself starts with four dashes, so the line shows six; the count does not matter, only the exact match.)
+- **`Content-Disposition: form-data; name="title"`** says which form field this part is. File parts add **`filename="beach.jpg"`**, the name the file had on the user's machine.
+- A file part also has its own **`Content-Type: image/jpeg`**, so the server knows what kind of file arrived.
+- A blank line separates each part's headers from its content, exactly like the main message.
+- The final boundary has **two extra dashes at the end** (`--`), meaning "no more parts".
+
+Browsers generate boundaries like `----WebKitFormBoundaryx8Fz2...`, and curl uses a long row of dashes and random characters. Neither you nor the server ever chooses it by hand; the client picks it, and the server reads it from the header.
+
+<Callout label="Watch out">When sending multipart data from code, never set the `Content-Type` header yourself with a made-up boundary. Let the library build the body and the header together (for example `MultipartFormDataContent` in .NET or `FormData` in JavaScript). A header whose boundary does not match the body produces errors that are hard to trace.</Callout>
+
+## Binary bodies
+
+A body does not have to be a form at all. An API can accept the raw bytes of a file as the whole body:
+
+```http
+PUT /photos/9001/content HTTP/1.1
+Host: api.photodrop.example
+Content-Type: image/jpeg
+Content-Length: 245500
+
+(245,500 bytes of JPEG data)
+```
+
+This is the most efficient way to send one file: no boundaries, no extra headers inside the body. The cost is that there is nowhere to put extra fields such as the title, so they go in the URL, in headers, or in a separate request. Azure Blob Storage works this way: uploading a blob is a `PUT` whose body is the file.
+
+The same principle applies to responses. When the PhotoDrop app shows a photo, the browser sends `GET /photos/9001/content`, and the response body is the JPEG with `Content-Type: image/jpeg`. The browser uses that header, not the `.jpg` in the URL, to decide that it is an image.
+
+## text/plain
+
+**`text/plain`** is text with no structure the receiver should parse: a log line, a CSV export someone wants to read, a health check that answers `Healthy`. ASP.NET Core returns `text/plain; charset=utf-8` when an endpoint returns a plain `string`. It matters for Part 10 too: browsers treat `text/plain`, form-urlencoded and multipart bodies as "simple", and JSON bodies as needing an extra check.
+
+## How the server picks a parser
+
+On the server side, the body arrives as a stream of bytes. Before application code can use it, something has to turn those bytes into data, and the choice of parser comes from the request's `Content-Type`:
+
+<Diagram title="The server picks a parser from Content-Type">
+  <DiagramRow>
+    <DiagramNode title="Request body" sub="raw bytes" items="Content-Type header" />
+    <DiagramArrow label="reads header" />
+    <DiagramNode title="Framework" sub="ASP.NET Core" items="application/json -> JSON reader, form types -> form reader, other -> ?" />
+    <DiagramArrow label="hands over" />
+    <DiagramNode title="Your code" sub="controller or endpoint" items="a C# object, form fields, IFormFile" />
+  </DiagramRow>
+</Diagram>
+
+If the request says `Content-Type: application/json`, the framework runs the JSON reader. If it says one of the form types, it runs the form reader. If it says something the endpoint has no reader for, or says nothing at all, the server cannot know how to interpret the bytes.
+
+### 415 Unsupported Media Type
+
+The status code for that situation is **`415 Unsupported Media Type`**: "the request was understood, but this endpoint cannot read a body in that format". It is one of the most common errors when calling an API by hand for the first time, usually caused by:
+
+- Sending JSON but forgetting `Content-Type: application/json` (some clients default to `text/plain` or form-urlencoded).
+- Sending a form to an endpoint that only accepts JSON, or the other way round.
+- A typo such as `application/jason`.
+
+The fix is almost always the header, not the body. Note the difference from `400 Bad Request`: `415` means "wrong format", while `400` means "right format, but the content is broken", such as JSON with a missing quote or a required field left out.
+
+### Size limits
+
+Servers do not accept bodies of unlimited size; otherwise anyone could exhaust memory or disk by uploading endless data. A body that is too big is rejected with **`413 Content Too Large`** (older documents call it "Payload Too Large").
+
+In ASP.NET Core the defaults are:
+
+| Limit | Default | Applies to |
+| --- | --- | --- |
+| Kestrel `MaxRequestBodySize` | 30,000,000 bytes (about 28.6 MB) | Any request body |
+| `FormOptions.MultipartBodyLengthLimit` | 134,217,728 bytes (128 MB) | Each part of a multipart body |
+| IIS `maxAllowedContentLength` | 30,000,000 bytes | Requests through IIS |
+
+The smallest limit in the chain wins: a proxy, a gateway or Azure service in front of the app (Part 14) can have its own lower limit and reject the upload before the app ever sees it. For a single action, the `[RequestSizeLimit]` attribute raises or lowers the limit. Very large uploads usually skip the app entirely and go straight to Blob Storage, a pattern later topics cover.
+
+## Model binding in ASP.NET Core, briefly
+
+**Model binding** is the ASP.NET Core feature that takes data from the request (route values, query string, headers, body) and turns it into the parameters of a controller action. Attributes tell it where each parameter comes from:
+
+| Attribute | Reads from | Used for |
+| --- | --- | --- |
+| `[FromRoute]` | The URL path, like `/albums/42` | Ids |
+| `[FromQuery]` | The query string | Filters, paging |
+| `[FromHeader]` | A request header | Rarely; custom headers |
+| `[FromBody]` | The body, through a formatter (JSON by default) | JSON request bodies |
+| `[FromForm]` | Form fields (urlencoded or multipart) | HTML forms, uploads |
+
+A PhotoDrop controller showing the two body styles:
+
+```csharp
+public record CreateAlbumRequest(string Name, bool IsPublic);
+
+[ApiController]
+[Route("albums")]
+public class AlbumsController : ControllerBase
+{
+    // Expects Content-Type: application/json
+    [HttpPost]
+    public IActionResult Create([FromBody] CreateAlbumRequest request)
+    {
+        var id = 42; // pretend it was saved
+        return CreatedAtAction(nameof(Get), new { id }, new { id, request.Name });
+    }
+
+    [HttpGet("{id}")]
+    public IActionResult Get(int id) => Ok(new { id, Name = "Holidays" });
+
+    // Expects Content-Type: multipart/form-data
+    [HttpPost("{id}/photos")]
+    public async Task<IActionResult> Upload(int id, [FromForm] string title, IFormFile photo)
+    {
+        if (photo.ContentType != "image/jpeg" && photo.ContentType != "image/png")
+            return BadRequest("Only JPEG and PNG photos are accepted.");
+
+        await using var stream = photo.OpenReadStream();
+        // ... save the stream somewhere safe, under a name the app chooses ...
+        return Ok(new { id, title, photo.FileName, photo.Length });
+    }
+}
+```
+
+Points worth noticing:
+
+- **`[FromBody]`** hands the whole body to the JSON formatter, which creates a `CreateAlbumRequest`. Only one parameter per action can use it, because the body is a stream that can be read once.
+- **`IFormFile`** represents one uploaded file part: its `FileName`, `ContentType`, `Length`, and a stream with its bytes. The name of the parameter (`photo`) must match the part's `name="photo"`.
+- **`[ApiController]`** adds helpful defaults: it infers `[FromBody]` for complex types, returns `400` with details when binding fails, and returns `415` when the content type does not match any formatter.
+- **Never trust `FileName` or `ContentType`.** Both came from the client and can say anything. Pick your own storage name and, for anything important, check the file's actual bytes.
+
+Minimal APIs follow the same ideas: a complex parameter is read from a JSON body by default, and `IFormFile` binds from a form. Form binding in minimal APIs is also tied to anti-forgery protection (a hidden token that proves the form came from the app's own page), which Part 8's section on forged requests helps explain.
+
+## Hands-on: sending each kind of body
+
+### Postman
+
+**Postman** is a desktop application for building and sending HTTP requests through a graphical interface. Developers reach for it to explore an API without writing code: pick a method, type a URL, fill in headers and a body, press Send, and read the response. It also saves requests in collections so a team can share them.
+
+To send JSON:
+
+1. Create a new request, set the method to **POST**, and enter the URL.
+2. Open the **Body** tab, choose **raw**, and pick **JSON** from the dropdown on the right.
+3. Type the JSON body.
+4. Press **Send**.
+
+Choosing **JSON** in that dropdown makes Postman add `Content-Type: application/json` for you. Open the **Headers** tab and expand the hidden, automatically generated headers to confirm it. If you choose **Text** instead, the header becomes `text/plain`, and a typical ASP.NET Core API answers `415`.
+
+To upload a file:
+
+1. In the **Body** tab, choose **form-data**.
+2. Add a key `title` with the value `Beach day`.
+3. Add a key `photo`, hover over the key cell, and change its type from **Text** to **File**. Then select a JPEG from disk.
+4. Press **Send**.
+
+Postman builds the multipart body and the boundary itself. The **Console** (bottom of the window) shows the request that was actually sent.
+
+### PowerShell: Invoke-RestMethod
+
+**`Invoke-RestMethod`** sends a request and turns a JSON response into PowerShell objects automatically. Pair it with **`ConvertTo-Json`**, which turns a PowerShell object into JSON text:
+
+```powershell
+$album = @{ name = "Holidays"; isPublic = $false }
+$json  = $album | ConvertTo-Json
+
+Invoke-RestMethod -Uri https://localhost:5001/albums -Method Post `
+    -ContentType "application/json" -Body $json
+```
+
+```text
+id name
+-- ----
+42 Holidays
+```
+
+Two traps. Without `-ContentType`, a POST body is sent as `application/x-www-form-urlencoded`, which leads to a `415` from a JSON API. And `ConvertTo-Json` only goes two levels deep by default, so nested objects need `-Depth 5` or similar, or they quietly become strings.
+
+Passing a **hashtable** directly to `-Body` (with no JSON conversion) sends it as a form instead:
+
+```powershell
+Invoke-RestMethod -Uri https://localhost:5001/login -Method Post `
+    -Body @{ username = "alice"; remember = "true" }
+# Sends: Content-Type: application/x-www-form-urlencoded
+#        username=alice&remember=true
+```
+
+To upload a file, PowerShell 7 (6.1 and later) has **`-Form`**, which builds a `multipart/form-data` body. A `FileInfo` value, such as the result of `Get-Item`, is sent as a file part:
+
+```powershell
+$form = @{
+    title = "Beach day"
+    photo = Get-Item -Path "C:\Pictures\beach.jpg"
+}
+Invoke-RestMethod -Uri https://localhost:5001/albums/42/photos -Method Post -Form $form
+```
+
+`-Form` ignores `-ContentType`, because the boundary has to be generated together with the body. Windows PowerShell 5.1 does not have `-Form`; use `curl.exe` there:
+
+```powershell
+curl.exe -F "title=Beach day" -F "photo=@C:\Pictures\beach.jpg;type=image/jpeg" https://localhost:5001/albums/42/photos
+```
+
+In curl, `-F` builds a multipart body, `@` means "read this file", and `;type=` sets the part's content type. For a raw binary body, use `--data-binary @file` with an explicit header: `curl.exe -X PUT --data-binary "@C:\Pictures\beach.jpg" -H "Content-Type: image/jpeg" URL`.
+
+### A Visual Studio .http file
+
+A **.http file** is a plain text file of HTTP requests that Visual Studio (2022 version 17.8 and later) can send with one click. The ASP.NET Core Web API template creates one for you. Developers like it because the requests live next to the code, in source control, written in almost exactly the raw format this series has been showing.
+
+```http
+@host = https://localhost:5001
+
+### Create an album (JSON)
+POST {{host}}/albums
+Content-Type: application/json
+
+{
+  "name": "Holidays",
+  "isPublic": false
+}
+
+### Same endpoint, wrong content type: expect 415
+POST {{host}}/albums
+Content-Type: text/plain
+
+{ "name": "Holidays" }
+
+### Read it back
+GET {{host}}/albums/42
+Accept: application/json
+```
+
+`@host = ...` defines a variable, `{{host}}` uses it, and `###` separates requests. Headers go directly under the request line, then a blank line, then the body. A **Send Request** link appears above each request, and the response opens in a pane beside the editor, showing the status, headers and body. Visual Studio's `.http` editor does not support building multipart file uploads, so use Postman, PowerShell 7 or curl for those.
+
+### Watching it in Edge DevTools
+
+On any site with a form, open DevTools (F12), go to **Network**, submit the form, and select the request. The **Payload** tab shows the body: **Form Data** for form-urlencoded or multipart bodies, **Request Payload** for JSON. **View source** next to it shows the raw text. The **Headers** tab shows the `Content-Type` that told the server how to read it.
+
+## Further reading
+
+- [Model binding in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/mvc/models/model-binding), including the binding source attributes and why only one `[FromBody]` parameter is allowed
+- [Upload files in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/mvc/models/file-uploads): `IFormFile`, size limits, and the security checklist for uploads
+- [Invoke-RestMethod](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/invoke-restmethod), with the `-Body` encoding rules and `-Form`
+- [Use .http files in Visual Studio 2022](https://learn.microsoft.com/en-us/aspnet/core/test/http-files)
+- [Content negotiation](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Content_negotiation) on MDN, which also lists `415` among the negotiation status codes
+
+## Common questions
+
+**Can a GET request have a body?**
+The standard does not forbid it, but it gives a body on GET no defined meaning, and many servers, proxies and libraries ignore or reject it. Put GET parameters in the URL. If a search is too complex for a query string, APIs usually use POST for it instead.
+
+**Why does a perfectly valid JSON body get a 415?**
+Because the server never looked at the JSON. It looked at `Content-Type`, did not find `application/json`, and had no parser for whatever it found instead. Add the header (in PowerShell, `-ContentType "application/json"`) and the same body will work.
+
+**What is the difference between form-urlencoded and multipart/form-data?**
+Form-urlencoded puts all fields in one line of `name=value` pairs with special characters percent-encoded. It is compact for short text and terrible for files. Multipart splits the body into parts separated by a boundary, each with its own headers, so file bytes can be sent as they are. Browsers use multipart automatically when a form contains a file input.
+
+**Why not send files as Base64 inside JSON?**
+It works, and some APIs do it for small files. Base64 (covered in Cryptography Part 2) makes the data about a third larger and forces the server to hold the whole string in memory to decode it. For photos and anything sizeable, multipart or a raw binary body is more efficient.
+
+**Does the server check that a file really is a JPEG?**
+Not automatically. The `Content-Type` of a file part and its `filename` are both chosen by the client and can be false. An app that cares must check the actual bytes (JPEG files start with `FF D8 FF`, for example), limit sizes and extensions, and store files under names it generates itself.
+
+**Why does ConvertTo-Json produce strange output for nested data?**
+Its default depth is 2. Anything nested deeper is converted with `ToString()`, which produces text like `System.Collections.Hashtable` instead of JSON. Pass `-Depth` with a larger number.
+
+**Where does the charset go for JSON?**
+JSON is defined as UTF-8, so `application/json` on its own is correct. Adding `; charset=utf-8` is harmless and common. For `text/plain` and `text/html`, always include the charset, since text formats otherwise leave the receiver guessing.
+
+**Is the body encrypted?**
+Only if the connection uses HTTPS (Part 11), and then the headers are encrypted too. Over plain HTTP, the body crosses every network in readable form, which is why passwords, tokens and personal data must never be sent over plain HTTP.

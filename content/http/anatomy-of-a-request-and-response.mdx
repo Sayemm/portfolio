@@ -1,0 +1,313 @@
+---
+title: "Anatomy of a request and a response"
+date: 2026-12-05
+status: written
+minutes: 16
+order: 2
+lead: "Every HTTP message has the same four pieces: a start line, headers, an empty line and an optional body. This part takes each piece apart, explains why a receiver needs Content-Length or chunked framing to know where a message ends, annotates a full GET and POST against the PhotoDrop API line by line, and then reads the same pieces in Edge DevTools and curl."
+---
+
+Part 1 sent a real request by hand and got a real response. Both looked like a few lines of text, an empty line, and then some content. That shape is not a coincidence of that one example. **Every** HTTP/1.1 message, request or response, from any client to any server, has exactly the same four pieces in exactly the same order. Once you can name the pieces, any HTTP traffic becomes readable.
+
+## The four pieces
+
+```text
+  start line           <- one line: what this message is
+  header: value        <- zero or more lines of metadata
+  header: value
+                       <- an empty line: "the headers are over"
+  body                 <- optional content: JSON, HTML, a photo...
+```
+
+1. **The start line** says what the message is. In a request it is the **request line** (what to do, to what). In a response it is the **status line** (what happened).
+2. **The headers** are extra information about the message, one per line, in the form `Name: value`.
+3. **An empty line** marks the end of the headers. The start line and headers together are often called the message **head**.
+4. **The body**, if there is one, is the actual content.
+
+Every line in the head ends with CRLF (a carriage return and a line feed, as Part 1 explained). The empty line is just a CRLF on its own. The body is different: it is not made of lines at all. It is a sequence of bytes, which can be text, or the raw bytes of a JPEG.
+
+## The request line
+
+The first line of a request has three parts separated by single spaces:
+
+```text
+GET /albums/42 HTTP/1.1
+```
+
+- **The method**, here `GET`. It is the verb: what the client wants done. `GET` means "send me this resource". Others include `POST` (create or submit something), `PUT` (replace something), `DELETE` (remove it). Methods are case-sensitive and written in capitals by convention. Part 4 covers them all.
+- **The request target**, here `/albums/42`. It is usually the **path** of the URL plus any query string, such as `/albums/42/photos?page=2`. Notice what is missing: `https://` and `api.photodrop.example`. The client already chose the server when it opened the TCP connection, so the request line only says which resource on that server. (When a request goes through some proxies, the target can be a full URL instead. Part 14 covers that.)
+- **The protocol version**, here `HTTP/1.1`. It tells the server which rules the client is following.
+
+## The status line
+
+The first line of a response also has three parts:
+
+```text
+HTTP/1.1 404 Not Found
+```
+
+- **The protocol version** the server is answering with.
+- **The status code**, a three-digit number. It is the part programs act on. The first digit gives the family: 2 means success, 3 means "look elsewhere", 4 means the client got something wrong, 5 means the server failed. Part 5 walks through the codes.
+- **The reason phrase**, here `Not Found`. It is a human-readable label for the code. Programs ignore it, it may be empty, and HTTP/2 and HTTP/3 drop it altogether. Never write code that checks the reason phrase; check the number.
+
+## Headers
+
+After the start line come the headers. Each one is a **name**, a colon, optional spaces, and a **value**:
+
+```text
+Host: api.photodrop.example
+Accept: application/json
+Content-Type: application/json; charset=utf-8
+```
+
+The rules are short:
+
+- **Names are case-insensitive.** `Content-Type`, `content-type` and `CONTENT-TYPE` are the same header. HTTP/2 and HTTP/3 send all names in lowercase, which is why some tools show them that way. Code that reads headers must not depend on case; ASP.NET Core's header collections and .NET's `HttpClient` already ignore case for you.
+- **No space before the colon.** `Host : example.com` is invalid, and a server must reject it with 400. Spaces after the colon are optional and ignored.
+- **Values are case-sensitive or not depending on the header.** `application/json` is not case-sensitive, but a token in an `Authorization` header certainly is.
+- **Order mostly does not matter**, except between several headers with the same name, which some headers allow (they are treated as one list).
+- **Unknown headers are ignored.** A server that does not understand a header simply skips it. That is how HTTP grew for thirty years without breaking old software: new features arrive as new headers.
+
+Headers fall into rough groups, which is a helpful way to read them:
+
+| Group | Says something about | Examples |
+| --- | --- | --- |
+| Request headers | the request or the client | `Host`, `Accept`, `User-Agent`, `Authorization` |
+| Response headers | the response or the server | `Server`, `Location`, `Retry-After` |
+| Representation headers | the body | `Content-Type`, `Content-Length`, `Content-Encoding` |
+
+Two headers are worth knowing now; Part 6 covers the rest.
+
+- **`Host`** names the site the client means, such as `api.photodrop.example`. One IP address can host hundreds of sites, so the server needs to be told. HTTP/1.1 requires it on every request.
+- **`Content-Type`** says what the body is: `application/json`, `text/html; charset=utf-8`, `image/jpeg`. Without it, the receiver would have to guess how to read the bytes. These labels are called **media types** (older name: MIME types).
+
+## The empty line
+
+The empty line looks like nothing, but it carries a crucial piece of information: **the head is finished**. A server reading a request has no other way to know that no more headers are coming. When it reads a CRLF immediately after another CRLF, it knows the head is complete and it can decide what to do next.
+
+Forgetting the empty line is the classic mistake when typing requests by hand: the server just sits waiting for more headers, and nothing happens.
+
+## The body, and the problem of knowing where it ends
+
+Many messages have no body at all. A `GET` request normally has none: it is asking for something, not sending anything. A response with status 204 ("No Content") has none by definition. But a `POST` that uploads a photo has a body, and so does almost every `200 OK` response.
+
+This raises a real problem, and it comes straight from the Networking series. [TCP keeps bytes in order](/notes/networking/how-tcp-keeps-data-in-order), but it has **no message boundaries**. It is a stream, like water through a pipe. If a client writes 500 bytes and then 300 bytes, the server might read 800 bytes at once, or 100 then 700, or any other split. TCP promises the bytes and their order, nothing about where one "message" stops.
+
+For the head, the empty line solves this. For the body, the empty-line trick cannot work: a body can contain empty lines, or any bytes at all (a photo is full of them). So the sender must tell the receiver where the body ends. HTTP/1.1 has two ways.
+
+### Way 1: Content-Length
+
+The sender counts the body's bytes in advance and says so:
+
+```text
+HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: 31
+
+{"id":42,"name":"Holiday 2026"}
+```
+
+The receiver reads the head, sees `Content-Length: 31`, reads exactly 31 more bytes, and knows the message is complete. Anything after that belongs to the **next** message on the same connection. This is what makes keep-alive connections (Part 12) possible: without a clear end, a connection could carry only one message and then had to be closed.
+
+`Content-Length` counts **bytes**, not characters. The JSON above is 31 ASCII characters and 31 bytes. But `"Café"` encoded in UTF-8 is six characters and seven bytes, because `é` takes two bytes. Getting this wrong cuts a body short or leaves a receiver waiting for bytes that never come.
+
+### Way 2: chunked transfer encoding
+
+Sometimes the sender does not know the size in advance: a server generating a large report row by row, or streaming results as they are produced. Buffering the whole thing just to count it would waste memory and delay the first byte. So HTTP/1.1 allows sending the body in **chunks**, each prefixed with its own size:
+
+```text
+HTTP/1.1 200 OK
+Content-Type: text/plain
+Transfer-Encoding: chunked
+
+7
+Photos:
+B
+ 42 and 43.
+0
+
+```
+
+Each chunk is a size in **hexadecimal**, a CRLF, that many bytes, and another CRLF. Here `7` announces the 7 bytes `Photos:`, then `B` (11 in hex) announces the 11 bytes ` 42 and 43.`, which start with a space. The CRLF after each chunk's data is framing, not body, so the joined body is `Photos: 42 and 43.` A chunk of size `0` means "that was the last one", followed by a final empty line. The receiver joins the chunks into one body.
+
+That is what the `241` line in Part 1's raw response was: the size of the first chunk of example.com's HTML, 0x241, which is 577 bytes.
+
+The rules between the two ways:
+
+- A message uses **one or the other**, never both. If both appear, `Transfer-Encoding` wins, and the message should be treated as suspicious, because a disagreement between two machines about where a message ends has been used in attacks ("request smuggling").
+- A request with neither header has **no body**.
+- HTTP/2 and HTTP/3 do not use chunked encoding at all: they have their own framing, with an explicit "end of stream" signal. `Content-Length` may still appear as information.
+
+<Callout label="Watch out">You will almost never write `Content-Length` or chunk sizes yourself. `HttpClient`, ASP.NET Core, curl and browsers all set them. Knowing the rules matters when reading traffic, when a proxy complains about a length mismatch, or when a response mysteriously hangs or truncates.</Callout>
+
+## A full GET, annotated
+
+The PhotoDrop web app wants album 42. The browser sends:
+
+```text
+GET /albums/42 HTTP/1.1
+Host: api.photodrop.example
+Accept: application/json
+User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) ... Edg/131.0
+Accept-Encoding: gzip, deflate, br
+Authorization: Bearer eyJhbGciOi...
+
+```
+
+- `GET /albums/42 HTTP/1.1`: fetch the resource `/albums/42`, using HTTP/1.1.
+- `Host`: the site meant. With the TCP connection already open to the right IP address, this picks the site on that address.
+- `Accept`: the formats the client can read. "Send JSON, please."
+- `User-Agent`: which program is asking. Browsers send a long, historical string; curl sends `curl/8.19.0`.
+- `Accept-Encoding`: compression the client understands. The server may compress the body to save bandwidth.
+- `Authorization`: proof of who is calling. Part 9 explains bearer tokens; for now it is just a header.
+- The empty line: end of request. No body, because a GET asks rather than sends.
+
+The API answers:
+
+```text
+HTTP/1.1 200 OK
+Date: Sat, 05 Dec 2026 10:15:02 GMT
+Content-Type: application/json; charset=utf-8
+Content-Length: 83
+Cache-Control: private, max-age=60
+
+{"id":42,"name":"Holiday 2026","photoCount":118,"createdAt":"2026-07-02T09:30:00Z"}
+```
+
+- `HTTP/1.1 200 OK`: it worked.
+- `Date`: when the response was produced.
+- `Content-Type`: the body is JSON, encoded as UTF-8.
+- `Content-Length: 83`: the body is exactly 83 bytes; read that many and stop.
+- `Cache-Control`: the browser may reuse this answer for 60 seconds, but shared caches must not store it. Part 6 explains caching.
+- The empty line, then the 83 bytes of JSON.
+
+## A full POST, annotated
+
+Now the user creates a new album called "Garden". The browser sends a `POST` with a body:
+
+```text
+POST /albums HTTP/1.1
+Host: api.photodrop.example
+Content-Type: application/json
+Content-Length: 17
+Accept: application/json
+Authorization: Bearer eyJhbGciOi...
+
+{"name":"Garden"}
+```
+
+- `POST /albums`: submit something to the albums collection. Here, "create a new album in it".
+- `Content-Type: application/json`: the body is JSON. Without this header, a well-behaved API would refuse the request (Part 5 covers the 415 code).
+- `Content-Length: 17`: the body is 17 bytes. Count them: `{"name":"Garden"}` is 17 characters, all ASCII.
+- The empty line, then the body.
+
+The API creates the album and answers:
+
+```text
+HTTP/1.1 201 Created
+Date: Sat, 05 Dec 2026 10:16:40 GMT
+Location: https://api.photodrop.example/albums/57
+Content-Type: application/json; charset=utf-8
+Content-Length: 75
+
+{"id":57,"name":"Garden","photoCount":0,"createdAt":"2026-12-05T10:16:40Z"}
+```
+
+- `201 Created`: more specific than 200. Something new now exists.
+- `Location`: the URL of the new album. A client can follow it later without guessing how IDs map to URLs.
+- The body repeats the created album, including the ID the server assigned. That saves the client a second request.
+
+Count the body and it is exactly 75 bytes. Imagine a buggy server had written `Content-Length: 72` instead. The client would stop three bytes early, see the JSON cut off after `10:16:`, fail to parse it, and then treat the leftover `40Z"}` as the start of the next response on the same connection. This is why framing is left to libraries, and why a length mismatch is one of the few HTTP bugs that corrupts **later** messages too.
+
+## Hands-on: read the pieces in real tools
+
+### Edge DevTools
+
+**Edge DevTools** is the set of developer tools built into Microsoft Edge. Its **Network** tool records every HTTP request a page makes. It is the first place to look when a web page "does not load data".
+
+1. Open Edge, go to `https://example.com`.
+2. Press **F12** (or right-click the page and choose **Inspect**), and select the **Network** tab.
+3. DevTools only records while it is open, so press **F5** to reload. A row appears for each request.
+4. Select the first row, named `example.com`. A panel opens with tabs:
+
+- **Headers**: the general information (request URL, method, status code, remote address) and then two lists, **Response Headers** and **Request Headers**. Each list has a **Raw** toggle (in some versions labeled "view source"); switch it on to see the headers exactly as text, with the start line on top, just like Part 1's hand-typed request. For an HTTP/2 site the names appear in lowercase and pseudo-headers such as `:method` and `:path` stand in for the request line; those are HTTP/2's way of carrying the same pieces (Part 12).
+- **Payload**: the request body and query string. It appears only for requests that have them, such as a form post or an API call with a JSON body.
+- **Preview**: the body rendered (HTML drawn, JSON as a tree, images shown).
+- **Response**: the body as raw text.
+- **Timing**: how long each phase took: waiting in the queue, DNS lookup, TCP connection, TLS setup, sending the request, **waiting for the server** (often labeled "Waiting for server response" or TTFB, time to first byte), and downloading the body. When an API is slow, this tab tells you whether the network or the server is to blame.
+
+For a request with a body, try the Microsoft Edge Network tool tutorial's demo page from the Further reading list below: its **Get Data** button triggers a JSON request you can inspect the same way.
+
+### curl.exe -i and -v
+
+Part 1 used `-v`. Two smaller options are useful every day:
+
+- `-i` ("include") prints the response head before the body, without curl's own notes or the request.
+- `-v` shows everything: connection notes (`*`), request head (`>`) and response head (`<`).
+
+A public echo service is handy for practice. **httpbin.org** answers requests by describing what it received, so you can send any method or body and see exactly what arrived. Send a POST with a JSON body:
+
+```powershell
+curl.exe -i -X POST https://httpbin.org/post -H "Content-Type: application/json" --data '{\"name\":\"Garden\"}'
+```
+
+The quoting looks strange because Windows PowerShell 5.1 and `curl.exe` disagree about inner double quotes; `\"` gets them through intact. In PowerShell 7.3 and later, plain `'{"name":"Garden"}'` works. Putting the body in a file and using `--data @body.json` avoids the problem entirely.
+
+- `-X POST` sets the method.
+- `-H` adds a header.
+- `--data` sets the body. curl computes `Content-Length` itself.
+
+```text
+HTTP/1.1 200 OK
+date: Sat, 05 Dec 2026 10:20:11 GMT
+content-type: application/json
+content-length: 452
+
+{
+  "data": "{\"name\":\"Garden\"}",
+  "headers": {
+    "Content-Length": "17",
+    "Content-Type": "application/json",
+    "Host": "httpbin.org",
+    "User-Agent": "curl/8.19.0"
+  },
+  "json": { "name": "Garden" },
+  "url": "https://httpbin.org/post"
+}
+```
+
+The response is shortened, but the important parts are there: httpbin received a 17-byte body (curl counted it), saw your `Content-Type`, and parsed the JSON. Notice the response header names are lowercase: the server chose to send them that way, which is perfectly legal, because header names are case-insensitive.
+
+Run the same command with `-v` instead of `-i` to see your own request head, line by line, marked with `>`.
+
+## Further reading
+
+- [HTTP messages (MDN)](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Messages): the start line, headers, empty line and body, with examples.
+- [RFC 9112: HTTP/1.1](https://www.rfc-editor.org/rfc/rfc9112): section 5 on header fields and section 6 on how a receiver finds the length of a body.
+- [Inspect network activity (Microsoft Edge DevTools)](https://learn.microsoft.com/en-us/microsoft-edge/devtools/network/): a walkthrough of the Network tool, with a demo page.
+
+## Common questions
+
+**Why does the request line not include the host name?**
+Because the client already chose the server by opening a TCP connection to its address. The request line only needs to say which resource on that server. The site name still matters, because many sites can share one address, so it travels separately in the `Host` header. Requests sent to certain proxies are the exception and carry a full URL in the request line; Part 14 covers that.
+
+**Can a GET request have a body?**
+The format allows it, but the standard says a body on a GET has no defined meaning, and many servers, proxies and libraries ignore or reject it. Search filters belong in the query string instead. Part 4 explains why GET with a body is a bad idea and what to do when a query is too large for a URL.
+
+**What happens if a request carries a header the server does not know?**
+It is ignored. Unknown headers are skipped by design, which is how new features can be added without breaking older software. Many APIs define their own headers, often starting with a company prefix. The old convention of starting custom header names with `X-` is no longer recommended, but you will still see plenty of them.
+
+**Why do some tools show header names in lowercase?**
+HTTP/2 and HTTP/3 require lowercase header names on the wire, and some HTTP/1.1 servers choose lowercase too. Since names are case-insensitive, `content-type` and `Content-Type` mean the same thing. Tools usually show names exactly as received, so you will see both styles depending on the server and version.
+
+**Who sets Content-Length: you or the framework?**
+Almost always the framework. `HttpClient` sets it when you send content, ASP.NET Core sets it (or switches to chunked) when your endpoint writes a response, and curl sets it from `--data`. You only set it by hand when typing raw requests, and then you must count bytes, not characters.
+
+**What is the difference between Content-Length and the size DevTools shows?**
+DevTools often shows two sizes: the bytes that crossed the network (including headers, and possibly compressed) and the size of the resource after decompression. `Content-Length` describes the body as sent, so for a gzip-compressed response it is the compressed size, which can be much smaller than the JSON you finally read.
+
+**Why is there a blank line even when there is no body?**
+Because the receiver cannot otherwise tell that the headers are finished. The empty line always ends the head. Whether a body follows is then decided by the method, the status code and the `Content-Length` or `Transfer-Encoding` headers, not by the empty line.
+
+**Is the reason phrase like "Not Found" important?**
+No. It exists for humans reading raw traffic. A server may send any text, or none, and HTTP/2 and HTTP/3 do not carry it at all. Programs must look only at the numeric status code.

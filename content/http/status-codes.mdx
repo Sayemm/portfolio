@@ -1,0 +1,448 @@
+---
+title: "Status codes"
+date: 2026-12-05
+status: written
+minutes: 22
+order: 5
+lead: "The three-digit status code is the first thing a client acts on. This part explains the five families, walks through the codes an API developer meets every day with PhotoDrop examples, shows which ones your code produces and which ones a gateway produces before your code ever runs, introduces the standard problem details JSON for errors, and reads status codes from PowerShell, curl and Edge."
+---
+
+Part 2 showed that every response starts with a status line such as `HTTP/1.1 404 Not Found`, and that programs read the **number** and ignore the words. That number is the server's one-glance summary of what happened. A browser decides whether to show a page, follow a redirect or ask for a password based on it. `HttpClient` decides whether `EnsureSuccessStatusCode()` throws. A retry library decides whether to try again. A monitoring dashboard decides whether to wake someone up.
+
+Choosing the right code is therefore part of an API's contract, not decoration. And reading codes correctly is the fastest way to find out which machine, in a chain of several, actually failed.
+
+## The five families
+
+The first digit gives the family. Even a client that has never seen a specific code knows roughly what it means from the first digit, and the rules say an unknown code must be treated like the `x00` code of its family (an unknown 461 is handled like 400).
+
+| Family | Meaning | One-line summary |
+| --- | --- | --- |
+| **1xx** Informational | The request was received; keep going | "Hold on" |
+| **2xx** Success | The request worked | "Done" |
+| **3xx** Redirection | Go somewhere else to finish | "Look over there" |
+| **4xx** Client error | The request was wrong; fixing it is the client's job | "You made a mistake" |
+| **5xx** Server error | The request may be fine; the server failed | "I made a mistake" |
+
+The 4xx versus 5xx split is the most important one to get right. A 4xx says "sending the same request again will fail again until you change it". A 5xx says "the problem is on this side, and trying again later might work". Monitoring follows the same logic: a spike in 5xx means your service is broken; a spike in 4xx usually means a client is broken, or someone is probing.
+
+1xx codes are rarely visible to application code. `100 Continue` lets a client check that the server will accept a large upload before sending the body, and `101 Switching Protocols` is used when a connection is upgraded to WebSockets (Part 13). The rest of this part covers the other four families.
+
+## 2xx: success
+
+### 200 OK
+
+The general success code. The meaning of the body depends on the method: for a GET, the body is the resource; for a POST that performed an action, the body describes the result.
+
+```text
+GET /albums/42  ->  200 OK  with the album JSON
+```
+
+### 201 Created
+
+A new resource was created. The response should include a **`Location`** header with the URL of the new resource, and often includes the resource itself in the body:
+
+```text
+HTTP/1.1 201 Created
+Location: https://api.photodrop.example/albums/57
+Content-Type: application/json
+
+{"id":57,"name":"Garden","photoCount":0}
+```
+
+Returning 201 rather than 200 tells the client precisely what happened, and `Location` saves it from having to know how PhotoDrop builds URLs from IDs. In ASP.NET Core, `TypedResults.Created("/albums/57", album)` in a minimal API, or `CreatedAtAction(...)` in a controller, produces both the code and the header.
+
+### 204 No Content
+
+Success, and there is deliberately nothing to send back. The response has no body at all. Typical for a DELETE, or a PUT where the client already knows the result:
+
+```text
+DELETE /albums/42/photos/7  ->  204 No Content
+```
+
+A common bug: a client that always tries to parse the response body as JSON will fail on a 204. Check the code first.
+
+Other 2xx codes exist (`202 Accepted` for "queued, will be processed later" is worth knowing: the server took the job but has not done it yet), but 200, 201 and 204 cover most APIs.
+
+## 3xx: redirection
+
+A redirect says: the thing you want is at another URL, given in the **`Location`** header. Browsers and most HTTP clients follow redirects automatically, sending a new request to the new URL. The codes differ in two ways: **is the move permanent?** and **must the method stay the same?**
+
+| Code | Permanent? | Method on the next request |
+| --- | --- | --- |
+| **301** Moved Permanently | Yes | May change POST to GET (historical browser behavior) |
+| **302** Found | No | May change POST to GET (historical browser behavior) |
+| **303** See Other | No | Always GET |
+| **307** Temporary Redirect | No | Must stay the same |
+| **308** Permanent Redirect | Yes | Must stay the same |
+
+The history explains the odd table. 301 and 302 were originally meant to keep the method, but early browsers changed a POST into a GET when following them, and so many sites came to depend on that behavior that the standard now allows it. 307 and 308 were added later to mean "redirect, and really keep the method and body".
+
+"Permanent" matters because clients may remember it. A browser can cache a 301 or 308 and go straight to the new URL next time without asking the old one. Search engines move their ranking to the new URL. A temporary redirect (302, 303, 307) is asked again every time.
+
+PhotoDrop examples:
+
+- **HTTP to HTTPS.** A request to `http://photodrop.example/` gets `301` or `308` to `https://photodrop.example/`. ASP.NET Core's `UseHttpsRedirection()` sends `307` by default, and its options can switch that to `308` once you are sure the move is permanent. Azure App Service has an **HTTPS Only** setting that does this redirect before your code runs.
+- **A moved endpoint.** The API renamed `/v1/albums` to `/albums`: `308` keeps old clients working, including their POSTs.
+- **After a form post** (the Post/Redirect/Get pattern from Part 4): the web app answers a "create album" form POST with `303 See Other` (or, in practice, often 302) pointing at `/albums/57`, so refreshing the page repeats a harmless GET rather than the POST.
+- **Sign-in.** Sign-in flows are chains of 302 redirects between your app and an identity provider. The OAuth series follows each hop.
+
+<Callout label="Watch out">For APIs, a redirect on a POST, PUT or DELETE is risky: depending on the code and the client, the method and body may be dropped. Use 307 or 308 when an API must redirect, or better, avoid redirecting API calls at all and keep old URLs working directly.</Callout>
+
+### 304 Not Modified
+
+304 is not really a redirect. It answers a **conditional** request: "send me this only if it changed since the version I have." The client identifies its version with an `If-None-Match` header (carrying an `ETag`, a version label the server gave earlier) or `If-Modified-Since` (a date):
+
+```text
+GET /photos/7/thumbnail HTTP/1.1
+Host: api.photodrop.example
+If-None-Match: "a3f9c2"
+```
+
+```text
+HTTP/1.1 304 Not Modified
+ETag: "a3f9c2"
+```
+
+No body: the client's copy is still current, so it uses that. This saves sending the same thumbnail again and again. You rarely write code that produces 304 yourself; caches, static file servers and CDNs do it. Part 6 explains `ETag` and caching.
+
+## 4xx: client errors
+
+### 400 Bad Request
+
+The general "your request is wrong" code: malformed JSON, a missing required field, a value of the wrong type, a header that breaks the rules. If no more specific 4xx fits, use 400.
+
+```text
+POST /albums  with body  {"name": }   ->  400 Bad Request
+```
+
+ASP.NET Core's `[ApiController]` attribute automatically returns 400 with details when model validation fails, before your action method runs.
+
+### 401 Unauthorized
+
+Despite the name, 401 means **unauthenticated**: "I do not know who you are." The request had no credentials, or the credentials were invalid or expired. The standard requires a 401 response to include a **`WWW-Authenticate`** header saying how to authenticate:
+
+```text
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer
+```
+
+The right reaction is to sign in, or refresh a token, and try again. Part 9 covers `WWW-Authenticate` and the 401-versus-403 distinction in depth.
+
+### 403 Forbidden
+
+"I know who you are, and you are not allowed to do this." Sam is signed in, but tries to delete an album that belongs to Alex. Signing in again will not help; the answer will be the same.
+
+The short version of the difference: **401 is about identity, 403 is about permission.**
+
+### 404 Not Found
+
+There is nothing at this URL: no album 999, no route called `/albumz`. A 404 can also be the result of a deleted resource.
+
+**404 instead of 403, to hide what exists.** Suppose Sam requests `/albums/77`, which belongs to Alex. If PhotoDrop answers 403, Sam learns that album 77 **exists**. By trying 1, 2, 3 and so on, Sam could map out how many albums PhotoDrop has, or confirm that a particular private album exists. Answering **404** for "exists but is not yours" makes another user's album indistinguishable from an album that never existed. Many APIs, including large public ones, do exactly this for private resources. The rule of thumb: if even knowing that a resource exists is sensitive, return 404; if the caller can legitimately know it exists (a shared album they can view but not edit), 403 is clearer.
+
+### 405 Method Not Allowed
+
+The URL exists, but not for this method: a DELETE on `/albums`, which only supports GET and POST. The response must include an **`Allow`** header listing the methods that are accepted:
+
+```text
+HTTP/1.1 405 Method Not Allowed
+Allow: GET, POST
+```
+
+ASP.NET Core returns 405 automatically when a route matches the path but not the method. Opening a POST-only endpoint in a browser (which sends a GET) is a common way to see one.
+
+### 409 Conflict
+
+The request is valid, but it conflicts with the current state of the resource. PhotoDrop examples:
+
+- Creating an album named "Garden" when the user already has one, if names must be unique.
+- Deleting an album that still contains photos, if that is not allowed.
+- The same idempotency key arriving while the first request is still being processed (Part 4).
+
+The body should explain the conflict so the client (or user) can resolve it.
+
+### 415 Unsupported Media Type
+
+The server does not accept the body's format, as stated in the `Content-Type` header. The PhotoDrop API expects JSON, but the client sent `Content-Type: text/plain`, or forgot the header entirely:
+
+```text
+POST /albums
+Content-Type: text/plain
+
+{"name":"Garden"}
+```
+
+```text
+HTTP/1.1 415 Unsupported Media Type
+```
+
+The JSON is perfectly valid; the label is wrong. ASP.NET Core controllers return 415 automatically in this case. When debugging a 415, check the `Content-Type` header first.
+
+### 422 Unprocessable Content
+
+The body is well-formed and in a supported format, but its **content** does not make sense: a JSON object with all the right fields, where the album name is 500 characters long, or the date range ends before it starts.
+
+The line between 400 and 422 is a matter of API style. Some APIs use 400 for every validation error; others use 400 for "I cannot even parse this" and 422 for "I parsed it, but the values are invalid". ASP.NET Core's automatic validation uses 400. Pick one convention and document it.
+
+### 429 Too Many Requests
+
+The client has sent too many requests in a given time, and is being **rate limited**. A good 429 includes **`Retry-After`**, saying how many seconds to wait (or until which date):
+
+```text
+HTTP/1.1 429 Too Many Requests
+Retry-After: 30
+```
+
+Well-behaved clients wait at least that long before trying again. Rate limits protect a service from overload and abuse, and may be enforced by your code (ASP.NET Core has rate-limiting middleware), by a gateway such as Azure API Management, or by a CDN.
+
+<Callout label="Watch out">ASP.NET Core's rate-limiting middleware rejects requests with **503**, not 429, unless you set `RejectionStatusCode = StatusCodes.Status429TooManyRequests` in its options. Clients and monitoring treat 503 as "the service is down", so set it.</Callout>
+
+## 5xx: server errors
+
+### 500 Internal Server Error
+
+Something went wrong in the server's own code: an unhandled exception, a null reference, a failed query that nobody caught. 500 is the generic "the server broke" code. It should never be returned on purpose for a client mistake. If an endpoint throws because the input was bad, that is a missing validation check: the client should have received a 4xx.
+
+A 500 response must never leak internal details (stack traces, SQL, connection strings) to the client. ASP.NET Core shows a detailed error page only in the Development environment.
+
+### 502 Bad Gateway
+
+Here a new idea is needed. Between a client and your code there are often **intermediaries**: a reverse proxy, a load balancer or a gateway, such as Azure Front Door, Azure Application Gateway, Azure API Management, or the front end of Azure App Service. Part 14 covers them properly. For status codes, what matters is that such a machine **receives your client's request, forwards it to your app, and relays your app's response back**.
+
+A **502** comes from such an intermediary. It means: "I am a gateway, I tried to get a response from the server behind me, and what I got back was invalid, or the connection failed." Typical causes: your app crashed or is restarting, it closed the connection mid-response, or the gateway cannot reach it at all.
+
+### 503 Service Unavailable
+
+"The server cannot handle the request right now, but will probably be able to later." Causes include deliberate maintenance, overload, a stopped app, or a health check marking every copy as unhealthy. It may include `Retry-After`. Your app can return 503 itself (for example, when a database it depends on is down), and gateways return it when no healthy backend is available.
+
+### 504 Gateway Timeout
+
+Also from an intermediary: "I forwarded the request, and the server behind me did not answer in time." The gateway gave up waiting. The app may well still be working on the request, and may even finish it after the client has received the 504. That is one more reason non-idempotent operations need the idempotency keys from Part 4: the client cannot tell whether the work happened.
+
+## Who produces which code
+
+When something fails, the code helps answer **which machine** failed. A request to PhotoDrop may cross several layers, and each can answer on its own:
+
+```text
+ Client ---> CDN / Front Door ---> Gateway (APIM) ---> App Service front end ---> Your ASP.NET Core app
+```
+
+| Code | Usually produced by |
+| --- | --- |
+| 200, 201, 204, 400, 404, 409, 415, 422 | Your code (or the framework on its behalf) |
+| 401, 403 | Your authentication and authorization middleware, or a gateway that checks tokens or keys first |
+| 405 | The framework's routing, before your code |
+| 301, 307, 308 | Your app, or a platform setting such as HTTPS Only, or the CDN |
+| 304 | Caches, CDNs and static file middleware |
+| 429 | A gateway's rate limit, a CDN, or rate-limiting middleware |
+| 500 | Your code (an unhandled exception) |
+| 502, 504 | An intermediary that could not get a good or timely answer from the next hop |
+| 503 | Either: your app on purpose, or a platform with no healthy instance |
+
+Two practical tips follow:
+
+- **Look at who sent the response.** Gateway-generated errors often have a different body (an HTML page from the platform rather than your JSON) and different headers (such as a `Server` header naming the gateway, or a gateway-specific request ID). If your app never logged the request, something in front of it answered.
+- **A 502 or 504 is a clue, not a diagnosis.** It tells you the gateway is fine and the next hop is not. Check whether your app is running, whether it crashed, and how long the request took.
+
+## Problem details: a standard shape for errors
+
+A status code says **what kind** of error happened. A client usually needs more: which field was invalid, why the conflict occurred. Before standards existed, every API invented its own error JSON, and every client had to learn each one.
+
+**RFC 9457**, "Problem Details for HTTP APIs", defines a standard shape, sent with the media type **`application/problem+json`**:
+
+```text
+HTTP/1.1 409 Conflict
+Content-Type: application/problem+json
+
+{
+  "type": "https://photodrop.example/problems/album-name-taken",
+  "title": "An album with this name already exists.",
+  "status": 409,
+  "detail": "You already have an album called 'Garden'. Choose another name.",
+  "instance": "/albums"
+}
+```
+
+The standard members:
+
+- **`type`**: a URI identifying the **kind** of problem. Clients can branch on it. It may point to documentation. If omitted, it defaults to `about:blank`, meaning "nothing more than the status code".
+- **`title`**: a short, human-readable summary of that kind of problem. The same for every occurrence.
+- **`status`**: the HTTP status code, repeated for convenience (useful when the body is logged separately from the response).
+- **`detail`**: a human-readable explanation of **this** occurrence.
+- **`instance`**: a URI identifying this particular occurrence, such as the request path or an error ID.
+
+APIs may add their own members (**extensions**). A common one is `errors`, listing validation failures per field.
+
+<Callout label="Watch out">`detail` is for helping the client fix the problem, not for debugging the server. Never put exception messages, stack traces or internal identifiers that reveal your infrastructure into a problem details response. Log those on the server, and include a correlation ID instead.</Callout>
+
+### ProblemDetails in ASP.NET Core
+
+ASP.NET Core has a `ProblemDetails` class that matches the RFC, and can produce problem details for errors automatically. In `Program.cs`:
+
+```csharp
+builder.Services.AddProblemDetails();
+
+var app = builder.Build();
+
+app.UseExceptionHandler();   // unhandled exceptions -> 500 problem details
+app.UseStatusCodePages();    // empty 4xx/5xx responses -> problem details bodies
+```
+
+With these lines, an unhandled exception becomes a 500 with a problem details body instead of an empty response, and an empty 404 gets a body too. Endpoints can return problem details deliberately:
+
+```csharp
+app.MapPost("/albums", (CreateAlbum request, AlbumStore store) =>
+{
+    if (store.NameExists(request.Name))
+    {
+        return Results.Problem(
+            statusCode: StatusCodes.Status409Conflict,
+            title: "An album with this name already exists.",
+            detail: $"You already have an album called '{request.Name}'.",
+            type: "https://photodrop.example/problems/album-name-taken");
+    }
+
+    var album = store.Create(request.Name);
+    return Results.Created($"/albums/{album.Id}", album);
+});
+```
+
+The default problem details for a plain 404 look like this:
+
+```text
+{
+  "type": "https://tools.ietf.org/html/rfc9110#section-15.5.5",
+  "title": "Not Found",
+  "status": 404,
+  "traceId": "00-6c1b2e...-01"
+}
+```
+
+ASP.NET Core fills `type` with a link to the status code's section in the HTTP standard, and adds a `traceId` extension that matches the request's ID in your logs. Validation failures from `[ApiController]` use a subclass, `ValidationProblemDetails`, with an `errors` object listing each invalid field.
+
+The problem details service only writes JSON when the request's `Accept` header allows it; a client that asks only for HTML will not get JSON error bodies.
+
+## Hands-on: read status codes from the outside
+
+httpbin.org has an endpoint, `/status/{code}`, that returns whatever status you ask for, which makes it ideal for practice. Keep the request rate low; it is a shared service.
+
+### curl.exe -w
+
+curl's `-w` ("write out") option prints chosen details after the transfer. `%{http_code}` is the status code. Combined with `-s` (silent) and `-o NUL` (discard the body), you get just the number:
+
+```powershell
+curl.exe -s -o NUL -w "%{http_code}\n" https://httpbin.org/status/201
+curl.exe -s -o NUL -w "%{http_code}\n" https://httpbin.org/status/404
+curl.exe -s -o NUL -w "%{http_code}\n" https://httpbin.org/status/503
+```
+
+```text
+201
+404
+503
+```
+
+This is handy in scripts and health checks. Note that curl does **not** treat 4xx or 5xx as a failure by default: the command succeeds because an HTTP response arrived. Add `--fail` if you want curl to exit with an error code for 4xx and 5xx.
+
+curl also does not follow redirects unless asked. Compare:
+
+```powershell
+curl.exe -s -o NUL -w "%{http_code} -> %{redirect_url}\n" https://httpbin.org/redirect/2
+curl.exe -s -L -o NUL -w "%{http_code} after %{num_redirects} redirects: %{url_effective}\n" https://httpbin.org/redirect/2
+```
+
+```text
+302 -> https://httpbin.org/relative-redirect/1
+200 after 2 redirects: https://httpbin.org/get
+```
+
+Without `-L`, curl shows the redirect itself. With `-L`, it follows the chain and reports where it ended. Add `-v` to watch each hop's `Location` header.
+
+### Invoke-WebRequest: PowerShell 7 and Windows PowerShell 5.1
+
+Windows ships with **Windows PowerShell 5.1**. **PowerShell 7** is the newer, cross-platform version, installed separately (its command is `pwsh`). They handle error status codes differently.
+
+By default, both treat any 4xx or 5xx response as an **error**: the cmdlet throws instead of returning the response. That is inconvenient when the error response is exactly what you want to see.
+
+**In PowerShell 7**, the `-SkipHttpErrorCheck` parameter turns that off. Error responses are returned like successful ones:
+
+```powershell
+$r = Invoke-WebRequest -Uri https://httpbin.org/status/404 -SkipHttpErrorCheck
+$r.StatusCode
+$r.StatusDescription
+```
+
+```text
+404
+Not Found
+```
+
+You can then read `$r.Headers` and `$r.Content` as usual, for example to see a problem details body or a `Retry-After` header. `Invoke-RestMethod` accepts `-SkipHttpErrorCheck` too, together with `-StatusCodeVariable` to capture the code.
+
+**In Windows PowerShell 5.1**, `-SkipHttpErrorCheck` does not exist. Catch the exception and read the response from it:
+
+```powershell
+try {
+    Invoke-WebRequest -Uri https://httpbin.org/status/404 -UseBasicParsing
+}
+catch {
+    $response = $_.Exception.Response
+    [int]$response.StatusCode
+    $response.StatusCode
+}
+```
+
+```text
+404
+NotFound
+```
+
+`$_.Exception.Response` is the .NET response object; casting its `StatusCode` to `[int]` gives the number, and without the cast you get the name. To check which version you are running, look at `$PSVersionTable.PSVersion`.
+
+### Edge DevTools: the Status column
+
+In the Network tool (F12, then **Network**), the **Status** column shows each request's code. A few things to notice:
+
+- Failed requests (4xx and 5xx) are shown in **red**, which makes them easy to spot on a busy page.
+- Visit `http://example.com` with DevTools open and **Preserve log** ticked (otherwise the list clears on navigation). If the browser upgrades the request to HTTPS, you will see the redirect as its own row, with a 3xx status (sometimes `307 Internal Redirect`, which is the browser's own upgrade rather than a response from the server).
+- Reload a page that was already loaded and look for `304` rows: the browser asked "has this changed?" and the server said no. Rows marked "(memory cache)" or "(disk cache)" did not go to the network at all.
+- Select a row and look at **Headers**: the general section shows the status code and the **Remote Address**, which tells you which server (or CDN edge) actually answered.
+
+Clicking the **Status** column header sorts by code, which is a quick way to group every error together.
+
+## Further reading
+
+- [HTTP response status codes (MDN)](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status): every code, with a short explanation and browser behavior.
+- [RFC 9110: HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110): section 15 defines the status codes and their rules.
+- [RFC 9457: Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457): the standard error format.
+- [Handle errors in ASP.NET Core (Microsoft Learn)](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/error-handling): `AddProblemDetails`, the exception handler and status code pages.
+- [Invoke-WebRequest (Microsoft Learn)](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/invoke-webrequest): parameters including `-SkipHttpErrorCheck`.
+
+## Common questions
+
+**Should an API return 200 with an error message in the body?**
+No. Some older APIs return 200 for everything and put `"success": false` in the body, but then every tool that relies on status codes (HttpClient's `EnsureSuccessStatusCode`, retry policies, caches, monitoring, browser DevTools) believes the request succeeded. Use a proper 4xx or 5xx code and put the explanation in a problem details body.
+
+**Is 401 or 403 right when a token has expired?**
+401. An expired token means the server can no longer confirm who you are, and the fix is to obtain a new token and retry. 403 is for a caller whose identity is known and valid but who lacks permission, where a new token would not change the answer. Part 9 covers this in detail.
+
+**When should an API return 404 instead of 403?**
+When revealing that a resource exists would itself leak information, such as another user's private album, an account, or an internal admin route. Answering 404 makes "exists but not yours" look exactly like "does not exist". When the caller can legitimately know the resource exists but cannot perform this particular action, 403 is clearer and easier to debug.
+
+**What is the difference between 500 and 503?**
+500 means the server tried to handle the request and failed unexpectedly, usually a bug. 503 means the server is temporarily unable to handle requests at all, such as during maintenance, overload or a missing dependency, and that trying later should work. Retry policies commonly retry 503 (respecting `Retry-After`) but treat 500 with more caution.
+
+**Why does a 502 appear when the code never returns 502?**
+Because your code did not produce it. A 502 comes from an intermediary in front of your app (App Service's front end, a load balancer, a gateway or a CDN) when the response from your app was invalid or the connection to it failed. Check whether the app is running, whether it crashed during the request, and the platform's logs rather than only your application's logs.
+
+**Should validation errors be 400 or 422?**
+Either is defensible. 400 is the long-standing general choice and what ASP.NET Core returns by default. 422 is more precise for "the format was fine but the values are invalid". What matters is choosing one, documenting it, and returning a problem details body listing the invalid fields either way.
+
+**Do clients follow redirects automatically?**
+Browsers always do. `HttpClient` in .NET follows redirects by default, up to a limit, but will not follow a redirect from HTTPS to HTTP. curl only follows them with `-L`. PowerShell's `Invoke-WebRequest` follows them by default. When debugging a redirect, turn following off (curl without `-L`, or DevTools with Preserve log) so you can see each hop.
+
+**Why does a client crash on a successful DELETE?**
+Probably because it received `204 No Content` and tried to parse an empty body as JSON. A 204 never has a body. Check the status code before reading the body, or check `Content-Length` and `Content-Type` first.
+
+**Does the reason phrase have to match the code?**
+No. `HTTP/1.1 404 Not Found` and `HTTP/1.1 404 Nope` mean the same thing to every client, because only the number counts. That is also why HTTP/2 and HTTP/3 can drop the phrase entirely without losing anything.

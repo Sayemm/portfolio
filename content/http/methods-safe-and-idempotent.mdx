@@ -1,0 +1,414 @@
+---
+title: "Methods: safe, idempotent and why retries depend on it"
+date: 2026-12-05
+status: written
+minutes: 21
+order: 4
+lead: "The method is the verb of a request: GET, HEAD, POST, PUT, PATCH, DELETE or OPTIONS. This part explains what each one means, defines the two properties that matter most (safe and idempotent) with PhotoDrop examples, shows why browsers, proxies and retry logic depend on them, introduces idempotency keys for POST, and sends every method from a Visual Studio .http file and from PowerShell."
+---
+
+Part 2 showed that a request line starts with a **method**, such as `GET` or `POST`. It would be easy to treat the method as a label that the server code reads and then does whatever it likes. Technically, a server can do that. But the method is also a **promise** to everything else on the path: the browser, caches, proxies, load balancers, retry libraries and crawlers. Each of them makes decisions based on what the method promises. Choosing the wrong method breaks those decisions in quiet, expensive ways.
+
+This part covers the seven methods an API developer uses, and the two properties that make them different.
+
+## The problem: networks fail halfway
+
+Imagine the PhotoDrop phone app uploads a photo on a train. The app sends the request. Then the train enters a tunnel and the connection drops. The app never receives a response.
+
+What happened on the server? There are three possibilities, and the app cannot tell which:
+
+1. The request never arrived. No photo was saved.
+2. The request arrived and the photo was saved, but the response was lost on the way back.
+3. The request arrived and the server was still processing it when the connection dropped.
+
+Should the app send the request again? If case 1 is true, yes, or the photo is lost. If case 2 is true, sending again creates **a duplicate photo**. The app has to decide without knowing.
+
+For some requests the answer is easy: "rename album 42 to Holiday 2026" can be sent again without worry, because doing it twice leaves the album with the same name. For others, such as "upload this photo" or "pay for a subscription", repeating can cause real harm. HTTP gives names to this difference, and each method declares which side it is on.
+
+## Two properties: safe and idempotent
+
+### Safe
+
+A method is **safe** if the client is not asking the server to change anything. It is read-only from the client's point of view.
+
+`GET /albums/42` is safe: it asks to see album 42, not to change it. The server may still do things as a side effect, such as writing a log line or counting a view, but the client did not request those effects and is not responsible for them.
+
+Safety matters because many programs send safe requests **without asking anyone**:
+
+- A browser **prefetches** links it thinks you might click.
+- A search engine's **crawler** follows every link it finds.
+- A link preview in a chat app fetches the URL to show a thumbnail.
+- An antivirus scanner may open links in emails to check them.
+
+All of them assume a GET is harmless. If PhotoDrop exposed `GET /albums/42/delete`, a crawler or an email scanner could delete albums simply by following links. This has happened to real applications.
+
+### Idempotent
+
+A method is **idempotent** if sending the same request several times has the same intended effect on the server as sending it once.
+
+The word comes from mathematics, where an idempotent operation gives the same result no matter how many times it is applied. "Set the volume to 5" is idempotent: press it ten times and the volume is still 5. "Turn the volume up by 1" is not.
+
+With PhotoDrop:
+
+- **Setting an album's name twice is idempotent.** "Set album 42's name to Holiday 2026", sent twice, leaves album 42 named Holiday 2026. The second request changes nothing.
+- **Uploading a photo twice is not idempotent.** "Add this photo to album 42", sent twice, can leave two copies of the photo in the album.
+- **Deleting a photo twice is idempotent.** After the first request, photo 7 is gone. After the second, it is still gone. The **responses** may differ (the first may say 204 No Content, the second 404 Not Found), but the effect on the server is the same: the photo does not exist. Idempotency is about the effect, not the response.
+
+Every safe method is automatically idempotent: if nothing is changed, doing it ten times changes nothing either. The reverse is not true: DELETE changes things, but repeating it is harmless.
+
+The practical meaning: **an idempotent request can be retried after a failure without thinking.** That answers the train-tunnel question for half of all requests.
+
+## The methods
+
+### GET: retrieve a resource
+
+`GET` asks for the current representation of a resource: "send me album 42". It is the method a browser uses when you type a URL or click a link.
+
+```text
+GET /albums/42 HTTP/1.1
+Host: api.photodrop.example
+```
+
+- Safe: yes. Idempotent: yes.
+- Request body: none (see "GET with a body" below).
+- Responses to GET can be **cached**, by the browser and by shared caches, which is a large part of why the web is fast. Part 6 covers caching headers.
+
+### HEAD: GET without the body
+
+`HEAD` is identical to GET, except the server sends only the status line and headers, never the body. It answers questions such as "does this photo exist?", "how big is it?" or "has it changed?" without downloading it.
+
+```text
+HEAD /photos/7/original HTTP/1.1
+Host: api.photodrop.example
+```
+
+```text
+HTTP/1.1 200 OK
+Content-Type: image/jpeg
+Content-Length: 4718302
+```
+
+The response says the photo is a 4.7 MB JPEG, but no body follows. Notice that `Content-Length` here describes the body a GET **would** return. Safe: yes. Idempotent: yes.
+
+### POST: submit data to be processed
+
+`POST` sends data to a resource and asks it to **process** that data according to its own rules. It is the most general method, and the meaning depends entirely on the endpoint. Typical uses:
+
+- Create a new item in a collection, where the server picks the ID: `POST /albums` with `{"name":"Garden"}`, answered with `201 Created` and a `Location` header pointing at `/albums/57` (Part 2).
+- Upload a photo into an album: `POST /albums/42/photos` with the image in the body.
+- Trigger an action that is not simply "create" or "replace": `POST /albums/42/share`, `POST /orders/9/cancel`.
+- Submit an HTML form (Part 7).
+
+- Safe: no. Idempotent: **no**. Sending the same POST twice may create two albums, two photos or two payments.
+
+Because POST is not idempotent, browsers protect it. Refresh a page that was the result of a form POST, and the browser asks whether to "resend" or "confirm form resubmission" before repeating it. Many websites avoid that prompt by answering a POST with a redirect to a normal GET page (the "Post/Redirect/Get" pattern; Part 5 covers redirect codes).
+
+### PUT: create or replace at a known URL
+
+`PUT` says: "make the resource at this URL look exactly like this." The client sends the **complete** new representation, and the server stores it at that URL, replacing whatever was there, or creating it if nothing was.
+
+```text
+PUT /albums/42 HTTP/1.1
+Host: api.photodrop.example
+Content-Type: application/json
+
+{"name":"Holiday 2026","description":"Two weeks by the sea","visibility":"private"}
+```
+
+- Safe: no. Idempotent: **yes**. Sending this twice leaves album 42 exactly as described.
+
+Two consequences follow from "replace completely":
+
+- **Fields you leave out are cleared** (or set to defaults). If the PUT above omitted `description`, a strict API would remove the description. That surprises many beginners, and it is why PUT requires sending the whole thing.
+- **The client chooses the URL.** With PUT, the client names the resource; with POST to a collection, the server names it. PUT suits cases where the client knows the identifier, such as a user's settings at `/users/me/settings`, or a photo stored under a name the client picked.
+
+### PATCH: change part of a resource
+
+`PATCH` sends a **description of changes** rather than a full replacement: "change only the name of album 42."
+
+```text
+PATCH /albums/42 HTTP/1.1
+Host: api.photodrop.example
+Content-Type: application/merge-patch+json
+
+{"name":"Holiday 2026"}
+```
+
+Everything not mentioned stays as it was. This particular format, **JSON Merge Patch** (`application/merge-patch+json`), means "merge these fields into the resource". Another standard format, **JSON Patch** (`application/json-patch+json`), sends a list of operations such as "replace `/name` with this value" or "add an item to this array". Many APIs simply accept plain `application/json` and treat it as merge-style.
+
+- Safe: no. Idempotent: **not guaranteed**. The merge example above happens to be idempotent (setting a name twice). But a patch such as "append a tag" or "increment the view count by one" is not. Since the method cannot promise it, clients and libraries must treat PATCH as non-idempotent and not retry it automatically.
+
+### DELETE: remove a resource
+
+`DELETE` asks the server to remove the resource at the URL.
+
+```text
+DELETE /albums/42/photos/7 HTTP/1.1
+Host: api.photodrop.example
+```
+
+- Safe: no. Idempotent: **yes**, as shown earlier: the photo is gone after one request or after five.
+
+Typical responses are `204 No Content` (done, nothing to say) or `200 OK` with a body describing the result. Whether a repeated DELETE returns 204 again or 404 is a design choice; both are consistent with idempotency. A server may also implement DELETE as a "soft delete" that hides the item rather than erasing it; from the client's point of view, the resource is gone.
+
+### OPTIONS: what is allowed here?
+
+`OPTIONS` asks what the server supports for a URL, without acting on the resource. A response can include an `Allow` header listing the methods the URL accepts.
+
+- Safe: yes. Idempotent: yes.
+
+In practice, most developers meet OPTIONS for one reason: browsers send it automatically as a **preflight** request before certain cross-origin requests, to ask "would you accept this request from that website?". Part 10 explains CORS and the preflight in detail. When you see OPTIONS requests in DevTools that your code never sent, that is why.
+
+### Others you may see
+
+`TRACE` (echo the request back, almost always disabled for security reasons) and `CONNECT` (open a tunnel through a proxy, used for HTTPS through proxies, Part 14) complete the original set. A newer method, **QUERY** (RFC 10008, published in 2026), is described at the end of the next section.
+
+## Summary table
+
+| Method | Typical PhotoDrop use | Body in request | Safe | Idempotent |
+| --- | --- | --- | --- | --- |
+| GET | List albums, get a photo | No | Yes | Yes |
+| HEAD | Check a photo's size | No | Yes | Yes |
+| OPTIONS | Preflight before a cross-origin call | Rarely | Yes | Yes |
+| PUT | Replace album 42's details | Yes | No | Yes |
+| DELETE | Remove photo 7 | Rarely | No | Yes |
+| POST | Create an album, upload a photo | Yes | No | No |
+| PATCH | Rename album 42 only | Yes | No | Not guaranteed |
+
+<Callout label="Watch out">These properties are **promises the server makes by choosing the method**. HTTP cannot enforce them. If you write a GET endpoint that deletes data, or a PUT endpoint that appends a new row every time, nothing stops you, but every browser, cache, proxy and retry library will behave as though you kept the promise. Make the method match what the endpoint really does.</Callout>
+
+## Why retries, browsers and proxies depend on this
+
+Several kinds of software read the method and act on it without any knowledge of your application.
+
+- **Retry logic.** A resilience library such as Polly, or the standard resilience handler in .NET (`Microsoft.Extensions.Http.Resilience`), retries requests after timeouts and transient failures. Retrying a GET, PUT or DELETE is harmless. Retrying a POST blindly can duplicate whatever it did, so careful configurations only retry idempotent methods, or POSTs that carry an idempotency key (next section).
+- **HTTP clients and proxies after a dropped connection.** The HTTP/1.1 standard allows a client or proxy to automatically repeat an idempotent request when a connection fails before the response arrives, and advises against doing so for non-idempotent ones. Load balancers in front of your API may do the same against a different copy of your server.
+- **Browsers.** They prefetch and preload safe requests, re-send GETs when you press Back or refresh without asking, and prompt before re-sending a POST.
+- **Caches.** Responses to GET (and HEAD) can be stored and reused. Responses to POST, PUT, PATCH and DELETE are not reused for later requests, and a successful unsafe request to a URL tells caches to throw away what they stored for it.
+- **Crawlers and link scanners.** They follow links, which means they send GETs, and assume GETs change nothing.
+
+## Making POST safe to retry: idempotency keys
+
+Back to the train tunnel. The PhotoDrop app uploads a photo with POST, the connection drops, and the app does not know whether the photo was saved. Retrying risks a duplicate; not retrying risks losing the photo.
+
+The common solution is an **idempotency key**. The client generates a unique value (usually a random GUID) **once** for the operation, and sends it in a header with the request:
+
+```text
+POST /albums/42/photos HTTP/1.1
+Host: api.photodrop.example
+Idempotency-Key: 6f1c2b9e-3d7a-4e55-9a0b-2c8f1d4e7a31
+Content-Type: image/jpeg
+Content-Length: 4718302
+
+...photo bytes...
+```
+
+The server keeps a record of keys it has seen recently, along with the response it gave:
+
+1. **First request with this key**: process it normally (save the photo), store the key with the response (`201 Created`, photo ID 812), and return it.
+2. **The same key arrives again** (the client retried after the tunnel): do not save another photo. Look up the stored response and return it again: `201 Created`, photo ID 812.
+3. **A different key**: a genuinely new upload, processed normally.
+
+Now the client can retry as often as it needs with the **same key**, and the upload happens at most once. The POST has been made idempotent by agreement between client and server.
+
+A few details make this work in practice:
+
+- The client must generate the key **before the first attempt** and reuse it for every retry of that one operation. A new key per attempt defeats the purpose.
+- The server keeps keys for a limited time, such as 24 hours, then forgets them.
+- If the same key arrives with a **different** body, the client has made a mistake; servers usually reject that with an error rather than guess.
+- If the same key arrives while the first request is still being processed, the server should not run it twice; it can make the second request wait, or answer with a conflict error.
+
+Payment APIs popularized this pattern, and the `Idempotency-Key` header name is widely used; the IETF has been working on standardizing it. In .NET, the server side is usually a small piece of middleware or a filter backed by a cache or a database table.
+
+## GET with a body is a bad idea
+
+Sometimes a search needs more parameters than fit comfortably in a query string: a long list of album IDs, a date range, several tags. It is tempting to send a JSON body with a GET.
+
+HTTP's rules say a body on a GET has **no defined meaning**. Some servers read it, many ignore it, and some proxies, caches and client libraries drop it or reject the request. A cache that stores GET responses keys them by URL, so two GETs with different bodies would wrongly share one cached answer. Browsers' `fetch` API refuses to send a GET with a body at all.
+
+The usual options are:
+
+- **Keep it in the query string** if it fits (Part 3 covered length limits).
+- **Use POST** to a search endpoint, such as `POST /photos/search` with the criteria in the body. This is the common, pragmatic choice. The cost is that the request is no longer marked safe, so it is not cached or retried automatically.
+- **Use QUERY**, the method standardized in RFC 10008 in 2026 for exactly this case: a request with a body that is safe and idempotent. Support in servers, proxies and libraries is still arriving, so check before relying on it.
+
+## Hands-on: send every method
+
+### A public echo service: httpbin.org
+
+To practise methods without building an API first, use an **echo service**: a server that replies by describing the request it received. **httpbin.org** is a long-running free one. Its `/anything` endpoint accepts any method and any path below it, and returns JSON with the method, headers, query and body it saw. First check that it works:
+
+```powershell
+curl.exe -s https://httpbin.org/anything/albums/42
+```
+
+If you see JSON containing `"method": "GET"`, it is up. Please keep the request rate low: it is a shared public service, with a published limit of a couple of requests per second.
+
+### Visual Studio .http files
+
+An **`.http` file** is a plain text file containing HTTP requests in almost exactly the raw format from Part 2. Visual Studio (2022 version 17.8 or later, with the ASP.NET and web development workload) shows a **Send Request** link above each request; click it, and the response appears in a pane beside the editor. Because the file is text, it lives in source control next to your API, and teammates can run the same requests. VS Code has a similar format through the REST Client extension, which inspired Visual Studio's version.
+
+Create one: in Solution Explorer, right-click a project (any ASP.NET Core project works; for a scratch file, create an empty one), choose **Add**, **New Item**, and pick **HTTP File**. Name it `methods.http` and paste:
+
+```text
+@host = https://httpbin.org/anything
+@album = 42
+
+### List albums (safe, idempotent)
+GET {{host}}/albums
+Accept: application/json
+
+### Check a photo without downloading it
+HEAD {{host}}/photos/7
+
+### Create an album (not idempotent)
+POST {{host}}/albums
+Content-Type: application/json
+
+{
+  "name": "Garden"
+}
+
+### Replace album 42 completely (idempotent)
+PUT {{host}}/albums/{{album}}
+Content-Type: application/json
+
+{
+  "name": "Holiday 2026",
+  "description": "Two weeks by the sea",
+  "visibility": "private"
+}
+
+### Rename album 42 only
+PATCH {{host}}/albums/{{album}}
+Content-Type: application/merge-patch+json
+
+{
+  "name": "Holiday 2026"
+}
+
+### Delete photo 7 (idempotent)
+DELETE {{host}}/albums/{{album}}/photos/7
+
+### Upload with an idempotency key
+POST {{host}}/albums/{{album}}/photos
+Idempotency-Key: {{$guid}}
+Content-Type: application/json
+
+{
+  "fileName": "beach.jpg"
+}
+```
+
+The syntax, piece by piece:
+
+- **`@name = value`** defines a variable. **`{{name}}`** uses it. Changing `@host` once points every request at a different server, such as your own API on `https://localhost:7181` later.
+- **`###`** separates requests. Text after `###` on the same line works as a label.
+- Each request is a **request line** (`METHOD URL`, optionally followed by a version), then **headers** on the lines directly below it with no blank lines between, then a **blank line**, then the **body**. The same four pieces as Part 2.
+- Lines starting with `#` or `//` are comments.
+- **`{{$guid}}`** is a built-in that generates a new GUID each time. Other built-ins include `{{$randomInt}}` and `{{$datetime iso8601}}`.
+
+Click **Send Request** above the PUT. The response pane shows the status, headers and body. In the body, httpbin reports back:
+
+```text
+{
+  "args": {},
+  "data": "{\n  \"name\": \"Holiday 2026\",\n  ...}",
+  "headers": {
+    "Content-Type": "application/json",
+    "Host": "httpbin.org",
+    ...
+  },
+  "json": {
+    "description": "Two weeks by the sea",
+    "name": "Holiday 2026",
+    "visibility": "private"
+  },
+  "method": "PUT",
+  "url": "https://httpbin.org/anything/albums/42"
+}
+```
+
+The method, the path and the parsed body all arrived as written. Send the HEAD request and notice the response pane shows headers but an empty body. Send the last POST twice and compare the `Idempotency-Key` header httpbin echoes back: different each time, because `{{$guid}}` runs per send. In a real client, the key is created once per operation and reused for its retries.
+
+<Callout label="Watch out">`.http` files are often committed to source control. Never paste a real token or API key into one. Visual Studio supports environment files (`http-client.env.json`, with a `.user` variant that is not committed) and can read values from user secrets or Azure Key Vault instead.</Callout>
+
+### Invoke-RestMethod -Method
+
+PowerShell's `Invoke-RestMethod` sends a request and, if the response is JSON, turns it straight into PowerShell objects. The `-Method` parameter picks the HTTP method:
+
+```powershell
+$r = Invoke-RestMethod -Method Put -Uri https://httpbin.org/anything/albums/42 `
+    -ContentType "application/json" -Body '{"name":"Holiday 2026"}'
+$r.method
+$r.json
+```
+
+```text
+PUT
+
+name
+----
+Holiday 2026
+```
+
+Because the response was parsed, `$r.method` and `$r.json.name` are ordinary properties. Try the others:
+
+```powershell
+Invoke-RestMethod -Method Delete -Uri https://httpbin.org/anything/albums/42/photos/7 | Select-Object method, url
+Invoke-RestMethod -Method Post -Uri https://httpbin.org/anything/albums `
+    -Headers @{ "Idempotency-Key" = [guid]::NewGuid().ToString() } `
+    -ContentType "application/json" -Body '{"name":"Garden"}' | Select-Object method, headers
+```
+
+For HEAD, use `Invoke-WebRequest`, which returns the status and headers rather than trying to parse a body that is not there:
+
+```powershell
+$h = Invoke-WebRequest -Method Head -Uri https://httpbin.org/get -UseBasicParsing
+$h.StatusCode
+$h.Headers["Content-Length"]
+$h.Content.Length
+```
+
+```text
+200
+251
+0
+```
+
+The server reports what a GET's body length **would** be (251 bytes), while the content actually received is empty. That is HEAD exactly as described.
+
+`-UseBasicParsing` matters only in Windows PowerShell 5.1, where it stops the cmdlet from trying to parse HTML with the old Internet Explorer engine; in PowerShell 7 it is accepted and ignored.
+
+## Further reading
+
+- [RFC 9110: HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110): section 9 defines every method and the safe and idempotent properties.
+- [Idempotent (MDN glossary)](https://developer.mozilla.org/en-US/docs/Glossary/Idempotent): a short definition with the DELETE-returns-404 example.
+- [RFC 10008: The HTTP QUERY Method](https://www.rfc-editor.org/rfc/rfc10008): the safe, idempotent method with a body.
+- [Use .http files in Visual Studio (Microsoft Learn)](https://learn.microsoft.com/en-us/aspnet/core/test/http-files): the full `.http` syntax, environment files and secrets.
+
+## Common questions
+
+**Should creating things use PUT or POST?**
+Use POST to a collection when the **server** decides the new item's ID: `POST /albums` returns `Location: /albums/57`. Use PUT when the **client** already knows the URL the item should live at, such as `PUT /users/me/avatar`. Most APIs create with POST and update with PUT or PATCH. Whichever you choose, PUT must stay idempotent: a second identical PUT must not create a second item.
+
+**Should updates use PUT or PATCH?**
+PUT replaces the whole resource, so the client must send every field, and anything left out is cleared. PATCH changes only what is sent. PATCH is friendlier for clients that only want to rename an album, and it avoids accidentally wiping fields the client did not know about. PUT is simpler to reason about and is idempotent by definition. Many APIs offer PATCH for edits and keep PUT for full replacements.
+
+**Why is DELETE idempotent if the second call returns 404?**
+Idempotency is about the effect on the server, not the response. After one DELETE, the photo is gone; after two, it is still gone. The state is the same either way. Different status codes for the first and second call are fine. What would break idempotency is a DELETE that, say, removed "the most recent photo" each time it was called.
+
+**Is a GET that writes a log entry still safe?**
+Yes. Safety is about what the client asked for, not about every byte the server writes. Logging, counting views or warming a cache are side effects the client did not request and is not responsible for. A GET that deletes, creates, charges or sends something on purpose is not safe, and that is what to avoid.
+
+**Do browsers really retry requests automatically?**
+Browsers and HTTP client libraries may resend an idempotent request if the connection drops before any response arrives, and browsers resend GETs when you refresh or navigate back. They do not silently resend POSTs; that is why you see the "confirm form resubmission" prompt. Your own retry policies in code should follow the same rule, unless a POST carries an idempotency key.
+
+**Where should the idempotency key come from?**
+From the client, generated once per logical operation, typically a new GUID when the user taps "Upload". The client stores it with the pending operation and reuses it for every retry of that operation. The server should never generate it, because the whole point is that the server can recognize a repeat of something the client already tried.
+
+**Why not just send everything as POST?**
+Technically yes, and some older APIs do. But you lose everything the other methods give for free: caching and prefetching for GET, safe automatic retries for PUT and DELETE, clear meaning in logs and documentation, and correct behavior from proxies and libraries. Reserve POST for operations that are genuinely not safe and not idempotent, or that do not fit another method.
+
+**What happens when a request uses a method the endpoint does not support?**
+The server should answer `405 Method Not Allowed`, with an `Allow` header listing the methods that URL does accept. ASP.NET Core does this automatically when a route exists but not for the method used. Part 5 covers 405 and the other status codes.

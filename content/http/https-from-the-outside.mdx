@@ -1,0 +1,339 @@
+---
+title: "HTTPS from the outside"
+date: 2026-12-05
+status: written
+minutes: 21
+order: 11
+lead: "Plain HTTP travels as readable text that anyone on the path can read and change. This part explains what TLS promises in its place, what HTTPS and the padlock really mean (and what they do not), how to read a certificate from the outside, why browsers reject some certificates, how a site forces HTTPS with redirects and HSTS, and how the ASP.NET Core development certificate fits in."
+---
+
+Every part so far has shown HTTP messages as plain text: a start line, some headers, a blank line, a body. Part 1 called that a strength, because a person can read and even type HTTP by hand. This part is about the other side of that strength. If a person can read it, so can every machine the message passes through.
+
+This part treats TLS, the protection that HTTPS adds, from the **outside**: what it promises, how to see it working, and what goes wrong. How it keeps those promises (the handshake, the keys, the maths) belongs to the Cryptography series: [Part 12](/notes/cryptography/certificates-and-chain-of-trust) explains certificates and the chain of trust, and [Part 13](/notes/cryptography/inside-the-tls-handshake) walks through the TLS handshake step by step. Nothing here depends on those parts. They open the box that this part keeps closed.
+
+## What plain HTTP exposes
+
+Picture a PhotoDrop user in a coffee shop, signed in to the web app, using the shop's open Wi-Fi. The browser sends this request to list albums:
+
+```text
+GET /albums HTTP/1.1
+Host: api.photodrop.example
+Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.abc123
+Accept: application/json
+```
+
+If this travels over plain HTTP, every byte of it, including the bearer token from Part 9, moves across the network as readable text. The Networking series showed that a message does not jump straight from a laptop to a server. It crosses the Wi-Fi radio, the shop's router, the shop's internet provider, several routers between providers, and finally the network in front of the server. Any one of those can see the bytes.
+
+Three kinds of people on that path can cause harm:
+
+- **Someone who reads.** Another customer on the same open Wi-Fi can capture the radio traffic with a free tool. The Networking series' ARP parts showed how a device on the same network can even trick others into sending traffic through it. They now hold the token and can call the API as that user until it expires.
+- **Someone who changes.** A network in the middle can alter the response before it arrives. Some hotel and airline networks have injected adverts into plain HTTP pages. An attacker can do the same with a script that steals passwords, or quietly swap the photo a user downloads.
+- **Someone who pretends.** If the network lies about where `api.photodrop.example` lives (DNS, from the Networking series, can be answered by whoever controls the network), the browser may be talking to an impostor without any way of knowing.
+
+None of this needs the server or the browser to have a bug. It is what "plain text on a shared path" means. Plain HTTP has no defence against any of it.
+
+## What TLS promises
+
+**TLS** (Transport Layer Security) is a protocol that sits between TCP and HTTP. It takes the bytes HTTP wants to send, protects them, and hands them to TCP. On the other side, it checks and unwraps them before HTTP sees them. Its older name was **SSL**, which is why people still say "SSL certificate"; every version of SSL is long retired, and TLS 1.2 and TLS 1.3 are the versions in use today.
+
+TLS makes three promises, which match the three people above:
+
+| Promise | Defends against | In plain words |
+| --- | --- | --- |
+| **Privacy** (confidentiality) | Someone who reads | Bytes on the wire look like random noise to anyone without the keys |
+| **Integrity** | Someone who changes | If any byte is altered in transit, the receiver notices and drops the connection |
+| **Authentication** of the server | Someone who pretends | The client gets proof that it is talking to the real `api.photodrop.example`, not an impostor |
+
+The third promise is the one beginners overlook, and it is the one that makes the other two worth anything. Encrypting a conversation with an impostor is useless. TLS proves the server's identity with a **certificate**, which the next sections look at from the outside.
+
+What TLS does **not** hide is worth knowing too:
+
+- **The server's IP address and port.** Routers must see them to deliver the packets at all.
+- **Usually, the host name.** The client normally names the site it wants at the very start of the connection, in a field called **SNI** (Server Name Indication), so a server with many sites knows which certificate to present. A newer extension can encrypt it, but many connections still send it readable.
+- **Sizes and timing.** An observer can see roughly how much data went each way, and when.
+- **DNS lookups**, unless the operating system uses encrypted DNS.
+
+So someone in the coffee shop can tell that a laptop talked to `api.photodrop.example` for about two minutes and downloaded about 40 MB. They cannot see which albums, which photos, or the token.
+
+## HTTPS is HTTP inside TLS
+
+**HTTPS** is not a different language from HTTP. It is the same HTTP messages, carried inside a TLS connection instead of directly inside TCP:
+
+```text
+Plain HTTP                         HTTPS
+
++------------------------+         +------------------------+
+| HTTP  (GET /albums...) |         | HTTP  (GET /albums...) |
++------------------------+         +------------------------+
+| TCP   (port 80)        |         | TLS   (encrypted)      |
++------------------------+         +------------------------+
+| IP                     |         | TCP   (port 443)       |
++------------------------+         +------------------------+
+                                   | IP                     |
+                                   +------------------------+
+```
+
+Two differences follow from that picture:
+
+1. **The scheme and the default port change.** Part 3 showed that the scheme in a URL decides how to connect. `http://` means "TCP to port 80 and speak HTTP". `https://` means "TCP to port 443, set up TLS, then speak HTTP inside it".
+2. **There is a setup step before the first request.** After the TCP handshake from the Networking series, the client and server run a **TLS handshake**: they agree on a TLS version and on algorithms, the server presents its certificate, the client checks it, and both sides derive fresh keys for this connection. Only then does the first HTTP request travel. With TLS 1.3 this setup normally costs one extra round trip.
+
+Everything else in this series is unchanged. Methods, status codes, headers, cookies and bodies all work exactly as before. The server's code usually does not know or care whether a request arrived over HTTP or HTTPS, which becomes important in Part 14.
+
+## The padlock, and what it does not mean
+
+When a page loads over HTTPS with a valid certificate, Edge shows a small icon at the left of the address bar. Selecting it shows "Connection is secure". That message means exactly three things: the connection is encrypted, it was not tampered with, and the certificate was valid for the host name in the address bar.
+
+It does **not** mean:
+
+- **The site is honest.** Anyone can get a certificate for a domain they control, for free and in minutes. A phishing site at `photodrop-login.example` can show the same "secure" message as the real `photodrop.example`. The padlock proves who you are talking to (by domain name), not whether they are good.
+- **The server is safe.** A site with a valid certificate can still leak its database, have bugs, or store passwords badly. TLS protects data while it travels, not after it arrives.
+- **Your own device is safe.** Malware on the laptop sees everything before it is encrypted.
+
+Browsers now treat HTTPS as the normal case and mark plain HTTP pages as "Not secure" instead. That is a better way to think about it: HTTPS is the minimum, not a badge.
+
+## Certificates from the outside
+
+A **certificate** is a small signed document that says, roughly, "the public key inside this document belongs to whoever controls these host names, from this date until that date", signed by an organisation the browser already trusts. That organisation is a **certificate authority (CA)**. How the signature and the chain of trust work is the subject of [Cryptography Part 12](/notes/cryptography/certificates-and-chain-of-trust). From the outside, a developer needs to read four things off a certificate:
+
+| Field | What it says | Why it matters |
+| --- | --- | --- |
+| **Subject** (issued to) | Who the certificate is for, often `CN=api.photodrop.example` | The traditional name field; browsers now rely on the SAN list instead |
+| **Subject Alternative Names (SAN)** | The full list of host names the certificate is valid for, such as `api.photodrop.example` and `photodrop.example`, or a wildcard like `*.photodrop.example` | The browser checks the host in the URL against this list. A wildcard covers one level only: `*.photodrop.example` covers `api.photodrop.example` but not `photodrop.example` or `a.b.photodrop.example` |
+| **Issuer** (issued by) | The CA that signed it | The browser must be able to trace this back to a CA it trusts |
+| **Validity** (not before, not after) | The dates the certificate is valid | Certificates expire on purpose, now within about a year, so a leaked key stops being useful |
+
+Certificates also carry a **chain**: the server sends its own certificate plus one or more **intermediate** certificates, which link it to a **root** certificate that is already installed in Windows or in the browser. If the server forgets to send an intermediate, some clients fail even though the certificate itself is fine.
+
+### Common certificate errors
+
+When any check fails, the browser stops before sending a single HTTP request and shows a full-page warning. The error code names the check that failed. These are the ones a developer meets in Edge:
+
+| Error | What failed | Typical cause |
+| --- | --- | --- |
+| `NET::ERR_CERT_DATE_INVALID` | Validity dates | The certificate expired (renewal was forgotten), or the laptop's clock is wrong |
+| `NET::ERR_CERT_COMMON_NAME_INVALID` | Name check | The host in the URL is not in the SAN list, for example browsing to `photodrop.example` with a certificate only for `www.photodrop.example` |
+| `NET::ERR_CERT_AUTHORITY_INVALID` | Chain of trust | A self-signed certificate, a company's private CA that this device does not trust, or a missing intermediate |
+| `NET::ERR_CERT_REVOKED` | Revocation | The CA cancelled the certificate early, usually because its key leaked |
+| `ERR_SSL_PROTOCOL_ERROR` or `ERR_SSL_VERSION_OR_CIPHER_MISMATCH` | The handshake itself | The server only offers an old TLS version or algorithm the browser refuses, or something that is not TLS answered on port 443 |
+
+<Callout label="Watch out">Clicking "Continue to site (unsafe)" switches off the third promise. The connection is still encrypted, but to whoever answered, which may be the very impostor the warning exists to catch. In code, the equivalent is a certificate validation callback that always returns true. It is a common shortcut in tutorials and a common cause of real breaches. Fix the certificate instead.</Callout>
+
+Command-line clients report the same failures in their own words. Windows PowerShell 5.1's `Invoke-WebRequest` says "Could not establish trust relationship for the SSL/TLS secure channel". `curl.exe` on Windows uses the Windows TLS library, called **Schannel**, so its errors start with `schannel:`, for example `SEC_E_UNTRUSTED_ROOT` for an untrusted chain.
+
+## Forcing HTTPS: redirects and HSTS
+
+A site can serve HTTPS and still be reached over plain HTTP, because people type `photodrop.example` without a scheme and old links use `http://`. Two tools close that gap.
+
+### Redirecting HTTP to HTTPS
+
+The first is a redirect, from Part 5. The server listens on port 80 only to answer every request with a redirect to the same URL on `https://`:
+
+```text
+GET /albums HTTP/1.1
+Host: photodrop.example
+
+HTTP/1.1 307 Temporary Redirect
+Location: https://photodrop.example/albums
+```
+
+In ASP.NET Core this is one line, `app.UseHttpsRedirection()`. By default it sends **307 Temporary Redirect** (which, unlike 302, tells the client to repeat the same method and body), and it needs to know the HTTPS port, which it finds from the server's configured addresses or from the `ASPNETCORE_HTTPS_PORT` setting.
+
+A redirect has a weakness: the very first request still travels in plain text. If that request carries a cookie or a token, it has already leaked, and an attacker in the coffee shop can answer it with their own response instead of the redirect. For an **API**, Microsoft's guidance is stricter: an API should not listen on plain HTTP at all, or should reject HTTP requests with 400, because API clients may not follow redirects and may already have sent a token in the clear.
+
+### HSTS
+
+The second tool is **HSTS** (HTTP Strict Transport Security), a response header that the server sends over HTTPS:
+
+```text
+Strict-Transport-Security: max-age=31536000; includeSubDomains
+```
+
+It tells the browser: "for the next `max-age` seconds (here one year), never contact this host over plain HTTP. If anyone asks for `http://`, change it to `https://` yourself before sending anything." While the policy is stored, the browser also refuses to let the user click through certificate warnings for that site. The `includeSubDomains` directive extends the rule to every subdomain.
+
+Three details matter:
+
+- **Browsers ignore the header if it arrives over plain HTTP**, because an attacker could forge it there. It only counts when it arrives over a verified HTTPS connection.
+- **It only protects visits after the first one.** The browser must see the header once. Browsers ship a **preload list** of domains that are HTTPS-only from the first visit; sites opt in through `hstspreload.org`, and the `preload` directive signals that wish.
+- **It is hard to undo.** If HTTPS breaks, visitors who stored the policy cannot fall back to HTTP until it expires. Microsoft's guidance is to start with a short `max-age` (hours, up to a day) and raise it to a year once HTTPS is proven stable.
+
+ASP.NET Core sends it with `app.UseHsts()`. The default `max-age` is 30 days, and it deliberately skips `localhost`, `127.0.0.1` and `[::1]`. The templates call it only outside Development, for the reason above: a browser that caches HSTS for `localhost` would make plain HTTP on any local project fail for weeks.
+
+```csharp
+var builder = WebApplication.CreateBuilder(args);
+var app = builder.Build();
+
+if (!app.Environment.IsDevelopment())
+{
+    app.UseHsts();             // Strict-Transport-Security on HTTPS responses
+}
+
+app.UseHttpsRedirection();     // 307 from http:// to https://
+
+app.MapGet("/", () => "PhotoDrop");
+app.Run();
+```
+
+HSTS is an instruction to **browsers**. Phone apps, desktop apps and scripts ignore it, which is one more reason APIs refuse plain HTTP instead of relying on it.
+
+## The ASP.NET Core development certificate
+
+A real certificate comes from a public CA for a domain you own. `localhost` is not a domain anyone owns, so no public CA will issue a certificate for it. Yet a developer wants to test over HTTPS locally, because cookies with the `Secure` attribute (Part 8), HSTS, redirects and some browser features only behave correctly over HTTPS.
+
+The .NET SDK solves this with a **development certificate**: a self-signed certificate for `localhost`, created on your machine the first time the SDK runs, and stored in your user certificate store. Kestrel, the ASP.NET Core web server, uses it automatically for any `https://localhost` address in Development.
+
+Because it is self-signed, no browser trusts it at first: Edge would show `NET::ERR_CERT_AUTHORITY_INVALID`. The one-time fix is to tell Windows to trust it, which copies it into your user's **Trusted Root Certification Authorities** store:
+
+```powershell
+dotnet dev-certs https --check --trust
+```
+
+`--check` looks for a valid development certificate and reports whether it is trusted, without changing anything:
+
+```text
+A trusted certificate was found: 3F2A...9C1B - CN=localhost - Valid from 2026-03-02 to 2027-03-02 - IsHttpsDevelopmentCertificate: true - IsExportable: true
+```
+
+If it is not yet trusted, run `dotnet dev-certs https --trust`. Windows shows a security prompt asking whether to install a certificate claiming to be "localhost"; that prompt is Windows protecting the trusted root store, and saying yes is what makes local HTTPS work. If the browser still complains (an old or expired certificate, typically after a year), the standard repair is:
+
+```powershell
+dotnet dev-certs https --clean
+dotnet dev-certs https --trust
+```
+
+then close every browser window and start again, because browsers cache certificate decisions.
+
+<NoteToSelf>The development certificate is trusted only on this machine, by this user. That is exactly right for localhost and exactly wrong for anything else. It must never be copied into a container image or a server: anyone who has its private key could impersonate localhost on any machine that trusts it.</NoteToSelf>
+
+## HTTPS in Azure App Service
+
+Azure App Service, the managed web hosting service, takes most of this work off the developer's hands:
+
+- **The default address is already HTTPS.** An app at `photodrop-api.azurewebsites.net` is covered by a Microsoft wildcard certificate for `*.azurewebsites.net` out of the box.
+- **HTTPS Only.** Under **Settings > Configuration > General settings**, the **HTTPS Only** switch makes App Service redirect every plain HTTP request to HTTPS before it reaches your code. The **Minimum TLS version** setting on the same page refuses clients that only speak old TLS versions; TLS 1.2 is the default. From the command line, the switch is `az webapp update --resource-group photodrop-rg --name photodrop-api --https-only true`.
+- **Custom domains and managed certificates.** For `api.photodrop.example`, the domain is added under **Custom domains**, and a certificate is bound to it. The simplest source is an **App Service managed certificate**: free, issued and renewed automatically by App Service, available from the Basic tier upwards. It has limits worth knowing: no wildcard names, and it cannot be exported for use elsewhere. Other options are importing a certificate from **Azure Key Vault** or uploading one bought from a CA.
+
+App Service also changes where TLS ends. Its front ends decrypt HTTPS and pass the request to your app as plain HTTP inside Azure's network, adding a header that records the original scheme. Part 14 explains why that matters and how ASP.NET Core handles it.
+
+## Seeing it for real
+
+### Test-NetConnection: is port 443 even open?
+
+Before blaming certificates, check that a TCP connection to port 443 works at all. `Test-NetConnection` is a built-in PowerShell cmdlet that attempts a TCP connection and reports the result:
+
+```powershell
+Test-NetConnection www.example.com -Port 443
+```
+
+```text
+ComputerName     : www.example.com
+RemoteAddress    : 203.0.113.80
+RemotePort       : 443
+InterfaceAlias   : Wi-Fi
+SourceAddress    : 192.168.1.23
+TcpTestSucceeded : True
+```
+
+`TcpTestSucceeded : True` means the TCP handshake completed. It says nothing about TLS or HTTP, only that something listens on port 443 and a firewall did not block the way. If this fails, the problem is the network (Networking series), not the certificate.
+
+### curl.exe -v: watching the TLS lines
+
+`curl.exe` is the command-line HTTP client that ships with Windows; write `curl.exe` and not `curl`, because in Windows PowerShell 5.1 `curl` is an alias for `Invoke-WebRequest`. With `-v` (verbose) it prints its own progress on lines starting with `*`, the request on lines starting with `>`, and the response on lines starting with `<`:
+
+```powershell
+curl.exe -v -o NUL https://www.example.com/
+```
+
+```text
+* Host www.example.com:443 was resolved.
+* IPv4: 203.0.113.80
+*   Trying 203.0.113.80:443...
+* Connected to www.example.com (203.0.113.80) port 443
+* schannel: disabled automatic use of client certificate
+* ALPN: curl offers http/1.1
+* ALPN: server accepted http/1.1
+* using HTTP/1.x
+> GET / HTTP/1.1
+> Host: www.example.com
+> User-Agent: curl/8.9.1
+> Accept: */*
+>
+< HTTP/1.1 200 OK
+< Content-Type: text/html
+< Content-Length: 1256
+```
+
+Read it from the top: DNS, the TCP connection to port 443, then lines from `schannel` (the Windows TLS library doing the handshake), then **ALPN**, the moment client and server agree which HTTP version to speak inside TLS (Part 12 explains it), and only then the familiar HTTP request. The exact `schannel` lines vary between Windows and curl versions. The order does not: connect, TLS, then HTTP.
+
+Two useful variations:
+
+- `curl.exe -v http://photodrop.example/` against a site that redirects shows the `307` or `301` and its `Location: https://...` header.
+- `curl.exe -sI https://photodrop.example/` prints only the response headers, which is the quickest way to spot a `Strict-Transport-Security` header.
+
+### Reading a certificate in Edge
+
+Open any HTTPS site in Edge. Select the icon at the left of the address bar, then **Connection is secure**, then the certificate icon (**Show certificate**). Edge's **Certificate Viewer** opens:
+
+- The **General** tab shows **Issued To** (the subject), **Issued By** (the issuer), the **Validity Period**, and fingerprints.
+- The **Details** tab shows the **Certificate Hierarchy** (the chain from root to intermediate to site), and among the fields, **Certificate Subject Alternative Name** with the full list of host names.
+
+Try it on a site that uses a wildcard and compare the SAN list with the URL. Then try `https://localhost:` plus the port of any ASP.NET Core project: the issuer and subject are both `localhost`, because the development certificate signed itself.
+
+### Reading a certificate from PowerShell
+
+The same information is available from code, which is handy for checking expiry dates in a script. This uses .NET classes from Windows PowerShell:
+
+```powershell
+$hostName = "www.example.com"
+$tcp = [System.Net.Sockets.TcpClient]::new($hostName, 443)
+$ssl = [System.Net.Security.SslStream]::new($tcp.GetStream())
+$ssl.AuthenticateAsClient($hostName)
+$cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($ssl.RemoteCertificate)
+$cert | Format-List Subject, Issuer, NotBefore, NotAfter
+"TLS version: " + $ssl.SslProtocol
+$ssl.Dispose(); $tcp.Dispose()
+```
+
+```text
+Subject   : CN=www.example.com
+Issuer    : CN=Example Issuing CA 01, O=Example Trust, C=US
+NotBefore : 15/01/2026 00:00:00
+NotAfter  : 14/01/2027 23:59:59
+
+TLS version: Tls12
+```
+
+`AuthenticateAsClient` runs the full TLS handshake, including every check from the error table. If the certificate were expired or for another name, that line would throw an exception describing the failure, the same check the browser performs.
+
+## Further reading
+
+- [Enforce HTTPS in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/enforcing-ssl), Microsoft Learn: `UseHttpsRedirection`, `UseHsts`, API guidance and the development certificate.
+- [Strict-Transport-Security](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Strict-Transport-Security), MDN Web Docs.
+- [Configure an App Service app](https://learn.microsoft.com/en-us/azure/app-service/configure-common), Microsoft Learn: HTTPS Only and minimum TLS version.
+- [Install a TLS/SSL certificate for your app](https://learn.microsoft.com/en-us/azure/app-service/configure-ssl-certificate), Microsoft Learn: managed certificates and their limits.
+
+## Common questions
+
+**Is HTTPS slower than HTTP?**
+Slightly, at the start of a connection: the TLS handshake adds a round trip (one with TLS 1.3) before the first request. After that, encrypting and decrypting costs very little on modern processors, which have instructions built for it. Connections are reused for many requests (Part 12), so the setup cost is paid rarely. In practice HTTPS is often faster than HTTP, because browsers only allow the newer, faster HTTP versions over HTTPS.
+
+**If the token travels inside HTTPS, can it still leak?**
+Yes, but not on the wire. It can leak at either end: in server logs that record headers, in browser storage read by a malicious script, in a URL that ends up in history or a proxy log (Part 3's rule against secrets in URLs still applies), or through a middle box that decrypts traffic on purpose (Part 14 and Part 15 show examples). HTTPS protects the journey, not the storage.
+
+**What is the difference between SSL and TLS?**
+SSL was the original protocol from the 1990s; TLS is its renamed and redesigned successor. All SSL versions and TLS 1.0 and 1.1 are retired as insecure. "SSL certificate" survives as a name, but the certificates are the same ones TLS uses. When a setting says SSL today, it almost always means TLS.
+
+**Why does a certificate expire at all, if the site has not changed?**
+Expiry limits the damage of a stolen key and forces site owners to prove control of the domain again regularly. It also lets the industry phase out weak algorithms, because old certificates disappear on their own. The cost is renewal, which is why automatic renewal (as with App Service managed certificates) matters: expired certificates are one of the most common causes of outages.
+
+**Can a company see its employees' HTTPS traffic at work?**
+It can if it controls your device. Some organisations install their own root certificate on company laptops and run a proxy that decrypts and re-encrypts HTTPS, so the browser sees a certificate signed by the company CA and trusts it. TLS is working exactly as designed: the device was told to trust that CA. Part 15 does the same thing on purpose with Fiddler, to watch your own traffic.
+
+**Why does a local API work in the browser but fail from a script or another program?**
+Trust is stored per certificate store and sometimes per program. `dotnet dev-certs https --trust` adds the certificate to your Windows user store, which Edge, `Invoke-WebRequest` and `curl.exe` (through Schannel) all use. Tools that bring their own list of trusted roots, such as some Node.js or Python setups, or code running in a container, do not see it and need the certificate configured separately.
+
+**Does App Service's HTTPS Only mean the code never needs UseHttpsRedirection?**
+For requests that come through App Service, yes: the platform redirects before your code runs. Keeping `UseHttpsRedirection` is harmless as long as the app knows the request arrived over HTTPS; if it does not, the app may redirect forever. That situation, and its fix, are the subject of Part 14.
+
+**Should an API send HSTS?**
+It does little harm, but it does little good either, because HSTS is a browser instruction and most API clients are not browsers. Microsoft's API templates leave it out and recommend that APIs simply refuse plain HTTP. HSTS belongs on the web app at `photodrop.example`, which people open in a browser.

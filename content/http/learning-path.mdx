@@ -1,0 +1,96 @@
+---
+title: "Learning path: HTTP and the web from zero"
+date: 2026-12-05
+status: written
+minutes: 6
+order: 0
+lead: "The ordered path through HTTP, the protocol every web page, API and MCP server speaks: what a request and a response really are, URLs, methods, status codes, headers, cookies, authentication, CORS, HTTPS, the HTTP versions, streaming and the machines in the middle. One running example and a small set of Windows tools carry through all sixteen parts."
+---
+
+This is the map for learning HTTP from the ground up. HTTP is the language a browser uses to fetch a page, the language a mobile app uses to call an API, and the language an AI assistant uses to call a remote MCP server. Almost every later topic in this notebook (OAuth, OpenID Connect, JWT, API security, Entra, MCP) is built on top of it. When a token "goes in a header", when a sign-in "redirects", or when a browser "blocks a request because of CORS", the words only make sense once HTTP itself is clear.
+
+The series assumes no prior knowledge of HTTP. Each term is built before it is used, and each part ends with the common questions a beginner asks at that stage, answered properly. The same two rules as every series in this notebook apply: **no forward references** to terms not yet taught, and **no permanent black boxes**.
+
+## Before you start
+
+HTTP rides on top of a network connection, so the topic assumes the **Networking** series, and especially its later parts:
+
+- [Parts 16 and 17](/notes/networking/opening-a-tcp-connection) on how a TCP connection is opened and how TCP keeps bytes in order. HTTP messages travel inside one of these connections.
+- [Part 18](/notes/networking/ports-and-sockets-on-your-machine) on ports and sockets, which is what "port 443" means.
+- Parts 19 to 24 on DHCP, private addresses and NAT, DNS, firewalls, and one request followed across the internet. They explain how `api.photodrop.example` turns into an address your laptop can reach.
+
+You do not need to know any C# to read the first fourteen parts. Part 15 builds a very small .NET server.
+
+## The running example: PhotoDrop
+
+**PhotoDrop** is a fictional photo-upload service, the same one used across this notebook. People create albums and upload photos into them. It has two public faces:
+
+- **`photodrop.example`**, the web app that runs in a browser.
+- **`api.photodrop.example`**, the API that the web app (and a phone app, and later an AI assistant) calls to list albums, upload photos and rename things.
+
+Every part uses PhotoDrop for its examples: what the request to list albums looks like, what happens when the same photo is uploaded twice, which status code comes back when an album does not exist, and how the API knows which user is calling.
+
+<Diagram title="The path through HTTP">
+  <DiagramRow>
+    <DiagramNode title="Messages" sub="Parts 1-7" items="what HTTP is, anatomy, URLs, methods, status codes, headers, bodies" />
+    <DiagramArrow label="then" />
+    <DiagramNode title="Who is calling" sub="Parts 8-11" items="cookies, credentials, CORS, HTTPS" />
+    <DiagramArrow label="then" />
+    <DiagramNode title="How it travels" sub="Parts 12-15" items="versions, streaming, middle boxes, hands-on server" />
+  </DiagramRow>
+</Diagram>
+
+## The parts
+
+**Part 0: Learning path.** This page.
+
+**Part 1: What HTTP is, and why the web runs on it.** The problem HTTP solves, clients and servers, a request and a response carried over a TCP connection, why HTTP/1.1 is plain text you can type by hand, what "stateless" means, resources and URLs in one paragraph, and just enough history.
+
+**Part 2: Anatomy of a request and a response.** The start line, headers, the blank line and the body, piece by piece; why a receiver needs `Content-Length` or chunked framing to know where a message ends; full annotated GET and POST examples against the PhotoDrop API.
+
+**Part 3: URLs piece by piece.** Scheme, userinfo, host, port, path, query string and fragment; absolute and relative URLs; percent-encoding; length limits; and why secrets never belong in a URL.
+
+**Part 4: Methods: safe, idempotent and why retries depend on it.** GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS; what "safe" and "idempotent" mean; why browsers, proxies and retry logic depend on them; idempotency keys for POST.
+
+**Part 5: Status codes.** The five families, the codes you meet every day, which ones your code produces and which ones a gateway produces, and the standard JSON shape for error details.
+
+**Part 6: Headers that matter.** `Content-Type` and `Accept`, `Content-Length`, `User-Agent`, and the caching headers `Cache-Control` and `ETag`.
+
+**Part 7: Bodies and formats.** JSON, form data, and multipart uploads, which is how a photo actually travels to PhotoDrop.
+
+**Part 8: Stateless, so how does a site remember you? Cookies and sessions.** `Set-Cookie`, how a browser sends cookies back, sessions, and the `HttpOnly`, `Secure` and `SameSite` attributes.
+
+**Part 9: Proving who you are on each request.** Basic authentication, API keys, bearer tokens, the `WWW-Authenticate` challenge, and the difference between 401 and 403.
+
+**Part 10: The browser's safety rules: same-origin and CORS.** What an origin is, why the browser restricts cross-origin reads, and how CORS and the preflight request relax that rule.
+
+**Part 11: HTTPS from the outside.** What TLS promises, what a certificate proves, and how local development certificates work. The inside of the handshake is left to the Cryptography series.
+
+**Part 12: HTTP/1.1, HTTP/2 and HTTP/3.** Keep-alive connections, multiplexing over one connection, and HTTP/3 over QUIC and UDP.
+
+**Part 13: Long-running responses.** Streaming responses, server-sent events and WebSockets, and when each fits.
+
+**Part 14: Who sits in the middle.** Proxies, load balancers, gateways and CDNs, what each changes about a request, and the forwarded headers that tell your app who the real caller was.
+
+**Part 15: Hands-on: a tiny .NET server, watched from every side.** A small server built with .NET, then the same requests watched with curl, Edge DevTools, Fiddler and Wireshark.
+
+## Tools used across the topic
+
+Every part ends with a hands-on section on Windows. These are the tools, introduced properly the first time each appears:
+
+- **`curl.exe`**: a command-line HTTP client built into Windows 10 and 11. It shows the raw request and response lines. Always type `curl.exe`, because in Windows PowerShell 5.1 plain `curl` is an alias for a different command.
+- **`Invoke-WebRequest` and `Invoke-RestMethod`**: PowerShell's own HTTP cmdlets. The first returns the whole response (status, headers, body); the second parses a JSON body straight into objects.
+- **Edge DevTools**: the developer tools built into Microsoft Edge (F12). Its Network tab lists every request a page makes, with headers, body, status and timing.
+- **Visual Studio `.http` files**: plain text files that hold requests you can send from the editor with one click, kept next to your code.
+- **Postman**: a popular graphical app for building, saving and sharing API requests.
+- **Fiddler**: a debugging proxy that sits between your apps and the network, so you can see and replay every HTTP request your machine sends.
+- **Wireshark**: a packet capture tool that shows the traffic below HTTP too, down to TCP segments and TLS records.
+
+## What comes after
+
+Two topics build directly on this one:
+
+1. **Cryptography for Developers**: encoding, hashing, HMAC, encryption, key pairs, signatures, certificates and the TLS handshake, ending with a JWT assembled by hand. It explains what Part 11 treats from the outside.
+2. **OAuth and JWT**: how an app gets a token, and how an API checks one. Every step there is an HTTP request: a redirect (Part 5), a form post (Part 7), a bearer token in a header (Part 9).
+
+<NoteToSelf>HTTP's core meaning is defined once, in RFC 9110, and is the same for every version. HTTP/1.1, HTTP/2 and HTTP/3 only change how the same messages are carried. That split is worth keeping in mind from Part 1 onwards: methods, status codes and headers do not change when the version does.</NoteToSelf>

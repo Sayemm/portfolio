@@ -1,0 +1,327 @@
+---
+title: "Proving who you are on each request"
+date: 2026-12-05
+status: written
+minutes: 17
+order: 9
+lead: "Because HTTP remembers nothing, every request to a protected API must carry its own proof of identity. This part explains the Authorization header and the three common kinds of proof (Basic credentials, API keys and bearer tokens), the 401 challenge that asks for them, the difference between 401, 403 and 404, and where credentials should live in a browser and in a server app."
+---
+
+Part 8 showed how a browser keeps a user signed in: the server sets a cookie, and the browser sends it back automatically. That works well for a website a person browses. It works less well for everything else that calls an API: a mobile app, a nightly script, another server, an AI agent. Those clients are not browsers, and they need a way to prove who they are that they control themselves.
+
+HTTP's answer is the `Authorization` header. This part is about what goes in it, how a server asks for it, and how to keep it safe.
+
+## Two questions on every request
+
+Every request to a protected resource has to answer two different questions:
+
+| | Question | PhotoDrop example |
+| --- | --- | --- |
+| **Authentication** | Who is making this request? | "This request comes from Alice." |
+| **Authorization** | Is that caller allowed to do this? | "Alice owns album 42, so she may delete it. She may not delete Bob's." |
+
+A building's front desk is a good picture. Showing an ID card at the desk proves who you are: authentication. The access list that says which floors you may visit is authorization. A genuine ID card does not open every door.
+
+The two happen in order. A server cannot decide what someone may do until it knows who they are. They also fail differently, with different status codes, as shown later. Confusingly, the header that carries the proof of identity is called `Authorization`, even though its job is mostly authentication. The name is historical; read it as "the credentials header".
+
+## The Authorization header
+
+The header has the same shape whatever the credential is:
+
+```http
+Authorization: <scheme> <credentials>
+```
+
+The **scheme** names the kind of credential, and the rest is the credential in whatever format that scheme defines:
+
+```http
+Authorization: Basic YWxpY2U6c3VuZmxvd2VyNDI=
+Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9...
+```
+
+Because HTTP is stateless (Part 1), the header goes on **every** request. There is no "signed in" state on the connection. The server checks the credential each time and forgets it as soon as the response is sent.
+
+Why a header, and not the URL or the body? URLs end up in browser history, server logs, proxy logs and the `Referer` header sent to other sites (Part 3). Bodies do not exist on `GET` requests. A dedicated header has one meaning, is understood by every tool, and is commonly hidden or redacted by logging systems.
+
+## Basic authentication: a username and password on every request
+
+**Basic** is the oldest scheme. The credential is the username and password joined by a colon, then encoded in Base64:
+
+```text
+username:password       alice:sunflower42
+Base64 of that          YWxpY2U6c3VuZmxvd2VyNDI=
+Header                  Authorization: Basic YWxpY2U6c3VuZmxvd2VyNDI=
+```
+
+**Base64 is an encoding, not encryption.** It turns bytes into safe text characters and anyone can reverse it in one step, with no key (Cryptography Part 2 shows exactly how). The header above is the password in plain sight:
+
+```powershell
+[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("YWxpY2U6c3VuZmxvd2VyNDI="))
+```
+
+```text
+alice:sunflower42
+```
+
+Basic has real drawbacks beyond that. The actual password is sent on every single request, so every request is a chance for it to leak. There is no expiry, no way to sign out short of changing the password, and no way to give a script less access than its owner has. It survives for simple internal tools and some legacy systems, always over HTTPS. For anything new, prefer one of the next two options.
+
+## API keys: identifying an application
+
+An **API key** is a long random string that a service issues to identify a **calling application**. PhotoDrop might give a partner's photo-printing service a key like:
+
+```text
+pd_live_5d0c7f2a9e8b41c3a6f19d2e7b0c4a88
+```
+
+The partner then sends it on every call. There is no single standard for where it goes, so each API documents its own choice:
+
+```http
+GET /albums/42/photos HTTP/1.1
+Host: api.photodrop.example
+X-Api-Key: pd_live_5d0c7f2a9e8b41c3a6f19d2e7b0c4a88
+```
+
+Some APIs accept it in the query string instead (`?api_key=pd_live_...`). That is worse for the reasons covered above: the key ends up in logs, browser history and `Referer` headers. A header is the better place, either a custom one like `X-Api-Key` (Azure API Management uses `Ocp-Apim-Subscription-Key`) or `Authorization` with a scheme the API defines.
+
+The most important thing to understand is **what an API key identifies: an application, not a person**. When the printing service calls with its key, PhotoDrop knows "this is the printing service". It does not know which human, if any, is behind the call, or whether that human agreed to share their photos. API keys are good for:
+
+- Identifying which customer or app is calling, for billing and rate limits.
+- Server-to-server calls where there is no user, such as a nightly sync.
+
+They are a poor fit when an app acts **on behalf of a user**, because the key cannot say which user or what that user allowed. That problem is what OAuth solves, in a later topic.
+
+API keys also tend to be long-lived. A leaked key works until someone notices and revokes it, so keys belong in a secret store such as Azure Key Vault, never in source code or a client app that users can download.
+
+## Bearer tokens: whoever holds it can use it
+
+A **bearer token** is a credential issued to a client after it has proved its identity some other way, usually by a user signing in. The client then presents the token instead of the password:
+
+```http
+GET /albums/42 HTTP/1.1
+Host: api.photodrop.example
+Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI3IiwibmFtZSI6IkFsaWNlIn0.kD9...
+```
+
+"Bearer" means exactly what it sounds like: **whoever bears (holds) the token can use it**. The server does not check who is presenting it, only that the token is valid. It is like cash or a concert ticket: if you drop it, whoever picks it up can spend it.
+
+That sounds alarming, but tokens are designed to limit the damage compared with a password:
+
+- **They expire**, often within an hour, so a leaked token stops working soon.
+- **They are scoped**: a token can allow "read photos" without allowing "delete account".
+- **They are not the password.** A leaked token does not reveal the user's password, and the user does not need to change it.
+- **They can identify a user and an app together**, which an API key cannot.
+
+Tokens come in two broad styles. An **opaque** token is a random string that the API looks up, like a session id. A **self-contained** token, most often a **JWT** (JSON Web Token, the `eyJ...` format above), carries its own information and a signature that the API can check without a lookup. Cryptography Parts 14 and 15 build a JWT from its pieces, and the OAuth and JWT topics cover how tokens are issued and validated properly. For this part, a token is simply "a string in the `Authorization` header that proves who you are until it expires".
+
+### Comparing the three
+
+| | Basic | API key | Bearer token |
+| --- | --- | --- | --- |
+| Identifies | A user (by password) | An application | Usually a user and an app |
+| Sent as | `Authorization: Basic ...` | A header such as `X-Api-Key`, or the query string | `Authorization: Bearer ...` |
+| Expires | No | Rarely; until revoked | Yes, typically minutes to hours |
+| Leak means | Password exposed | App can be impersonated until revoked | Access until the token expires |
+| Typical use | Legacy and internal tools | Server-to-server, partner access, metering | APIs used by apps on behalf of users |
+
+## The 401 challenge
+
+What happens when a client calls a protected endpoint without a credential, or with a bad one? The server answers **`401 Unauthorized`** and, with it, a **`WWW-Authenticate`** header that says what kind of credential it expects. This is called a **challenge**:
+
+```http
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer
+Content-Length: 0
+```
+
+The flow is the same for every scheme:
+
+```text
+1. Client  ---- GET /albums/42 (no Authorization) ----------------->  Server
+2. Client  <--- 401 Unauthorized, WWW-Authenticate: Bearer --------  Server
+3. Client gets a credential (signs the user in, reads a key, refreshes a token)
+4. Client  ---- GET /albums/42, Authorization: Bearer eyJ... ----->  Server
+5. Client  <--- 200 OK ---------------------------------------------  Server
+```
+
+The challenge can carry details. For Basic, a `realm` names the protected area. For bearer tokens, the server can explain what was wrong with the token it received:
+
+```http
+WWW-Authenticate: Basic realm="PhotoDrop admin"
+WWW-Authenticate: Bearer error="invalid_token", error_description="The token expired"
+```
+
+How clients react depends on the client:
+
+- **A browser** that receives `WWW-Authenticate: Basic` shows its built-in username and password dialog, then repeats the request with the `Authorization` header. This is the grey sign-in box some intranet sites still show.
+- **A script or app** using bearer tokens sees `401`, and, if it holds a refresh mechanism, gets a new token and retries once. If that fails, it sends the user back to sign in.
+- **An MCP host or other OAuth-aware client** reads the challenge to discover where to sign in, a flow covered in the OAuth and MCP topics.
+
+The name `401 Unauthorized` is a famous misnomer: it really means **unauthenticated**, "identity unknown". The status for "identity known, and the answer is no" is the next one.
+
+## 401 versus 403 versus 404
+
+These three get mixed up constantly, and getting them right helps every client that calls your API:
+
+| Status | Meaning | PhotoDrop example | What the client should do |
+| --- | --- | --- | --- |
+| **401 Unauthorized** | No valid credential. "Who are you?" | No token, an expired token, a garbled token | Get a (new) credential and retry |
+| **403 Forbidden** | Valid credential, not allowed. "Known caller; the answer is no." | Alice tries to delete Bob's album | Do not retry with the same credential; show "access denied" |
+| **404 Not Found** | Nothing here, or nothing you may know about | Alice asks for `/albums/999`, which is Bob's private album | Treat it as not existing |
+
+The last row deserves a closer look. If PhotoDrop answered `403` for Bob's private album, it would confirm to Alice that album 999 exists. By trying ids one after another, an attacker could map out which albums exist and roughly how many there are. Answering `404` for resources the caller may not even know about hides that. A common rule is: `403` when the caller can already see the thing but may not perform this action on it, and `404` when the caller may not see the thing at all.
+
+ASP.NET Core follows this split automatically. When `[Authorize]` fails because there is no valid user, the authentication handler issues a **challenge** (a `401`, with `WWW-Authenticate: Bearer` for the JWT bearer handler). When there is a user but a policy or role check fails, it issues a **forbid** (a `403`).
+
+## Never over plain HTTP
+
+Every scheme in this part shares one weakness: the credential is a string in a header, and anyone who can read the request can copy it. Over plain HTTP, every network the request crosses (the café Wi-Fi, the internet provider, any proxy) sees the header in readable form, as Networking Part 24 traced hop by hop. Copying a Basic header gives away the password; copying a bearer token or API key gives away access.
+
+So credentials go **only over HTTPS** (Part 11), which encrypts headers along with the body. That includes development: get into the habit of `https://localhost` (`dotnet dev-certs https --trust` sets up a trusted local certificate). An API should not merely redirect plain-HTTP requests to HTTPS, because by the time the redirect is sent, the credential has already crossed the network in the clear. APIs should refuse plain HTTP outright, and Azure App Service has an **HTTPS Only** setting that does this for the whole app.
+
+## Where credentials live
+
+Sending a credential safely is half the job. Storing it safely between requests is the other half, and the right answer depends on the kind of client.
+
+### In a browser
+
+A single-page app running in the browser has a few options, none perfect:
+
+| Where | Readable by page scripts? | Survives reload? | Main risk |
+| --- | --- | --- | --- |
+| A variable in memory | Yes, but only the app's own code while the page is open | No | Lost on reload; must be re-fetched |
+| `sessionStorage` | Yes, any script on the origin | Yes, for that tab | Stolen by XSS |
+| `localStorage` | Yes, any script on the origin | Yes, indefinitely | Stolen by XSS, and lingers |
+| An `HttpOnly` cookie | No | Yes | CSRF (Part 8), handled with `SameSite` and anti-forgery tokens |
+
+The trade-off from Part 8 appears again. A token the page attaches itself is safe from CSRF but reachable by any injected script. A cookie is safe from scripts but sent automatically. A popular pattern for browser apps is the **backend for frontend** (BFF): the browser holds only an `HttpOnly` session cookie for its own server, and that server holds the real tokens and calls APIs on the user's behalf. Tokens then never reach the browser at all.
+
+### In a server app
+
+A server app, such as a background service calling PhotoDrop's API, has a safer position: users cannot open DevTools on it. Its credentials still need care:
+
+- **Never in source code** or committed configuration files. Repository history is forever, and leaked keys are found by automated scanners within minutes.
+- **In a secret store**: Azure Key Vault in production, `dotnet user-secrets` on a developer machine. App Service can expose Key Vault secrets to the app as ordinary configuration values.
+- **Better still, no secret at all**: in Azure, a **managed identity** lets an app get tokens for Azure services without storing any credential, a topic for the Azure identity series.
+- Tokens obtained at run time are kept **in memory** and refreshed before they expire.
+
+## Hands-on: sending credentials
+
+### curl.exe
+
+`-u` sends Basic credentials. Combined with `-v`, you can watch curl build the header:
+
+```powershell
+curl.exe -v -u alice:sunflower42 -o NUL https://httpbin.org/basic-auth/alice/sunflower42
+```
+
+```text
+> GET /basic-auth/alice/sunflower42 HTTP/1.1
+> Host: httpbin.org
+> Authorization: Basic YWxpY2U6c3VuZmxvd2VyNDI=
+> User-Agent: curl/8.21.0
+> Accept: */*
+>
+< HTTP/1.1 200 OK
+```
+
+`httpbin.org` is a public test service whose `/basic-auth/user/password` endpoint accepts exactly the username and password in its own URL, which makes it handy for practice. The header is the same Base64 string from earlier. Leave off `-u` and the response is `401` with `www-authenticate: Basic realm="Fake Realm"`.
+
+`-H` sends any header, including a bearer token:
+
+```powershell
+curl.exe -i -H "Authorization: Bearer token-alice" https://localhost:5001/albums/42
+```
+
+Against an ASP.NET Core API using JWT bearer authentication, a made-up token produces:
+
+```text
+HTTP/1.1 401 Unauthorized
+Content-Length: 0
+Date: Sat, 05 Dec 2026 11:04:19 GMT
+Server: Kestrel
+WWW-Authenticate: Bearer error="invalid_token"
+```
+
+The challenge says exactly what went wrong. Typing real tokens on the command line has a downside: they land in your shell history. In PowerShell, read them into a variable from a secure source instead of pasting them inline.
+
+### PowerShell
+
+PowerShell 7 can build the bearer header itself from a `SecureString`, which keeps the token out of the visible command:
+
+```powershell
+$token = Read-Host -AsSecureString -Prompt "Token"
+Invoke-RestMethod -Uri https://localhost:5001/albums/42 -Authentication Bearer -Token $token
+```
+
+### Swagger UI's Authorize button
+
+**Swagger UI** is a web page generated from an API's **OpenAPI** description (a machine-readable list of its endpoints). It lets you call each endpoint from the browser. When an ASP.NET Core API describes its security scheme, Swagger UI shows an **Authorize** button: you paste a token once, and Swagger UI adds `Authorization: Bearer ...` to every request it sends.
+
+Recent ASP.NET Core templates generate the OpenAPI document with `Microsoft.AspNetCore.OpenApi` but do not include Swagger UI, so it is added with the `Swashbuckle.AspNetCore.SwaggerUi` package. The bearer scheme is declared with a document transformer:
+
+```csharp
+using Microsoft.OpenApi;
+
+builder.Services.AddOpenApi(options =>
+{
+    options.AddDocumentTransformer((document, context, cancellationToken) =>
+    {
+        document.Components ??= new OpenApiComponents();
+        document.Components.SecuritySchemes ??= new Dictionary<string, IOpenApiSecurityScheme>();
+        document.Components.SecuritySchemes["Bearer"] = new OpenApiSecurityScheme
+        {
+            Type = SecuritySchemeType.Http,
+            Scheme = "bearer",
+            BearerFormat = "JWT",
+        };
+        return Task.CompletedTask;
+    });
+});
+
+var app = builder.Build();
+
+if (app.Environment.IsDevelopment())
+{
+    app.MapOpenApi();
+    app.UseSwaggerUI(options => options.SwaggerEndpoint("/openapi/v1.json", "v1"));
+}
+```
+
+The scheme makes the **Authorize** button appear; attaching the token to particular operations also needs a security requirement, which the Microsoft Learn article in Further reading shows. Browse to `https://localhost:port/swagger`, select **Authorize**, paste a token, and try an endpoint. Each call shows the generated `curl` command, including the `Authorization` header, and the response status, so you can see `401` without a token and `200` or `403` with one. Keep Swagger UI to development environments: it is a map of your API for anyone who finds it.
+
+### Edge DevTools
+
+On any site you are signed in to that uses an API, open DevTools (F12), go to **Network**, filter by **Fetch/XHR**, and select a request to the API. In the **Headers** tab, under **Request Headers**, look for `authorization: Bearer ...`. If there is none, the site probably uses cookies instead; check the **Cookies** tab. This is also a good moment to notice that the token is visible to anyone with access to that browser, which is why tokens are short-lived.
+
+## Further reading
+
+- [HTTP authentication](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Authentication) on MDN: the challenge and response flow, `WWW-Authenticate` and `Authorization`, schemes
+- [Use the generated OpenAPI documents](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/openapi/using-openapi-documents): Swagger UI and enabling the **Authorize** button
+- [Invoke-RestMethod](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/invoke-restmethod), including `-Authentication` and `-Token`
+- [RFC 9110: HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110.html), which defines `401`, `403` and the authentication framework
+
+## Common questions
+
+**Why is the header called Authorization if it is about authentication?**
+History. The name was chosen early in HTTP's life and never changed. In practice, the header carries a credential that proves identity (authentication); the server then makes its own authorization decision about what that identity may do. Read the name as "credentials".
+
+**Is Basic authentication safe over HTTPS?**
+HTTPS protects the password on the wire, so it is not readable in transit. The remaining problems are that the real password is sent on every request, stored by every client that calls the API, and cannot be scoped or expired. For a quick internal tool it can be acceptable; for a public API, tokens are the better design.
+
+**Should the API key go in the header or the query string?**
+In a header. Query strings are recorded in server logs, proxy logs, browser history and analytics, and can leak to other sites in the `Referer` header. Some APIs accept query keys for convenience, for example in links that must work without code, but that convenience is paid for in exposure.
+
+**If a bearer token is stolen, can the thief use it?**
+Yes, until it expires or is revoked. That is the meaning of "bearer". Short lifetimes, HTTPS everywhere, careful storage and narrow scopes limit the damage. Some newer schemes bind a token to a key the client holds, so a copied token alone is useless, but plain bearer tokens remain the norm.
+
+**When should an API return 403 and when 404?**
+Return `403` when the caller can know the resource exists but may not perform this action, such as a viewer trying to delete a shared album. Return `404` when the caller should not even learn that the resource exists, such as another user's private album. Being consistent matters more than which rule you pick.
+
+**Why does the browser show a grey sign-in box on some sites?**
+The server answered `401` with `WWW-Authenticate: Basic` (or another scheme the browser supports, such as Negotiate for Windows sign-in). The browser shows its own dialog, then repeats the request with an `Authorization` header built from what you typed.
+
+**Can a server app use cookies instead of tokens?**
+Technically yes, because cookies are just headers and `HttpClient` can store them. But cookies are tied to browser behaviour and usually to an interactive sign-in. Server apps normally use API keys, client credentials or managed identities to get tokens, and send them in the `Authorization` header.
+
+**Where does the token come from in the first place?**
+From an identity provider or authorization server after the user (or app) proves who they are, typically by signing in on the provider's page. Microsoft Entra ID is one such provider. How that exchange works, and how an API checks that a token is genuine, is the subject of the OAuth, OpenID Connect and JWT topics.

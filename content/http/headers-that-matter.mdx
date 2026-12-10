@@ -1,0 +1,429 @@
+---
+title: "Headers that matter"
+date: 2026-12-05
+status: written
+minutes: 20
+order: 6
+lead: "Headers are the labels on every request and response: which site is wanted, what format the body is in, who is asking, and how long the answer may be reused. This part walks through the handful of headers that come up every week, including the caching headers that make a second visit fast, and shows how to read them in Edge DevTools and curl.exe."
+---
+
+Part 2 showed that every HTTP message has three parts: a start line, a block of headers, and an optional body. The start line says what is happening (`GET /albums/42` or `200 OK`), and the body carries the content. Everything else, all the information that tells the other side how to treat the message, lives in the headers.
+
+There are hundreds of registered header names. A working developer meets perhaps twenty of them regularly, and understanding about a dozen properly explains most of the surprises an API or website can produce: the wrong site answering, a body the server refuses to read, a page that will not refresh, a redirect that goes nowhere. This part covers that dozen.
+
+## What a header is, again
+
+A header is one line of text in the form `Name: value`. The name is case-insensitive (`content-type` and `Content-Type` are the same header), and the value is whatever that header's specification says it should be. Headers come after the start line, one per line, and a blank line marks the end of the headers and the start of the body.
+
+```http
+GET /albums/42 HTTP/1.1
+Host: api.photodrop.example
+Accept: application/json
+User-Agent: curl/8.21.0
+```
+
+That request has three headers. Each one answers a question the server would otherwise have to guess at: which site, which format, which client.
+
+### Request headers and response headers
+
+Some headers only make sense in one direction:
+
+| Direction | Purpose | Examples |
+| --- | --- | --- |
+| **Request headers** | Tell the server about the request and the client | `Host`, `Accept`, `User-Agent`, `Authorization`, `If-None-Match`, `Cookie` |
+| **Response headers** | Tell the client about the response and the server | `Location`, `ETag`, `Last-Modified`, `Set-Cookie`, `WWW-Authenticate` |
+| **Content headers** (both directions) | Describe the body, whichever side sent it | `Content-Type`, `Content-Length`, `Content-Encoding` |
+| **Caching headers** (both directions) | Say how the message may be stored and reused | `Cache-Control` |
+
+The split matters when reading documentation. If a header is described as a response header, sending it in a request does nothing useful; the server simply ignores it.
+
+## Host: one address, many sites
+
+The `Host` header names the site the client wants. It sounds redundant at first: the client already connected to the server, so why say the name again?
+
+The reason is that one IP address often serves many sites. Networking Part 21 showed DNS turning a name into an address. Nothing stops many names from pointing at the same address:
+
+```text
+photodrop.example        ->  203.0.113.10
+api.photodrop.example    ->  203.0.113.10
+blog.photodrop.example   ->  203.0.113.10
+```
+
+When a TCP connection arrives at `203.0.113.10` on port 443, the server sees only the address and port. Nothing in the connection itself says which of the three names the user typed. The `Host` header carries that missing piece:
+
+```http
+GET / HTTP/1.1
+Host: blog.photodrop.example
+```
+
+The server reads `Host`, finds the site configured for `blog.photodrop.example`, and serves that one. This is called **name-based virtual hosting**, and it is how a single machine, or a single Azure App Service plan, can run dozens of websites behind one address. App Service relies on it completely: every app on a shared front end is chosen by its host name. When you add a custom domain to an App Service app, part of what you are doing is telling the front end "requests whose `Host` is `photodrop.example` belong to this app".
+
+Because the server cannot do its job without it, `Host` is **required** in HTTP/1.1. A request without one gets `400 Bad Request`. HTTP/2 and HTTP/3 carry the same information in a field called `:authority` (Part 12 covers this), and with HTTPS the name is also sent during the TLS handshake so the server can pick the right certificate (Part 11). The idea is the same in every version: the name travels with the request.
+
+<Callout label="Watch out">A server that receives an unexpected `Host` value usually serves its default site or returns 404. If an app works by IP address but not by name, or the other way round, the `Host` header is the first thing to check.</Callout>
+
+## Content-Type: what the body is
+
+A body is just bytes. The bytes `7B 22 69 64 22 3A 34 32 7D` could be text, part of an image, or anything else. **`Content-Type`** tells the receiver how to interpret them.
+
+Its value is a **media type** (older documents say **MIME type**, from the email standard where it started), written as `type/subtype`:
+
+| Media type | Meaning |
+| --- | --- |
+| `text/html` | A web page |
+| `text/plain` | Plain text with no structure |
+| `application/json` | JSON data (Part 7 explains JSON) |
+| `application/x-www-form-urlencoded` | Data from a simple HTML form |
+| `multipart/form-data` | A form with files in it |
+| `image/jpeg`, `image/png` | Images |
+| `application/octet-stream` | "Some bytes, type unknown" |
+
+The **type** is the broad family (`text`, `image`, `application`), and the **subtype** is the exact format. `application` is the catch-all family for formats meant to be read by programs rather than shown directly.
+
+A media type can carry **parameters** after a semicolon. The most common is `charset`, which names the text encoding:
+
+```http
+Content-Type: text/html; charset=utf-8
+```
+
+Cryptography Part 1 explains encodings in depth. In short: text has to become bytes somehow, and `charset=utf-8` says which mapping was used. If the receiver guesses a different encoding, characters like `é` turn into garbage such as `Ã©`. JSON is defined to be UTF-8, so `application/json` does not strictly need a charset, though many servers add one anyway.
+
+`Content-Type` appears in both directions. In a response, it tells the browser whether to render HTML, show an image, or offer a download. In a request, it tells the server how to parse the body the client sent, and Part 7 shows what happens when it is missing or wrong (usually `415 Unsupported Media Type`).
+
+## Accept: what the client would like back
+
+`Content-Type` describes the body that **is** being sent. **`Accept`** describes what the client **wants** to receive:
+
+```http
+Accept: application/json
+```
+
+A browser sends a much longer value when it loads a page:
+
+```http
+Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8
+```
+
+Each entry is a media type the browser can handle. The `q` value (short for "quality") ranks preferences from 0 to 1; an entry with no `q` counts as 1. So this browser prefers HTML, accepts XML a little less, and will take anything (`*/*`) as a last resort.
+
+### Content negotiation
+
+When a server can produce the same data in several formats, it can pick one based on `Accept`. This is **content negotiation**. A PhotoDrop endpoint could return the same album as JSON or as XML:
+
+```text
+Request:  Accept: application/json       Response:  Content-Type: application/json
+Request:  Accept: application/xml        Response:  Content-Type: application/xml
+Request:  Accept: image/png              Response:  406 Not Acceptable
+```
+
+`406 Not Acceptable` means "nothing this server can produce matches what the client asked for". In practice, most JSON APIs ignore `Accept` and always return JSON, and ASP.NET Core by default does the same unless the app adds more output formatters. Negotiation matters more for things like images (a server sending AVIF to browsers that accept it and JPEG to the rest) and languages.
+
+The same pattern exists for other properties, each with its own header:
+
+| Request header | Negotiates | Example |
+| --- | --- | --- |
+| `Accept` | Format | `Accept: application/json` |
+| `Accept-Language` | Human language | `Accept-Language: fr-CA, fr;q=0.9, en;q=0.5` |
+| `Accept-Encoding` | Compression | `Accept-Encoding: gzip, deflate, br` |
+
+When a response was chosen based on one of these, the server should add a **`Vary`** header naming it, for example `Vary: Accept-Encoding`. That tells caches (covered below) that the same URL can have different responses depending on that request header, so they must not hand a gzip-compressed response to a client that cannot decompress it.
+
+## Content-Length: how many bytes follow
+
+**`Content-Length`** is the size of the body in bytes:
+
+```http
+Content-Length: 72
+```
+
+The receiver needs it to know where the body ends. Over a single TCP connection that carries several requests one after another (HTTP/1.1 keeps connections open, as Part 12 explains), the receiver cannot wait for the connection to close; it reads exactly 72 bytes and then expects the next message.
+
+Note the unit: **bytes, not characters**. The word `café` is four characters but five bytes in UTF-8, because `é` takes two. Computing `Content-Length` from a string's character count is a classic bug in hand-written HTTP code. Libraries such as `HttpClient` and `curl.exe` compute it for you.
+
+Sometimes the sender does not know the size in advance, for example when a server streams a large export as it generates it. HTTP/1.1 then uses `Transfer-Encoding: chunked` instead, sending the body in pieces that each start with their own length. Part 13 returns to this.
+
+## User-Agent: which client is asking
+
+**`User-Agent`** names the software making the request:
+
+```text
+curl.exe:            User-Agent: curl/8.21.0
+Edge on Windows:     User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/... Safari/537.36 Edg/...
+Windows PowerShell:  User-Agent: Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) WindowsPowerShell/5.1...
+```
+
+The browser string looks absurd, claiming to be Mozilla, WebKit, Gecko, Chrome and Safari all at once. That is history: over the years, sites sniffed the string to decide which features to serve, so each new browser copied the tokens of the older ones to avoid being given a worse page.
+
+Two practical points. First, `User-Agent` is useful in logs: a spike of errors all from one client version narrows down a bug quickly. Second, **it proves nothing**. Any client can send any value (`curl.exe -A "anything"` does exactly that). Never use it for security decisions.
+
+## Authorization: who is asking, in one line
+
+**`Authorization`** carries credentials: proof of who the caller is.
+
+```http
+Authorization: Bearer eyJhbGciOiJSUzI1NiIs...
+```
+
+The first word names the **scheme** (here `Bearer`, meaning "a token"), and the rest is the credential itself. Part 9 is entirely about this header: the schemes, the `401` challenge that asks for it, and where the credential should live. For now, it is enough to know where credentials travel: in a header, not in the URL.
+
+## Caching: making the second visit fast
+
+Downloading the same logo, stylesheet or album cover on every page view wastes time and bandwidth. HTTP has a detailed system that lets clients and servers agree on when a stored copy can be reused. Understanding it explains two common puzzles: a deployed change that does not show up, and an API that returns stale data.
+
+### Where copies are kept
+
+A **cache** is a store of earlier responses, keyed mostly by URL. There are two kinds:
+
+| Kind | Where | Shared between users? |
+| --- | --- | --- |
+| **Private cache** | Inside one browser, on one device | No |
+| **Shared cache** | A proxy or CDN between clients and the server (Part 14) | Yes |
+
+The difference matters for personal data. A shared cache that stored one user's album list could serve it to the next user who asks for the same URL.
+
+### Cache-Control: the rules for reuse
+
+The server sets the rules with the **`Cache-Control`** response header. Its value is a list of **directives**:
+
+```http
+Cache-Control: public, max-age=86400
+```
+
+The directives a developer uses most:
+
+| Directive | Meaning |
+| --- | --- |
+| `max-age=N` | The response stays **fresh** for N seconds. Within that time, a cache may reuse it without asking the server at all. |
+| `public` | Any cache, including shared ones, may store it. |
+| `private` | Only the user's own browser may store it; shared caches must not. Use it for anything personal. |
+| `no-cache` | A cache may store it, but must check with the server (**revalidate**) before every reuse. |
+| `no-store` | No cache may store it at all. |
+
+`no-cache` and `no-store` are the pair most often confused. **`no-cache` does not mean "do not cache"**: it means "store it, but always ask first", which is cheap when the answer is "nothing changed". **`no-store`** is the real "never keep a copy", meant for sensitive responses such as bank statements. For an ordinary personal page, MDN recommends `no-cache, private`: always fresh, never in a shared cache, and the browser can still use the cheap checks described next.
+
+A typical PhotoDrop setup:
+
+```text
+/assets/app.3f9a1c.js     Cache-Control: public, max-age=31536000, immutable
+/albums/42 (API, personal) Cache-Control: private, no-cache
+/account/billing           Cache-Control: no-store
+```
+
+The first line works because the file name contains a hash of its content. When the code changes, the name changes, so the old copy can safely be kept for a year. This is called **cache busting**, and build tools do it automatically.
+
+### Freshness runs out: validators and 304
+
+When a stored response is no longer fresh, or was marked `no-cache`, the cache does not have to download it again. It can ask the server "has this changed since the stored copy?". This is a **conditional request**, and it needs a **validator**: something that identifies the version of the content.
+
+**ETag** is the main validator. The server sends an opaque version tag with the response:
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json
+ETag: "a7f3c9"
+Cache-Control: private, no-cache
+
+{"id":42,"name":"Holidays","photoCount":18}
+```
+
+Next time, the client sends the tag back in **`If-None-Match`**, meaning "send the body only if the current version's tag does not match this one":
+
+```http
+GET /albums/42 HTTP/1.1
+Host: api.photodrop.example
+If-None-Match: "a7f3c9"
+```
+
+If the album has not changed, the server answers with **`304 Not Modified`** and **no body**:
+
+```http
+HTTP/1.1 304 Not Modified
+ETag: "a7f3c9"
+Cache-Control: private, no-cache
+```
+
+The client uses its stored copy. A few hundred bytes of headers replaced the whole body. If the album had changed, the server would send a normal `200 OK` with the new body and a new ETag.
+
+An ETag is whatever the server chooses: a hash of the content, a database row version, a timestamp. A tag starting with `W/` (for example `W/"a7f3c9"`) is a **weak** ETag, meaning "equivalent content" rather than "byte-for-byte identical", which is fine for cache checks.
+
+**Last-Modified** is the older, simpler validator: a date.
+
+```http
+Last-Modified: Thu, 03 Dec 2026 14:20:00 GMT
+```
+
+The client sends it back as **`If-Modified-Since`**, and gets `304` if nothing changed after that moment. Dates have one-second resolution and do not cope well with content that changes back and forth, which is why ETag is preferred when both are available.
+
+```text
+First visit:
+  Client  ---- GET /albums/42 ------------------------------->  Server
+  Client  <--- 200 OK, ETag "a7f3c9", body (2 KB) ------------  Server
+
+Later visit:
+  Client  ---- GET /albums/42, If-None-Match "a7f3c9" ------->  Server
+  Client  <--- 304 Not Modified, no body ---------------------  Server
+               (client reuses its stored 2 KB copy)
+```
+
+<NoteToSelf>Caching problems during development are usually the browser's private cache doing exactly what it was told. The "Disable cache" checkbox in DevTools (shown below) turns the cache off while DevTools is open, which removes a whole category of confusion.</NoteToSelf>
+
+## Location: where to go next
+
+**`Location`** is a response header containing a URL. It appears in two situations:
+
+- **Redirects** (`301`, `302`, `307`, `308`, from Part 5): "what you want is over there". The browser follows it automatically.
+- **`201 Created`**: "the thing you just created lives here".
+
+```http
+HTTP/1.1 201 Created
+Location: https://api.photodrop.example/photos/9001
+Content-Type: application/json
+
+{"id":9001,"title":"Beach day"}
+```
+
+After uploading a photo, the client learns its new address without having to construct the URL itself. In ASP.NET Core, `CreatedAtAction(...)` in a controller, or `Results.Created(...)` in a minimal API, sets this header.
+
+## Custom headers and the old X- prefix
+
+Applications can invent their own headers. A PhotoDrop API might send a request id back on every response so support staff can find the matching log entry:
+
+```http
+Request-Id: 7d3e2b10-5c4f-4b8a-9e61-0f2a6c1d8e44
+```
+
+For years, the convention was to start custom names with `X-` (`X-Request-Id`, `X-Api-Key`, `X-Forwarded-For`) to mark them as non-standard. That convention was officially deprecated in 2012 (RFC 6648), because whenever an `X-` header became popular enough to standardize, everybody was stuck with the awkward name forever. Many `X-` headers are still in daily use, and you will see them constantly; new ones should simply use a clear, specific name.
+
+## Headers are not secret
+
+Headers feel hidden, because browsers do not show them, but they are not private in any way:
+
+- **Anyone who can see the traffic can read them**, unless the connection uses HTTPS (Part 11). With HTTPS, headers are encrypted on the wire just like the body.
+- **The client controls every request header.** A user can change `User-Agent`, invent an `X-Is-Admin: true` header, or send any `Host` they like. A server must never trust a request header for a security decision unless something it controls has verified it, such as a signed token in `Authorization`.
+- **Servers and proxies log them.** Request headers often end up in access logs, monitoring tools and error reports. This is one more reason why credentials belong in `Authorization` (which logging tools commonly redact) rather than in random custom headers or URLs.
+
+## Hands-on: reading headers for real
+
+### Edge DevTools
+
+**Edge DevTools** is the set of developer tools built into Microsoft Edge (the same tools as Chrome, since both are built on Chromium). Developers reach for it first because it shows exactly what the browser sent and received, with no extra installation.
+
+1. Open any site in Edge and press **F12** (or Ctrl+Shift+I).
+2. Select the **Network** tool.
+3. Tick **Disable cache** at the top. While DevTools stays open, the browser ignores its cache, so you see real requests instead of cached ones.
+4. Reload the page (F5).
+5. Select the first row (the page itself). The **Headers** tab shows a **General** section (URL, method, status), then **Response Headers** and **Request Headers**.
+
+Look for the headers from this part. On a typical site you will find `content-type: text/html; charset=utf-8`, `cache-control`, perhaps an `etag`, and, in the request, `accept`, `accept-language`, `user-agent` and the rest. The names appear in lowercase because the page was loaded over HTTP/2, which requires lowercase names (HTTP/1.1 allows either).
+
+Now untick **Disable cache** and reload. Rows for images, scripts and stylesheets may show `(memory cache)` or `(disk cache)` in the **Size** column, meaning no request reached the server at all, or a status of `304` meaning a conditional request confirmed the stored copy. Ticking the **Raw** checkbox next to a headers section shows them exactly as text.
+
+### curl.exe
+
+**curl** is a command-line HTTP client used on every operating system; Windows includes it as `curl.exe`. Always type the `.exe`: in Windows PowerShell 5.1, plain `curl` is an alias for `Invoke-WebRequest`, a different command with different options.
+
+`-I` sends a **HEAD** request (Part 4): the same as GET, but the server returns only the headers.
+
+```powershell
+curl.exe -I https://example.com
+```
+
+```text
+HTTP/1.1 200 OK
+Date: Sat, 05 Dec 2026 10:15:02 GMT
+Content-Type: text/html; charset=utf-8
+Connection: keep-alive
+Server: cloudflare
+last-modified: Tue, 01 Dec 2026 17:44:20 GMT
+Accept-Ranges: bytes
+Age: 5512
+cf-cache-status: HIT
+```
+
+The exact values will differ when you run it, but the shape is the same: a status line, then headers, then nothing. A few details are worth reading. `Content-Type` includes a charset. `last-modified` is a validator. `Age` and `cf-cache-status: HIT` show that the answer came from a CDN's shared cache (Cloudflare, here), which had held its copy for 5,512 seconds; Part 14 explains CDNs. `cf-` headers are the CDN's own custom headers. The mix of capitalized and lowercase names is harmless, since names are case-insensitive. `-i` (lowercase) sends a normal GET and prints the headers **and** the body.
+
+`-H` adds or replaces a request header. With the `last-modified` date from the previous response, ask whether the page has changed since then:
+
+```powershell
+curl.exe -I -H "If-Modified-Since: Tue, 01 Dec 2026 17:44:20 GMT" https://example.com
+```
+
+```text
+HTTP/1.1 304 Not Modified
+Date: Sat, 05 Dec 2026 10:17:21 GMT
+Connection: keep-alive
+Server: cloudflare
+last-modified: Tue, 01 Dec 2026 17:44:20 GMT
+etag: "6b0f0774-241"
+```
+
+That is the `304` from earlier, produced by hand. This server also returned an ETag on the `304`, so the same check can be done with it; in PowerShell, single quotes keep the double quotes that are part of the tag:
+
+```powershell
+curl.exe -I -H 'If-None-Match: "6b0f0774-241"' https://example.com
+```
+
+Sites change their setup over time, so you may see different headers, an ETag on the first response, or a `200` instead of a `304`. The point is the shape of the exchange, not these particular values.
+
+To see the request headers that curl sends, add `-v` (verbose). Lines starting with `>` are sent, and lines starting with `<` are received:
+
+```powershell
+curl.exe -v -o NUL https://example.com
+```
+
+```text
+> GET / HTTP/1.1
+> Host: example.com
+> User-Agent: curl/8.21.0
+> Accept: */*
+>
+< HTTP/1.1 200 OK
+< Content-Type: text/html
+< ...
+```
+
+`-o NUL` throws the body away so only the headers remain. Notice that curl sent `Host` without being asked: every HTTP/1.1 client must.
+
+### PowerShell
+
+`Invoke-WebRequest` returns the response headers as a dictionary, which is handy in scripts:
+
+```powershell
+$response = Invoke-WebRequest -Uri https://example.com -Method Head -UseBasicParsing
+$response.Headers['Content-Type']
+$response.Headers['Cache-Control']
+```
+
+## Further reading
+
+- [HTTP headers reference](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers) on MDN, including the note on the deprecated `X-` prefix
+- [HTTP caching](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Caching) on MDN: freshness, validation, `no-cache` versus `no-store`
+- [Content negotiation](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Content_negotiation) on MDN
+- [RFC 9110: HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110.html), the standard that defines these headers
+- [Network features reference](https://learn.microsoft.com/en-us/microsoft-edge/devtools/network/reference) for Edge DevTools, including **Disable cache** and the headers view
+
+## Common questions
+
+**Are header names case-sensitive?**
+No. `Content-Type`, `content-type` and `CONTENT-TYPE` are the same header. HTTP/2 and HTTP/3 send them in lowercase, which is why DevTools often shows lowercase names. Header **values** are a different matter: some are case-sensitive (an ETag, a token), so copy them exactly.
+
+**Can the same header appear twice?**
+Some can. `Set-Cookie` (Part 8) appears once per cookie. Headers whose value is a comma-separated list, like `Accept` or `Cache-Control`, may be split across several lines, and the receiver treats them as one combined list. Headers that hold a single value, like `Content-Length`, must appear only once; two different values are an error, and a dangerous one, because different servers may pick different values.
+
+**What is the difference between Content-Type and Accept?**
+`Content-Type` describes the body that is attached to this message. `Accept` describes what the client would like in the response. A request that uploads JSON and wants JSON back sends both: `Content-Type: application/json` for its own body, and `Accept: application/json` for the answer.
+
+**Does Cache-Control: no-cache stop the browser caching?**
+It will still store the response, but it will check with the server before every reuse. Usually that is what you want, because the check is cheap when nothing has changed. If the response must never be written to disk at all, use `no-store`.
+
+**Why does a change not show up after a deploy?**
+Usually because the browser, or a CDN in front of the site, is serving a stored copy that is still fresh according to its `max-age`. Open DevTools with **Disable cache** ticked to confirm. The lasting fix is to put a content hash in file names for static assets, so every new version gets a new URL.
+
+**Who generates the ETag?**
+The server, in whatever way it likes. ASP.NET Core's static file middleware generates ETags for files automatically. For API responses, the app has to set one itself, often from a hash of the response or a row version column from the database, and handle `If-None-Match` to return `304`.
+
+**Can a client send any custom header it likes?**
+Yes, as long as the name uses ordinary characters and does not clash with a standard header. The server will ignore headers it does not understand. In browsers, custom headers on cross-origin requests trigger an extra check called a preflight, which Part 10 explains.
+
+**Is it safe to put an API key in a custom header?**
+It is safe from being seen on the network only if the connection uses HTTPS. It is also visible to anyone with access to the client and possibly to server logs. Part 9 covers where credentials should go and why the `Authorization` header is usually the better place.
