@@ -1,0 +1,505 @@
+---
+title: "Passkeys in ASP.NET Core Identity on .NET 10"
+date: 2026-12-10
+status: written
+minutes: 18
+order: 10
+lead: "ASP.NET Core Identity in .NET 10 can register passkeys and sign people in with them, and the Blazor Web App template wires it all up. This part creates that project, reads every piece it generates (the two options endpoints, the browser script, the SignInManager and UserManager calls, the database table), configures the options deliberately, and tests registration and sign-in without any hardware using the WebAuthn tool in Edge DevTools."
+---
+
+Part 9 took a passkey apart: the options the server sends, the browser call, the signed response and the checks the server makes. This part uses a production implementation of all of that. Starting with .NET 10, **ASP.NET Core Identity** (the membership system that Parts 2 to 4 used for passwords, lockout and reset tokens) includes passkey support, so the WebAuthn verification is done by Microsoft's code rather than yours.
+
+Before writing any code, it is worth knowing exactly what is and is not included, because the official documentation is precise about it.
+
+## What .NET 10 provides, and what it does not
+
+Microsoft's article "Enable Web Authentication API (WebAuthn) passkeys" for ASP.NET Core describes the support as follows:
+
+| Supported | Not included |
+| --- | --- |
+| Adding passkeys to existing password accounts | Validation of attestation statements by default (you can plug it in) |
+| Creating an account and its first passkey together | Passkeys as a **second factor**: Identity treats a passkey as a primary sign-in method |
+| Passwordless sign-in, including username-less and autofill | A general-purpose WebAuthn library: the APIs are scoped to Identity's sign-in scenarios |
+| Built into the **Blazor Web App** template | Passkey pages in the Razor Pages or MVC Identity UI: only the Blazor Web App template includes them |
+
+So, for a new app, the quickest route is the Blazor Web App template with individual accounts. For an existing Razor Pages or MVC app, the same `SignInManager` and `UserManager` methods are available; you write the two endpoints and the page script yourself, and the template's files are the best reference for doing that.
+
+## Create the project
+
+```powershell
+dotnet new blazor -au Individual -n PhotoDrop.Web
+cd PhotoDrop.Web
+dotnet build
+```
+
+`-au Individual` means "individual accounts": ASP.NET Core Identity with a local database (SQLite by default). The template already contains a migrated database file, `Data/app.db`.
+
+The passkey-related files it generates:
+
+| File | Role |
+| --- | --- |
+| `Program.cs` | Registers Identity with schema version 3, which includes passkeys |
+| `Components/Account/IdentityComponentsEndpointRouteBuilderExtensions.cs` | The two JSON endpoints: creation options and request options |
+| `Components/Account/Shared/PasskeySubmit.razor` and `PasskeySubmit.razor.js` | A button plus the browser script that calls WebAuthn |
+| `Components/Account/PasskeyInputModel.cs` | Carries the credential JSON (or an error) back in a form post |
+| `Components/Account/Pages/Manage/Passkeys.razor` | Lists, adds and deletes the signed-in user's passkeys |
+| `Components/Account/Pages/Manage/RenamePasskey.razor` | Gives a passkey a friendly name |
+| `Components/Account/Pages/Login.razor` | Password sign-in plus "Log in with a passkey" and autofill |
+| `Data/Migrations/..._CreateIdentitySchema.cs` | Creates the `AspNetUserPasskeys` table |
+
+### Program.cs: schema version 3
+
+The Identity registration in the generated `Program.cs` is:
+
+```csharp
+builder.Services.AddIdentityCore<ApplicationUser>(options =>
+    {
+        options.SignIn.RequireConfirmedAccount = true;
+        options.Stores.SchemaVersion = IdentitySchemaVersions.Version3;
+    })
+    .AddEntityFrameworkStores<ApplicationDbContext>()
+    .AddSignInManager()
+    .AddDefaultTokenProviders();
+```
+
+`IdentitySchemaVersions.Version3` tells the Entity Framework stores to include the passkey table in the model. An existing app moving to .NET 10 adds this line and then creates a new migration with `dotnet ef migrations add AddPasskeys` to get the table.
+
+### The table
+
+Open the database with any SQLite tool (here the `sqlite3` command-line shell):
+
+```powershell
+sqlite3 Data/app.db ".schema AspNetUserPasskeys"
+```
+
+```text
+CREATE TABLE "AspNetUserPasskeys" (
+    "CredentialId" BLOB NOT NULL CONSTRAINT "PK_AspNetUserPasskeys" PRIMARY KEY,
+    "UserId" TEXT NOT NULL,
+    "Data" TEXT NOT NULL,
+    CONSTRAINT "FK_AspNetUserPasskeys_AspNetUsers_UserId" FOREIGN KEY ("UserId") REFERENCES "AspNetUsers" ("Id") ON DELETE CASCADE
+);
+CREATE INDEX "IX_AspNetUserPasskeys_UserId" ON "AspNetUserPasskeys" ("UserId");
+```
+
+One row per passkey: the **credential ID** as the key (up to 1,024 bytes in the migration), the owning user, and a `Data` column holding the rest of the credential record as JSON. In C#, that record is the `UserPasskeyInfo` class:
+
+| `UserPasskeyInfo` property | Part 9 concept |
+| --- | --- |
+| `CredentialId` | The credential ID |
+| `PublicKey` | The credential public key (COSE-encoded bytes) |
+| `SignCount` | The signature counter |
+| `Transports` | `internal`, `usb`, `hybrid` and so on |
+| `IsUserVerified` | Whether UV was set at registration |
+| `IsBackupEligible`, `IsBackedUp` | The BE and BS flags: synced or device-bound |
+| `AttestationObject`, `ClientDataJson` | The raw registration response, kept for later inspection |
+| `Name`, `CreatedAt` | For the user's management page |
+
+Nothing in it is secret: deleting a row removes a passkey; reading a row reveals a public key.
+
+## Try it first
+
+Run the app with `dotnet run`, open the HTTPS address it prints, and:
+
+1. Select **Register**, enter an email address and password. The template has no real email sender (`IdentityNoOpEmailSender`), so the confirmation page shows a link labelled **Click here to confirm your account**. Select it.
+2. Select **Login** and sign in with the password.
+3. Select your email address at the top to open account management, then **Passkeys**, then **Add a new passkey**.
+4. The browser's own passkey dialog appears. On Windows, this offers Windows Hello, a phone or a security key. Complete it. The app then asks for a friendly name.
+5. Sign out, return to **Login**, and select **Log in with a passkey**. Or click into the email box: browsers that support autofill offer the passkey there.
+
+If you have no authenticator handy, or do not want to fill your real one with test credentials, skip to the Edge DevTools section first and come back.
+
+## The server side, endpoint by endpoint
+
+### Creation options
+
+The browser asks for creation options with a `POST` to `/Account/PasskeyCreationOptions`. The template's endpoint:
+
+```csharp
+accountGroup.MapPost("/PasskeyCreationOptions", async (
+    HttpContext context,
+    [FromServices] UserManager<ApplicationUser> userManager,
+    [FromServices] SignInManager<ApplicationUser> signInManager,
+    [FromServices] IAntiforgery antiforgery) =>
+{
+    await antiforgery.ValidateRequestAsync(context);
+
+    var user = await userManager.GetUserAsync(context.User);
+    if (user is null)
+    {
+        return Results.NotFound($"Unable to load user with ID '{userManager.GetUserId(context.User)}'.");
+    }
+
+    var userId = await userManager.GetUserIdAsync(user);
+    var userName = await userManager.GetUserNameAsync(user) ?? "User";
+    var optionsJson = await signInManager.MakePasskeyCreationOptionsAsync(new()
+    {
+        Id = userId,
+        Name = userName,
+        DisplayName = userName
+    });
+    return TypedResults.Content(optionsJson, contentType: "application/json");
+});
+```
+
+Line by line:
+
+- **`antiforgery.ValidateRequestAsync`** checks the antiforgery token that the page script sends as a header. Without it, another site could make the signed-in user's browser request options (the CSRF problem from the HTTP topic's cookies part).
+- **`GetUserAsync(context.User)`** loads the signed-in user. Creating a passkey for an existing account requires being signed in to it.
+- **`MakePasskeyCreationOptionsAsync`** takes a `PasskeyUserEntity` (the WebAuthn `user` object: `Id`, `Name`, `DisplayName`) and returns the creation options JSON from Part 9: RP, user, a fresh challenge, the algorithm list, `excludeCredentials` filled with the user's existing passkeys, and the authenticator selection from your configuration.
+
+The user's `Id` here is Identity's user ID, a random GUID by default, which satisfies WebAuthn's rule that the user handle carries no personal information.
+
+### Where the challenge is remembered
+
+A WebAuthn ceremony spans two requests: one to get options, one to submit the result. The server has to remember the challenge (and, for registration, which account it was for) in between. `SignInManager` stores this **state in an authentication cookie protected by ASP.NET Core Data Protection**, which encrypts and signs it so the browser can neither read nor modify it, and clears it as soon as it is read, which makes it single-use. Microsoft's documentation describes these guarantees; you can watch the cookie arrive in Edge DevTools (Network tab, response headers of the options request).
+
+<Callout label="Watch out">
+If you bypass `SignInManager` and call the lower-level `IPasskeyHandler<TUser>` service directly, storing that state becomes your job. Microsoft's documentation is explicit about the risk: the state is the only place that records which account a new passkey belongs to, and it is plain JSON. If an attacker can edit it, they can attach **their** authenticator to **someone else's** account. Keep it server-side or protect it with Data Protection, bind it to the requesting session, make it single-use and short-lived, and compare the resulting user to the signed-in user before storing the passkey.
+</Callout>
+
+### Request options
+
+Sign-in starts with `POST /Account/PasskeyRequestOptions`:
+
+```csharp
+accountGroup.MapPost("/PasskeyRequestOptions", async (
+    HttpContext context,
+    [FromServices] UserManager<ApplicationUser> userManager,
+    [FromServices] SignInManager<ApplicationUser> signInManager,
+    [FromServices] IAntiforgery antiforgery,
+    [FromQuery] string? username) =>
+{
+    await antiforgery.ValidateRequestAsync(context);
+
+    var user = string.IsNullOrEmpty(username) ? null : await userManager.FindByNameAsync(username);
+    var optionsJson = await signInManager.MakePasskeyRequestOptionsAsync(user);
+    return TypedResults.Content(optionsJson, contentType: "application/json");
+});
+```
+
+With a user, `MakePasskeyRequestOptionsAsync` lists that user's credential IDs in `allowCredentials`. With `null`, the list is empty and the device offers any discoverable passkey it holds for this site: the username-less flow from Part 9.
+
+<NoteToSelf>
+"Passing the username leaks whether an account exists" is a fair worry (Part 4 covered user enumeration). If the email box is filled in, the response lists credential IDs for a real account and an empty list for an unknown one, which an attacker can tell apart. Username-less sign-in, with `null`, avoids the question entirely, and it is the better experience anyway.
+</NoteToSelf>
+
+### Adding the passkey
+
+The browser's credential comes back in a form post to the **Passkeys** page. The interesting part of `Passkeys.razor`:
+
+```csharp
+if (currentPasskeys!.Count >= MaxPasskeyCount)
+{
+    RedirectManager.RedirectToCurrentPageWithStatus($"Error: You have reached the maximum number of allowed passkeys.", HttpContext);
+    return;
+}
+
+var attestationResult = await SignInManager.PerformPasskeyAttestationAsync(Input.CredentialJson);
+if (!attestationResult.Succeeded)
+{
+    RedirectManager.RedirectToCurrentPageWithStatus($"Error: Could not add the passkey: {attestationResult.Failure.Message}", HttpContext);
+    return;
+}
+
+var addPasskeyResult = await UserManager.AddOrUpdatePasskeyAsync(user, attestationResult.Passkey);
+```
+
+- **The count check** (`MaxPasskeyCount` is 100 in the template) is a resource limit. Microsoft's guidance is to cap passkeys per user and the length of their names, so that nobody can fill the database through this page.
+- **`PerformPasskeyAttestationAsync`** reads the stored state, then performs Part 9's registration checks: type, challenge, origin, RP ID hash, flags, and the public key's algorithm. On success, `attestationResult.Passkey` is a ready-to-store `UserPasskeyInfo`.
+- **`AddOrUpdatePasskeyAsync`** saves it. The same method updates an existing passkey, for example after a rename.
+
+Deleting is `UserManager.RemovePasskeyAsync(user, credentialId)`, and listing is `UserManager.GetPasskeysAsync(user)`. `UserManager.FindByPasskeyIdAsync(credentialId)` finds the owner of a credential.
+
+### Signing in
+
+The login page handles both kinds of sign-in in one handler:
+
+```csharp
+SignInResult result;
+if (!string.IsNullOrEmpty(Input.Passkey?.CredentialJson))
+{
+    // When performing passkey sign-in, don't perform form validation.
+    result = await SignInManager.PasskeySignInAsync(Input.Passkey.CredentialJson);
+}
+else
+{
+    // If doing a password sign-in, validate the form.
+    if (!editContext.Validate())
+    {
+        return;
+    }
+
+    // This doesn't count login failures towards account lockout
+    // To enable password failures to trigger account lockout, set lockoutOnFailure: true
+    result = await SignInManager.PasswordSignInAsync(Input.Email, Input.Password, Input.RememberMe, lockoutOnFailure: false);
+}
+```
+
+`PasskeySignInAsync` does the whole of Part 9's assertion check: it finds the credential record, verifies the challenge, origin, RP ID hash and flags, verifies the signature with the stored public key, updates the signature counter, and, if all is well, signs the user in with the normal Identity cookie. If you need to inspect the result before signing in, `PerformPasskeyAssertionAsync` does the checks and returns the user and updated passkey without signing in; you then store the updated passkey yourself with `AddOrUpdatePasskeyAsync`.
+
+Notice the template's comment about `lockoutOnFailure: false` on the password path: the template ships with password failures **not** counting towards lockout. Part 3 explained why that is worth changing.
+
+## The browser side
+
+`PasskeySubmit.razor.js` is a small custom element. Its core is two functions that you can compare line by line with Part 9:
+
+```javascript
+async function createCredential(headers, signal) {
+    const optionsResponse = await fetchWithErrorHandling('/Account/PasskeyCreationOptions', {
+        method: 'POST',
+        headers,
+        signal,
+    });
+    const optionsJson = await optionsResponse.json();
+    const options = PublicKeyCredential.parseCreationOptionsFromJSON(optionsJson);
+    return await navigator.credentials.create({ publicKey: options, signal });
+}
+
+async function requestCredential(email, mediation, headers, signal) {
+    const optionsResponse = await fetchWithErrorHandling(`/Account/PasskeyRequestOptions?username=${email}`, {
+        method: 'POST',
+        headers,
+        signal,
+    });
+    const optionsJson = await optionsResponse.json();
+    const options = PublicKeyCredential.parseRequestOptionsFromJSON(optionsJson);
+    return await navigator.credentials.get({ publicKey: options, mediation, signal });
+}
+```
+
+The rest of the file:
+
+- **Feature detection.** `browserSupportsPasskeys` checks that `navigator.credentials`, `PublicKeyCredential` and the two `parse...FromJSON` helpers exist, and shows "Please update your browser" otherwise.
+- **The antiforgery header.** `headers` carries the token that the endpoints validate. The Razor component renders the header name and token value into attributes on the custom element.
+- **Serialising the result.** After `create` or `get`, the script calls `JSON.stringify(credential)`, which uses the credential's `toJSON` method to produce Base64URL-encoded JSON, puts it in a hidden form value, and submits the form. That JSON string is the `credentialJson` the C# methods receive.
+- **Autofill.** On the login page, `tryAutofillPasskey` calls `requestCredential` with `mediation` set to `'conditional'` if the browser supports it. Together with `autocomplete="username webauthn"` on the email box in `Login.razor`, this makes passkeys appear in the autofill list (Part 9's conditional UI).
+- **Error handling.** A `NotAllowedError` (the user cancelled, or no passkey was found) becomes the message "No passkey was provided by the authenticator."; an `AbortError` is ignored.
+
+<Callout label="Tip">
+Microsoft's passkey article documents a known problem: some password manager extensions implement `toJSON` incorrectly, and adding a passkey fails with "Illegal invocation". The article includes a replacement for the `JSON.stringify` line that serialises each field by hand. If testers report that error, that is the fix to apply.
+</Callout>
+
+## Configuring the options deliberately
+
+Everything the server puts into the options comes from `IdentityPasskeyOptions`. These are the properties and their defaults in .NET 10 (read from the `release/10.0` source and confirmed by reflection on a 10.0 runtime):
+
+| Property | Default | Meaning |
+| --- | --- | --- |
+| `ServerDomain` | `null` (use the request's host) | The RP ID |
+| `AuthenticatorTimeout` | 5 minutes | The `timeout` hint |
+| `ChallengeSize` | 32 bytes | Challenge length |
+| `UserVerificationRequirement` | `"required"` | Whether UV must be performed and is checked |
+| `ResidentKeyRequirement` | `"preferred"` | Whether to ask for a discoverable credential |
+| `AttestationConveyancePreference` | `null` (none) | Whether to ask for attestation |
+| `AuthenticatorAttachment` | `null` (any) | Restrict to platform or roaming authenticators |
+| `IsAllowedAlgorithm` | `null` (all supported) | Filter the COSE algorithms |
+| `ValidateOrigin` | `null` (default check) | Custom origin validation |
+| `VerifyAttestationStatement` | `null` (not verified) | Custom attestation validation |
+
+Here is a configuration for PhotoDrop, as a small extension method so `Program.cs` stays readable. Add a file `PasskeyLab.cs`:
+
+```csharp
+using System.Buffers.Text;
+using System.Text;
+using Microsoft.AspNetCore.Identity;
+using PhotoDrop.Web.Data;
+
+namespace PhotoDrop.Web;
+
+public static class PasskeyLab
+{
+    public static IServiceCollection AddPhotoDropPasskeyOptions(this IServiceCollection services)
+    {
+        services.Configure<IdentityPasskeyOptions>(options =>
+        {
+            // Pin the relying party ID instead of trusting the Host header.
+            options.ServerDomain = "localhost";
+            options.AuthenticatorTimeout = TimeSpan.FromMinutes(3);
+            options.UserVerificationRequirement = "required";
+            options.ResidentKeyRequirement = "required";
+        });
+        return services;
+    }
+
+    public static IEndpointRouteBuilder MapPasskeyLab(this IEndpointRouteBuilder app)
+    {
+        // Lists the signed-in user's passkeys, without the public key bytes.
+        app.MapGet("/lab/my-passkeys", async (HttpContext context, UserManager<ApplicationUser> userManager) =>
+        {
+            var user = await userManager.GetUserAsync(context.User);
+            if (user is null)
+            {
+                return Results.Unauthorized();
+            }
+
+            var passkeys = await userManager.GetPasskeysAsync(user);
+            return Results.Ok(passkeys.Select(p => new
+            {
+                CredentialId = Base64Url.EncodeToString(p.CredentialId),
+                p.Name,
+                p.CreatedAt,
+                p.SignCount,
+                p.Transports,
+                p.IsUserVerified,
+                p.IsBackupEligible,
+                p.IsBackedUp,
+                PublicKeyBytes = p.PublicKey.Length,
+                ClientData = Encoding.UTF8.GetString(p.ClientDataJson)
+            }));
+        }).RequireAuthorization();
+
+        // Shows what the server sends for a username-less sign-in.
+        app.MapGet("/lab/request-options", async (SignInManager<ApplicationUser> signInManager) =>
+        {
+            var json = await signInManager.MakePasskeyRequestOptionsAsync(user: null);
+            return Results.Content(json, "application/json");
+        });
+
+        return app;
+    }
+}
+```
+
+And in `Program.cs`, add `using PhotoDrop.Web;` at the top, then:
+
+```csharp
+builder.Services.AddPhotoDropPasskeyOptions();   // before builder.Build()
+
+app.MapPasskeyLab();                             // after app.MapAdditionalIdentityEndpoints()
+```
+
+The `/lab` endpoints are learning aids for a development machine; delete them before the app goes anywhere else. Run the app and request the options:
+
+```powershell
+curl.exe -sk https://localhost:7049/lab/request-options
+```
+
+(Use the HTTPS port from your own `Properties/launchSettings.json`.)
+
+```json
+{"challenge":"u2ywZw6Z8OjPkvTBfl8N69RKxOonXqez994e9g_mTt4","timeout":180000,"rpId":"localhost","allowCredentials":[],"userVerification":"required","hints":[]}
+```
+
+Every field traces back to the configuration: `rpId` from `ServerDomain`, `timeout` from three minutes, a 32-byte challenge (43 Base64URL characters). Run it twice; the challenge changes each time. The response also carries a `Set-Cookie` header (add `-i` to see it): that is the protected state from the previous section, holding the challenge until the browser answers.
+
+After you have added a passkey in the browser, open `https://localhost:7049/lab/my-passkeys` in the **same browser** (the endpoint requires the sign-in cookie) to see the stored record: the flags, the counter, and the client data from registration with `"type":"webauthn.create"` and your origin.
+
+### The settings that matter in production
+
+**`ServerDomain`.** If it is not set, Identity uses the request's host as the RP ID. Microsoft's guidance is to either set it explicitly or make sure the hosting layer validates host headers (ASP.NET Core host filtering through the `AllowedHosts` setting, the reverse proxy in front of the app, and `ForwardedHeadersOptions.AllowedHosts` if you use the forwarded headers middleware). Otherwise a request with a forged `Host` header could produce options for a different RP ID. For PhotoDrop in production it would be `photodrop.example`, chosen once (Part 9 explained why it cannot change later).
+
+**Subdomains.** Passkeys work on the RP ID and its subdomains, and the default origin check accepts subdomains. Microsoft's guidance: do not serve untrusted content on any subdomain within the `ServerDomain` scope, or write a custom `ValidateOrigin` that accepts only your exact origins.
+
+**HTTPS.** Browsers allow WebAuthn only in secure contexts (HTTPS, or `localhost` during development), and the protected state cookie must never travel over plain HTTP. Use HSTS in production.
+
+**User verification.** The default, `"required"`, makes each passkey sign-in multifactor (Part 9). Lowering it to `"preferred"` allows a security key tap without a PIN to sign in on its own, which is weaker than most apps intend.
+
+**Resident key.** The default `"preferred"` usually produces discoverable passkeys; `"required"` guarantees it, which username-less sign-in and autofill depend on.
+
+**Attestation.** Left off by default, which suits consumer apps. If you must restrict authenticator models, `VerifyAttestationStatement` is the hook, and the stored `AttestationObject` contains the AAGUID for later audits. Microsoft warns that attestation validation needs trust stores of manufacturer certificates and is complex; third-party libraries exist for that job.
+
+## Testing without hardware: Edge DevTools WebAuthn
+
+Edge DevTools includes a **WebAuthn** tool that replaces real authenticators with software ones, so you can test every path, including failures, without touching your real Windows Hello or security keys.
+
+1. With the app running, open it in Edge and press **Ctrl+Shift+I** to open DevTools.
+2. On the main toolbar, select the **WebAuthn** tab. If it is not visible, open it with the **More tabs** button or the **More Tools** button on the toolbar.
+3. Select **Enable virtual authenticator environment**. A **New authenticator** section appears.
+4. Configure it:
+
+| Option | Value for this test | Why |
+| --- | --- | --- |
+| Protocol | `ctap2` | The FIDO2 protocol; `u2f` is the old second-factor-only protocol |
+| Transport | `internal` | Behaves like a platform authenticator such as Windows Hello |
+| Supports resident keys | Checked | Needed for discoverable passkeys and username-less sign-in |
+| Supports user verification | Checked | Needed because the server requires UV |
+
+5. Select **Add**. A section for the new authenticator appears with an empty **Credentials** table.
+
+While the virtual environment is enabled, the browser sends WebAuthn calls on this tab to the virtual authenticator instead of showing the Windows dialog.
+
+Now repeat the flow:
+
+1. Sign in with the password, go to **Passkeys** and select **Add a new passkey**. No dialog appears; the virtual authenticator answers immediately. A new row appears in the **Credentials** table, with its credential ID, RP ID (`localhost`), user handle and **Sign Count**.
+2. Sign out, go to **Login**, select **Log in with a passkey**. The sign-in succeeds and the **Sign Count** in the table increases by 1, matching the counter Part 9 described.
+3. Refresh `/lab/my-passkeys` and compare its `SignCount` with the table.
+
+Then test the failures, which is where the virtual authenticator really pays for itself:
+
+| Experiment | Expected result |
+| --- | --- |
+| Add a second virtual authenticator with **Supports user verification** cleared, make it active, and try to add a passkey | Fails: the options require user verification, and an authenticator that cannot verify the user does not qualify, so the browser reports an error ("No passkey was provided by the authenticator.") instead of creating one |
+| Select **Remove** on the credential, then try to sign in with a passkey | "No passkey was provided by the authenticator." |
+| Delete the passkey in the app's **Passkeys** page but keep it in the virtual authenticator, then sign in | The device still offers it, but the server has no record for that credential ID, so sign-in fails |
+| Disable the virtual authenticator environment | The real Windows dialog returns |
+
+Each credential row also has **Export** and **Remove** buttons. Export hands you the credential's private key, which is only possible because the authenticator is software. It is a useful reminder of what a real authenticator protects: on a security key or in a phone's secure hardware, that private key cannot be exported.
+
+<Callout label="Watch out">
+Treat virtual credentials as temporary test data. They live in the virtual authenticator, not in Windows Hello or your password manager, and they are gone once that authenticator is removed or the browser session ends, while the app's database still holds their public keys. Delete such leftovers from the **Passkeys** page, and use a separate test account rather than a real one.
+</Callout>
+
+## Passkeys in your own endpoints
+
+The same APIs work outside Blazor. A minimal API version of the two server steps for sign-in, taken from the pattern in Microsoft's documentation:
+
+```csharp
+app.MapPost("/account/passkey/options", async (SignInManager<ApplicationUser> signInManager) =>
+{
+    var optionsJson = await signInManager.MakePasskeyRequestOptionsAsync(user: null);
+    return TypedResults.Content(optionsJson, contentType: "application/json");
+});
+
+app.MapPost("/account/passkey/signin", async (PasskeySignInRequest request, SignInManager<ApplicationUser> signInManager) =>
+{
+    var result = await signInManager.PasskeySignInAsync(request.CredentialJson);
+    return result.Succeeded ? Results.Ok() : Results.Unauthorized();
+});
+
+public record PasskeySignInRequest(string CredentialJson);
+```
+
+Add antiforgery validation to both, as the template does, if the page uses cookie authentication. The page script is the same two calls from the previous section, plus `JSON.stringify` on the result.
+
+## Where passkeys fit with the rest of Identity
+
+- **Not a second factor.** In .NET 10, Identity treats a passkey as a complete sign-in, not as a step after the password. Because of user verification, that is reasonable: a UV passkey is already multifactor. An account can still have a password and TOTP alongside.
+- **Recovery.** The Blazor template requires a password (or an external login) when creating an account, so a lost passkey falls back to the password path. Microsoft's documentation notes that apps offering **passkey-only** accounts need their own recovery plan: recovery codes, email-based recovery, more than one passkey, and watching `IsBackedUp` to prompt for another credential. Part 11 covers this.
+- **Revoking compromised models.** If an authenticator model is found to be vulnerable, the stored attestation objects contain AAGUIDs to search, although without attestation validation the AAGUID is only what the authenticator claimed.
+
+## Common questions
+
+**Does this work in a Razor Pages or MVC app?**
+The APIs do: `SignInManager` and `UserManager` have the same passkey methods in any ASP.NET Core app using Identity with schema version 3. Only the Blazor Web App template generates the pages and script, so in Razor Pages or MVC you write the two endpoints and the script yourself, using the template's files as a guide.
+
+**Is a third-party WebAuthn library needed?**
+Not for the sign-in scenarios Identity covers. Microsoft describes Identity's implementation as deliberately scoped to authentication. If you need attestation validation against manufacturer metadata or WebAuthn features outside sign-in, a dedicated library is the tool, with the usual care about choosing and updating third-party security code.
+
+**Why does the options request need an antiforgery token?**
+The options endpoints are called with the user's cookies. Without the token, another site could trigger them from the user's browser. For creation options in particular, the server must be sure the request came from its own page.
+
+**Where is the challenge stored between the two requests?**
+In a cookie protected by ASP.NET Core Data Protection, which the browser cannot read or change, and which is cleared as soon as it is used. That is why the sign-in must finish in the same browser that requested the options.
+
+**Can a user's passkeys be seen in the database?**
+Yes: `AspNetUserPasskeys` has one row per passkey, with the JSON data column holding the public key, counter, flags and the registration client data. None of it is secret.
+
+**Why does a passkey sign-in fail on a different port or host name?**
+The RP ID and origin must match what was used at registration. A passkey made on `localhost` works on any `localhost` port (the RP ID has no port), but a passkey made for one host name does not work on another unless the RP ID is a shared parent domain.
+
+**Is it safe to leave `ServerDomain` unset?**
+Only if the hosting layer validates the `Host` header. Setting it explicitly is simpler and removes the dependency.
+
+**Why does the Sign Count in Edge DevTools go up while a real synced passkey always shows 0?**
+The virtual authenticator implements a counter. Many synced passkey providers report zero because the passkey lives on several devices. Identity handles both (Part 9 explained the rule).
+
+## Further reading
+
+- [Enable Web Authentication API (WebAuthn) passkeys in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/passkeys/?view=aspnetcore-10.0): scope, limitations, security considerations, options and both flows
+- [Implement passkeys in ASP.NET Core Blazor Web Apps](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/passkeys/blazor?view=aspnetcore-10.0): adding passkeys to new and existing Blazor apps
+- [IdentityPasskeyOptions class](https://learn.microsoft.com/en-us/dotnet/api/microsoft.aspnetcore.identity.identitypasskeyoptions): every option
+- [UserPasskeyInfo class](https://learn.microsoft.com/en-us/dotnet/api/microsoft.aspnetcore.identity.userpasskeyinfo): the stored credential record
+- [Emulate authenticators and debug WebAuthn in Edge DevTools](https://learn.microsoft.com/en-us/microsoft-edge/devtools/webauthn/): the WebAuthn tool
+- [Passkeys.razor in the Blazor Web App template (GitHub)](https://github.com/dotnet/aspnetcore/blob/main/src/ProjectTemplates/Web.ProjectTemplates/content/BlazorWeb-CSharp/BlazorWebCSharp.1/Components/Account/Pages/Manage/Passkeys.razor): the management page with its limits
+- [Web Authentication API (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/Web_Authentication_API): the browser calls the template script uses

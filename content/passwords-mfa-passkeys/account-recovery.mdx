@@ -1,0 +1,275 @@
+---
+title: "Account recovery: the way in that attackers prefer"
+date: 2026-12-10
+status: written
+minutes: 13
+order: 11
+lead: "An account is only as strong as the weakest way back into it. Once sign-in uses passkeys, attackers stop attacking sign-in and start attacking recovery: the reset email, the text message, the support desk. This part maps every way into an account, makes losing everything rare, designs recovery that re-verifies the person rather than trusting a channel, and adds the delays, notifications and clean-up that turn a stolen recovery into a failed one."
+---
+
+Parts 7 to 10 built strong ways to sign in. This part deals with what happens when those ways are gone: Asha drops her phone in a lake, her laptop is stolen, she has not seen her recovery codes since the day she printed them. She still needs her photos, and PhotoDrop still needs to be sure it is really her.
+
+That second requirement is where most account takeovers happen today. Recovery is a sign-in method in disguise: a path that ends with "and now you control the account". If that path is weaker than the front door, the front door's strength does not matter.
+
+## Recovery is a sign-in method
+
+The useful mental model is to list **every** way an account can end up in someone's control, and to judge the account by the weakest one.
+
+| Path into Asha's PhotoDrop account | What an attacker needs |
+| --- | --- |
+| Passkey sign-in | Her unlocked device |
+| Password plus TOTP | Her password and her authenticator app, or a relay (Part 8) |
+| "Forgot password" email link | Access to her mailbox |
+| Reset by text message | Her phone number (SIM swap, Part 7) |
+| Recovery code | One of her saved codes |
+| Support desk | A convincing story |
+
+If PhotoDrop requires passkeys at sign-in but lets anyone with Asha's mailbox reset everything, the account's real strength is "her mailbox". If the support desk resets MFA for anyone who knows her date of birth, the real strength is "public facts about Asha".
+
+<NoteToSelf>
+"Recovery is rare, so it is low risk" gets it backwards. Recovery is rare for legitimate users and routine for attackers: it is the path they deliberately choose because it is usually weaker. A recovery flow should be designed as carefully as the sign-in page, and monitored more closely, because a spike in recovery requests is a classic sign of an attack.
+</NoteToSelf>
+
+## First, make losing everything rare
+
+The cheapest recovery is the one that never happens. Before designing a recovery flow, reduce how often a real user needs it:
+
+- **Encourage a second passkey.** A passkey in a synced provider plus one on a security key, or passkeys on both a phone and a laptop. One lost device is then an inconvenience, not a lockout.
+- **Watch the backup flags.** Part 9's BE and BS flags say whether a passkey is synced. If a user's only passkey is device-bound (`IsBackedUp` is false in ASP.NET Core Identity, Part 10), show a gentle prompt: "Add another passkey so you can still sign in if you lose this device". Microsoft's ASP.NET Core passkey documentation recommends exactly this for passkey-only apps.
+- **Issue recovery codes at enrolment**, built the way Part 7 built them: long, random, hashed, single-use, regenerated only after a fresh sign-in.
+- **Keep the contact details current.** A recovery email address that bounces, or a phone number the user gave up years ago, is useless to the user and, if the number is reassigned, useful to a stranger. Ask users to confirm them occasionally.
+- **Show the user their methods.** A security page that lists every passkey, the phone number, the email address and how many recovery codes remain lets people notice gaps (and unfamiliar entries) before they matter.
+
+## What counts as recovery
+
+NIST SP 800-63B-4 draws a useful line. Replacing a **forgotten password** while the user still has another authenticator is not recovery; it is just binding a new authenticator after signing in with the remaining one. **Recovery** means regaining control after losing the authenticators needed for the account's assurance level.
+
+NIST describes four classes of recovery method, and a service must support at least one:
+
+| Recovery method | How it works | NIST requirements in brief |
+| --- | --- | --- |
+| **Saved recovery codes** | Codes the user stored at enrolment (Part 7) | At least 64 bits of randomness, stored hashed, invalidated after use |
+| **Issued recovery codes** | A code sent at recovery time to an address on record | At least six digits; valid for 10 minutes by text or voice, 24 hours by email, 21 or 30 days by post |
+| **Recovery contacts** | A person the user nominated in advance vouches for them | The contact is notified and confirms |
+| **Repeated identity proofing** | Prove identity again, for example with a government ID and a live selfie | Only for accounts that were identity-proofed |
+
+For an account at AAL2 (Part 5), NIST requires **one** of: two recovery codes from **different** methods; one recovery code plus a single-factor authenticator still bound to the account (such as the password); or repeated identity proofing. In every case, recovery **must** send a notification to the user.
+
+For PhotoDrop, that translates into a small decision tree:
+
+<Diagram title="PhotoDrop recovery paths">
+  <DiagramRow>
+    <DiagramNode title="Lost all passkeys" sub="still knows password" items="password plus an issued email code, then cooling-off" />
+    <DiagramArrow label="or" />
+    <DiagramNode title="Has a recovery code" sub="saved at enrolment" items="recovery code plus password or email code" />
+    <DiagramArrow label="or" />
+    <DiagramNode title="Nothing left" sub="no codes, no password" items="support desk with strict verification, longest cooling-off" />
+  </DiagramRow>
+</Diagram>
+
+Each path combines **two** independent pieces of evidence, never one. The email code alone is not enough, because the mailbox may be the thing that was compromised. The password alone is not enough, because it may have been phished.
+
+## Re-verifying the person, not trusting the channel
+
+A recovery flow asks "is this the account owner?" Every piece of evidence has a weakness, so the design question is which ones an attacker is **unlikely to hold together**:
+
+| Evidence | Strength | Weakness |
+| --- | --- | --- |
+| Email code to the address on record | Proves mailbox control | The mailbox may be compromised or share the password |
+| SMS code to the number on record | Proves current control of the number | SIM swap, number reassignment |
+| Saved recovery code | Strong, offline | Lost along with everything else, or stored carelessly |
+| Current password | Something only the user should know | Phished or reused |
+| Recent sign-in history (device, region) | Hard for a stranger to fake | Weak alone; useful as a risk signal |
+| A recovery contact | Out of the attacker's reach | Slow, needs setup in advance |
+| Identity proofing (document plus live selfie) | Strong for proofed accounts | Cost, privacy, accessibility |
+| Security questions | None worth having | Answers are often public, guessable or forgotten |
+
+The OWASP Forgot Password Cheat Sheet advises never using security questions as the only reset method, and its guidance on recovering a compromised account adds a subtle rule: **do not rely only on recovery details that were recently added or changed**. An attacker who briefly controlled the account may have added their own phone number for exactly this moment.
+
+<Callout label="Watch out">
+Recovery must not quietly reopen the phishing path that passkeys closed. If "Lost your passkey? Enter the emailed code" instantly restores full access, then a relaying fake site (Part 8) can simply walk the victim through recovery instead of sign-in. Rate limits, a second piece of evidence, a cooling-off delay and loud notifications are what make recovery a poor target for that kind of relay.
+</Callout>
+
+## The support desk
+
+When every automated path fails, a person decides. That person is the target of some of the most effective attacks there are: a confident caller, a plausible story (travelling abroad, phone stolen, a presentation in an hour), publicly available personal details, and increasingly a convincing synthetic voice or video.
+
+Rules that hold up:
+
+- **Never verify with facts an attacker can look up**: date of birth, address, last four digits of a card, the account's email address. These identify the account, not the person.
+- **Verify through something already bound to the account.** Send a push with number matching to the registered app, a code to the email address on record (not one given on the call), or call back on the phone number on record, never the number the caller offers.
+- **Prefer a time-limited pass over changing credentials directly.** Instead of the agent removing MFA, the agent issues a short-lived, single-use code that lets the user sign in once and register a new passkey. Microsoft Entra's Temporary Access Pass works this way (Part 12).
+- **Two people for high-value accounts.** An administrator's reset needs a second approver.
+- **Log everything and notify the user.** Every support-initiated change produces an audit entry and a message to all existing contact channels.
+- **Give agents a script and the authority to say no.** Social engineering works by making refusal feel rude. A written procedure that names what can and cannot be done on a call, and offers the safe alternative, removes the pressure.
+
+For organisations that need high assurance, identity proofing services compare a government-issued document with a live selfie. Microsoft Entra offers this for workforce account recovery through Verified ID and partner verification services (Part 12). It is overkill for a photo-sharing site and right for a bank or an administrator account.
+
+## Cooling-off periods and notifications
+
+The most effective recovery control is often **time**. A legitimate user who has lost everything can usually wait a day. An attacker usually cannot: the real owner may notice the notification and stop it.
+
+A cooling-off period works like this:
+
+1. The recovery request passes its checks (for example, password plus an email code).
+2. PhotoDrop **immediately notifies every channel the account has**: the email address, the phone number, push to any registered app, each with a "This wasn't me" link.
+3. The request waits, for example 24 hours. Nothing changes yet. Existing passkeys keep working, so if Asha still has one, nothing is lost.
+4. If anyone selects "This wasn't me", the request is cancelled, and the account is flagged for review.
+5. Only after the delay, and if nobody objected, does recovery complete.
+
+A small C# model of that state machine, with the clock passed in so it can be tested:
+
+```csharp
+public enum RecoveryState { Pending, Cancelled, Completed }
+
+public sealed class RecoveryRequest(string userId, DateTimeOffset requestedAt, TimeSpan coolingOff)
+{
+    public string UserId { get; } = userId;
+    public DateTimeOffset RequestedAt { get; } = requestedAt;
+    public DateTimeOffset EarliestCompletion { get; } = requestedAt + coolingOff;
+    public RecoveryState State { get; private set; } = RecoveryState.Pending;
+
+    // Called from the "This wasn't me" link in the notification sent to every existing channel.
+    public void Cancel() => State = State == RecoveryState.Pending ? RecoveryState.Cancelled : State;
+
+    public bool TryComplete(DateTimeOffset now)
+    {
+        if (State != RecoveryState.Pending || now < EarliestCompletion)
+        {
+            return false;
+        }
+        State = RecoveryState.Completed;
+        return true;
+    }
+}
+```
+
+Driving it:
+
+```csharp
+var start = new DateTimeOffset(2026, 12, 10, 9, 0, 0, TimeSpan.Zero);
+var request = new RecoveryRequest("user-1042", start, TimeSpan.FromHours(24));
+
+Console.WriteLine($"After 1 hour:   {request.TryComplete(start.AddHours(1))} ({request.State})");
+Console.WriteLine($"After 25 hours: {request.TryComplete(start.AddHours(25))} ({request.State})");
+
+var attack = new RecoveryRequest("user-1042", start, TimeSpan.FromHours(24));
+attack.Cancel();
+Console.WriteLine($"Cancelled by the real owner, then 25 hours: {attack.TryComplete(start.AddHours(25))} ({attack.State})");
+```
+
+```text
+After 1 hour:   False (Pending)
+After 25 hours: True (Completed)
+Cancelled by the real owner, then 25 hours: False (Cancelled)
+```
+
+The `RecoveryRequest` uses a C# 12 **primary constructor** (the parameters after the class name), and takes `now` as a parameter rather than reading the clock itself, which is what makes the 25-hour case testable in a fraction of a second. In a real app, the requests live in a database table and a background job completes them.
+
+Choosing the delay is a trade-off between frustration and safety. Useful patterns:
+
+- **Scale it with risk.** A request from a device and region Asha has used before might wait an hour; one from a new country with nothing but an email code might wait three days.
+- **Restrict after recovery.** For a period after recovery completes, block the actions an attacker would take next: changing the email address, exporting everything, removing other contact methods.
+- **Skip it only with strong evidence.** Two independent strong pieces of evidence, such as a saved recovery code plus the password, can justify completing immediately, still with notification.
+
+## Completing recovery cleanly
+
+When recovery completes, the account should end up in a known state, with nothing left over that the attacker (if it was one) or the lost device could still use. With ASP.NET Core Identity:
+
+```csharp
+using Microsoft.AspNetCore.Identity;
+using PhotoDrop.Web.Data;
+
+namespace PhotoDrop.Web;
+
+public interface IAccountNotifier
+{
+    Task SendAsync(ApplicationUser user, string message);
+}
+
+public static class RecoveryCompletion
+{
+    // Runs once a recovery request has passed its checks and its cooling-off period.
+    public static async Task<IdentityResult> ResetSecondFactorsAsync(
+        UserManager<ApplicationUser> userManager, ApplicationUser user, IAccountNotifier notifier)
+    {
+        // 1. Remove every passkey: the lost device's key must stop working.
+        foreach (var passkey in await userManager.GetPasskeysAsync(user))
+        {
+            var removed = await userManager.RemovePasskeyAsync(user, passkey.CredentialId);
+            if (!removed.Succeeded) return removed;
+        }
+
+        // 2. Replace the TOTP secret and turn two-factor off until a new factor is enrolled.
+        await userManager.ResetAuthenticatorKeyAsync(user);
+        await userManager.SetTwoFactorEnabledAsync(user, false);
+
+        // 3. Old recovery codes die with the old factors.
+        await userManager.GenerateNewTwoFactorRecoveryCodesAsync(user, 0);
+
+        // 4. A new security stamp signs out every existing session, including an attacker's.
+        var stamped = await userManager.UpdateSecurityStampAsync(user);
+        if (!stamped.Succeeded) return stamped;
+
+        // 5. Tell the owner on every channel the account has.
+        await notifier.SendAsync(user, "Your PhotoDrop sign-in methods were reset through account recovery.");
+        return IdentityResult.Success;
+    }
+}
+```
+
+This compiles inside the Part 10 `PhotoDrop.Web` project. Each step answers a specific risk:
+
+1. **Removing passkeys** means a stolen phone, or a passkey the attacker registered, no longer signs in. Removing **all** of them is the safe default after a full recovery; a gentler variant removes only those the user marks as lost.
+2. **Resetting the authenticator key** invalidates the old TOTP secret (Part 6). The OWASP MFA Cheat Sheet points out that changing a password does not invalidate an old TOTP seed; only a new seed does.
+3. **Generating zero recovery codes** replaces the old list with an empty one, so old printed codes stop working. New codes are issued when the user enrols a new factor.
+4. **The security stamp** (Part 4) is a random value that Identity embeds in sign-in cookies. Changing it makes every existing cookie fail its next check. In the Blazor template, that check happens on an interval (30 minutes by default for the security stamp validator), not instantly, so for an urgent lock-out shorten the interval or check the stamp on sensitive actions.
+5. **Notification**, as NIST requires.
+
+After this, the user signs in with whatever evidence the recovery accepted, and is sent straight to registering a new passkey and saving new recovery codes. Part 8's rule applies: re-authentication for that registration should be recent.
+
+## A checklist for PhotoDrop's recovery
+
+| Area | Rule |
+| --- | --- |
+| Inventory | Every path into the account is listed and judged; the weakest one is the account's real strength |
+| Prevention | Second passkey encouraged, backup flags watched, recovery codes issued at enrolment |
+| Evidence | Recovery needs two independent pieces of evidence; never security questions; never only recently changed details |
+| Support desk | Verify through channels already bound to the account; issue time-limited passes rather than removing MFA; log and notify |
+| Time | Cooling-off delay scaled by risk; "This wasn't me" cancels |
+| Notification | Every recovery attempt and completion goes to every channel |
+| Completion | Old passkeys, TOTP secret and recovery codes revoked; sessions invalidated; new factor enrolled immediately |
+| Monitoring | Recovery request rates and failures are alerted on |
+
+## Common questions
+
+**Why not just let users reset everything with an email link, like most sites do?**
+Because then the account is exactly as strong as the mailbox. For a low-value account that may be acceptable. For an account protected by passkeys, it throws away most of what the passkeys gained, since phishing or taking over a mailbox is far easier than stealing a passkey.
+
+**Is a cooling-off period not terrible for users who are locked out?**
+It is an inconvenience, and it should be explained clearly (for example: "Access returns at 10:00 tomorrow. Your other contact methods have been notified."). For most services, a day's wait is a fair price for making account takeover through recovery much harder. Strong evidence can shorten the wait.
+
+**Should a successful recovery sign the user straight in?**
+The OWASP guidance for password resets is no: send the user through normal sign-in afterwards. For full MFA recovery, the user signs in with the accepted evidence and is required to enrol a new factor before doing anything else.
+
+**What should happen to existing sessions after recovery?**
+End them. An attacker who triggered recovery may also hold a session from earlier. In ASP.NET Core Identity, updating the security stamp does this at the next validation check.
+
+**Are security questions ever acceptable?**
+Not as evidence of identity on their own. Answers like a mother's maiden name or first school are often on social media, easily guessed, or forgotten by the user. If they are used at all, they should be one weak signal among stronger ones.
+
+**How many passkeys should a user have?**
+At least two that do not share a single point of failure: for example, a synced passkey and a security key, or passkeys on two separate devices. Then losing one device never requires recovery.
+
+**What if the user has lost everything and has no recovery codes?**
+That is the support-desk path, with the strictest verification and the longest cooling-off period. For accounts that were identity-proofed, repeating the proofing is an option; for others, the service has to weigh the account's value against the risk of handing it to an impostor.
+
+## Further reading
+
+- [NIST SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b.html): the account recovery section, recovery method classes and the notification requirement
+- [OWASP Forgot Password Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Forgot_Password_Cheat_Sheet.html): reset tokens, what to do after a reset, recovery after compromise, security questions
+- [OWASP Multifactor Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Multifactor_Authentication_Cheat_Sheet.html): recovery codes, resetting MFA, notifications
+- [Enable WebAuthn passkeys in ASP.NET Core: account recovery](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/passkeys/?view=aspnetcore-10.0#account-recovery): recommendations for passkey-only apps
+- [UserManager.UpdateSecurityStampAsync](https://learn.microsoft.com/en-us/dotnet/api/microsoft.aspnetcore.identity.usermanager-1.updatesecuritystampasync): invalidating sessions
+- [Temporary Access Pass in Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity/authentication/howto-authentication-temporary-access-pass): a time-limited pass for onboarding and recovery
+- [Microsoft Entra authentication overview: high-assurance account recovery](https://learn.microsoft.com/en-us/entra/identity/authentication/overview-authentication#high-assurance-account-recovery): identity verification for workforce recovery

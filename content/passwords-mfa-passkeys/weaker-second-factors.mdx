@@ -1,0 +1,403 @@
+---
+title: "Weaker second factors: SMS, email, push and recovery codes"
+date: 2026-12-10
+status: written
+minutes: 19
+order: 7
+lead: "Not every second factor is equally strong. This part takes apart the ones you meet most often, text messages, voice calls, email codes and push approvals, shows exactly how each one fails, builds a properly limited one-time code in C#, and then fixes the most neglected piece of any MFA setup: recovery codes that are random enough, stored as hashes and usable only once."
+---
+
+Part 5 defined a second factor and Part 6 built the most common one, a time-based code from an authenticator app, by hand. TOTP is a big step up from a password alone, but it is only one of several "something you have" options that real sign-in pages offer. The others are everywhere: a code in a text message, a code in an email, a phone call that reads digits aloud, a notification on a phone that asks "Approve?".
+
+All of them are better than a password alone. None of them is equally good. This part looks at each one the way an attacker would, then looks at the backup that every MFA system needs and most get wrong: **recovery codes**.
+
+The running example is still PhotoDrop's sign-in server at `https://login.photodrop.example`, and its member Asha Rahman (`user-1042`), who has a password and now needs a second factor.
+
+## What a second factor has to prove
+
+A second factor is supposed to prove that the person signing in **holds something** that only the real account owner holds: a phone, an app with a secret inside it, a hardware key. Part 5 called that the possession factor.
+
+So the honest question for each method is: **what does an attacker actually need to hold to pass it?** If the answer is "Asha's physical phone", the factor is doing its job. If the answer is "a phone number that a shop assistant can move to another SIM card", or "the password to an email account that has no MFA of its own", the factor is weaker than it looks.
+
+A second question, which Part 8 develops fully: **can the code or approval be passed along by someone else?** A code that Asha reads and types can be typed into the wrong website too.
+
+## Text message codes
+
+The flow is simple:
+
+1. Asha enters her password correctly.
+2. The sign-in server generates a random six-digit code, keeps a record of it, and asks an SMS provider to send it to the phone number on her account.
+3. The code arrives as a text message. Asha types it into the sign-in page.
+4. The server compares, and if it matches and has not expired, she is in.
+
+It is popular because every phone can receive texts, nobody has to install anything, and the user already understands it. Those are real advantages. The weaknesses come from the fact that the factor is not really the phone: it is the **phone number**, and the number is controlled by a mobile network, not by Asha.
+
+| Weakness | What happens |
+| --- | --- |
+| SIM swap | An attacker convinces the mobile operator (in a shop or over the phone, with a few personal details) to move Asha's number to a new SIM card. From then on, her texts arrive on the attacker's phone. |
+| Number porting | The same idea, through a request to move the number to a different operator. |
+| Network interception | The protocols that route texts between operators (the SS7 family) were designed for a closed club of trusted carriers. Attackers with access to that network, or a fake base station nearby, can redirect or read messages. This is rarer and needs more resources, but it is documented. |
+| Malware and previews | Apps with permission to read messages can forward codes. Lock screens often show the code in the notification preview, so anyone holding the locked phone can read it. |
+| Same device | When Asha signs in on her phone, the "second" factor arrives on the same device as the first. Malware on that one device gets both. |
+| Cost abuse | Every text costs the service money. Attackers trigger thousands of texts to premium-rate numbers they profit from, a fraud known as SMS pumping or toll fraud. |
+
+NIST SP 800-63B-4, the United States guidance on authentication that Part 3 introduced for passwords, calls the public telephone network a **restricted** authenticator. Restricted does not mean forbidden. It means a service that offers it must also offer at least one unrestricted alternative, tell users about the risk, and have a plan to move away from it. NIST also says verifiers should look for signs such as a recent SIM change or number port before sending a code to a phone.
+
+The OWASP Multifactor Authentication Cheat Sheet is blunter. It says not to use SMS for high-value or personal-data applications at all, and where it is the only option, to rate-limit, watch for SIM-swap signals and plan the migration.
+
+<NoteToSelf>
+"SMS is broken, so it is worse than nothing" is a common overreaction. A text code still stops the most common attack, an attacker replaying a password from a breach list, because that attacker has no access to the victim's phone number. SMS is weak against a targeted attacker; it is still useful against bulk ones. The right reading is "acceptable as a fallback, not as the strongest option on offer".
+</NoteToSelf>
+
+## Voice calls
+
+A voice call does the same thing as a text message by reading the code aloud. It exists for landlines and for people who cannot read a small screen. It inherits every weakness of SMS (it rides on the same phone number) and adds one: if the call goes unanswered, it may land in **voicemail**, and voicemail boxes are often protected by a default or trivially guessable PIN. An attacker who can trigger the call and then dial into the voicemail hears the code.
+
+## Email codes
+
+An email code works like an SMS code, delivered to the inbox instead. It needs no phone at all, which makes it attractive for consumer services.
+
+The catch is in what it proves. Receiving an email proves that the reader can open **that mailbox**. So the strength of the "factor" is exactly the strength of the email account's sign-in:
+
+- If the mailbox is protected only by a password, and many people reuse the same password everywhere, then an attacker with a breached password may get the PhotoDrop account **and** the mailbox in one step. The "two factors" were one password, twice.
+- If the mailbox has strong MFA of its own, the email code inherits some of that strength.
+
+NIST SP 800-63B-4 states that email **shall not** be used for out-of-band authentication. It separately allows emailed **confirmation codes** for proving that someone controls an address (for example during sign-up) and for delivering recovery codes, because those are not sign-in factors.
+
+This is worth separating clearly:
+
+| Use of an email code | What it proves | Reasonable? |
+| --- | --- | --- |
+| Confirming an address at sign-up | The person can read this mailbox | Yes; that is exactly the question |
+| The only way to sign in (passwordless email code) | Control of the mailbox | Yes for low-risk consumer sites, as one factor, not two |
+| A second factor after a password | Control of the mailbox, which often shares the password | Weak; counts for little against a password breach |
+| Recovery after losing other factors | Control of the mailbox | Common; Part 11 covers how to make it safer |
+
+Microsoft Entra External ID, which the customer identity topic set up in [Part 7 of that topic](/notes/customer-identity/entra-external-id), offers email one-time passcodes both as a sign-in method and as a second factor, with a rule that someone whose first factor was an email code must use a different second factor, such as SMS. That rule is the same reasoning as the table: the same mailbox twice is not two factors.
+
+## Building a one-time code properly
+
+Whichever channel carries it, a six-digit code that the server generates and sends has the same rules. Six digits is only a million possibilities, so almost all the security comes from **how few guesses an attacker gets** and **how short the window is**. NIST requires that such a secret be accepted only once and be valid for no more than 10 minutes, and that generating a new code does not reset the failed-attempt count.
+
+Here is a small C# class that keeps those rules. It runs as-is in a .NET 10 console app.
+
+```csharp
+using System.Security.Cryptography;
+using System.Text;
+
+// One pending code per user and purpose, for an SMS or email code.
+public sealed class PendingCode
+{
+    public const int MaxAttempts = 5;
+    private static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(5);
+
+    private readonly byte[] _hash;
+    private readonly DateTimeOffset _expiresAt;
+    private int _attempts;
+    private bool _used;
+
+    private PendingCode(byte[] hash, DateTimeOffset expiresAt) => (_hash, _expiresAt) = (hash, expiresAt);
+
+    // Returns the code to send and the record to keep. The record never holds the code itself.
+    public static (string Code, PendingCode Record) Create(string purpose, DateTimeOffset now)
+    {
+        var code = RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6");
+        return (code, new PendingCode(HashFor(purpose, code), now + Lifetime));
+    }
+
+    public bool TryVerify(string purpose, string attempt, DateTimeOffset now)
+    {
+        if (_used || now > _expiresAt || _attempts >= MaxAttempts)
+        {
+            return false;
+        }
+        _attempts++;
+        if (!CryptographicOperations.FixedTimeEquals(_hash, HashFor(purpose, attempt.Trim())))
+        {
+            return false;
+        }
+        _used = true;
+        return true;
+    }
+
+    // The purpose is mixed in, so a code sent for "sign-in" cannot be spent on "change-phone".
+    private static byte[] HashFor(string purpose, string code) =>
+        SHA256.HashData(Encoding.UTF8.GetBytes($"{purpose}:{code}"));
+}
+```
+
+A short driver shows each rule working:
+
+```csharp
+var now = DateTimeOffset.UtcNow;
+var (code, record) = PendingCode.Create("sign-in", now);
+Console.WriteLine($"Sent by SMS: {code}");
+Console.WriteLine($"Wrong purpose:   {record.TryVerify("change-phone", code, now)}");
+Console.WriteLine($"Right code:      {record.TryVerify("sign-in", code, now.AddMinutes(1))}");
+Console.WriteLine($"Same code again: {record.TryVerify("sign-in", code, now.AddMinutes(1))}");
+
+var (code2, record2) = PendingCode.Create("sign-in", now);
+Console.WriteLine($"After 6 minutes: {record2.TryVerify("sign-in", code2, now.AddMinutes(6))}");
+
+var (code3, record3) = PendingCode.Create("sign-in", now);
+for (int i = 0; i < PendingCode.MaxAttempts; i++) record3.TryVerify("sign-in", "000000", now);
+Console.WriteLine($"Right code after 5 wrong guesses: {record3.TryVerify("sign-in", code3, now)}");
+```
+
+```text
+Sent by SMS: 074985
+Wrong purpose:   False
+Right code:      True
+Same code again: False
+After 6 minutes: False
+Right code after 5 wrong guesses: False
+```
+
+The design choices, one by one:
+
+- **`RandomNumberGenerator.GetInt32`**, the cryptographic random source from Cryptography [Part 4](/notes/cryptography/randomness), never `Random`. `ToString("D6")` keeps leading zeros, so `074985` stays six digits.
+- **Five attempts, then the code is dead.** With five guesses out of a million, an attacker's chance is 1 in 200,000 per code. Without the limit, a script tries all million in minutes.
+- **Five minutes of life.** Short enough that a stolen screenshot goes stale quickly, long enough for a slow text message.
+- **Single use.** After success, `_used` blocks a second use.
+- **Bound to a purpose.** A code requested for signing in cannot be replayed to approve a phone-number change.
+- **`FixedTimeEquals`** compares without leaking timing, the same habit as with HMACs in Cryptography [Part 7](/notes/cryptography/hmac).
+
+<Callout label="Watch out">
+Hashing a six-digit code does **not** make a leaked database safe: an attacker can hash all one million codes in a fraction of a second and find the match. The hash here only keeps codes out of logs and casual database reads. The real protection is the attempt limit and the short lifetime. Password-style slow hashing (Part 2) would not help either; the space is simply too small.
+</Callout>
+
+Two more limits belong around this class in a real service, both enforced per account **and** per phone number or email address: a limit on **how many codes can be sent** in an hour (this also stops SMS pumping), and an attempt counter that survives requesting a new code. The ASP.NET Core rate limiter from Part 4 handles the first.
+
+## Push approvals
+
+A push approval is the "Approve sign-in?" notification that appears on a phone. Behind it:
+
+1. When Asha set up the authenticator app, it generated a **key pair** on the phone (Cryptography [Part 9](/notes/cryptography/key-pairs)) and registered the public key with the sign-in server, along with a push channel address for that phone.
+2. When she signs in, the server sends a notification through the phone platform's push service.
+3. She taps **Approve**. The app signs a response with its private key; the server verifies it with the stored public key.
+
+Cryptographically, this is much stronger than SMS: the factor really is the phone (the private key never leaves it), nothing travels through the mobile phone network, and there is no code to read from a lock screen. The weakness is human.
+
+### MFA fatigue
+
+If the approval is a single **Approve** button, the person approving has no way to tell **which** sign-in they are approving. An attacker who already has Asha's password (from a breach, say) can start sign-ins over and over. Asha's phone buzzes with request after request, sometimes late at night. Eventually some people tap **Approve** just to make it stop, or because they assume it is a glitch, or because a "help desk" caller tells them to. This is **MFA fatigue**, also called push bombing.
+
+NIST SP 800-63B-4 now says that approve-or-deny flows that transfer no secret are no longer acceptable for this reason, and that services sending push notifications should limit how many are sent since the last successful sign-in.
+
+### Number matching
+
+The fix is to make the approval prove that the person is **looking at the sign-in screen**:
+
+1. The sign-in page shows a number, say `47`.
+2. The phone notification does not have an Approve button; it has a box: "Enter the number shown to sign in".
+3. Asha types `47`. The app sends it, signed, to the server, which checks it matches the number it displayed.
+
+Someone being bombed from an attacker's machine never sees the attacker's screen, so they do not know the number. Blind approval stops working. Most implementations also show **context** in the notification: the name of the app being signed in to and an approximate location, so that "Sign in to PhotoDrop from another country" looks as suspicious as it is.
+
+<Diagram title="Push with number matching">
+  <DiagramRow>
+    <DiagramNode title="Sign-in page" sub="browser" items="password accepted, shows the number 47" />
+    <DiagramArrow label="push via platform service" />
+    <DiagramNode title="Authenticator app" sub="phone" items="asks for the number, shows app name and location" />
+    <DiagramArrow label="signed response: 47" />
+    <DiagramNode title="Sign-in server" sub="login.photodrop.example" items="checks signature and number" />
+  </DiagramRow>
+</Diagram>
+
+Microsoft Entra turned number matching on for every Microsoft Authenticator push notification, and users cannot opt out (Part 12 covers Entra's settings).
+
+<Callout label="Why it matters">
+Number matching defeats blind approval. It does **not** defeat a fake sign-in page that relays everything in real time. If Asha is on a convincing copy of the PhotoDrop sign-in page, that page can show her the real number it received from the real server, and she will type it in good faith. Part 8 explains this relay attack and the only kind of factor that stops it.
+</Callout>
+
+## Comparing the second factors
+
+| Method | What an attacker needs | Can a fake site relay it? | Main extra risk | Notes |
+| --- | --- | --- | --- | --- |
+| SMS code | The phone number (SIM swap, porting, interception) or a look at the phone | Yes | Cost abuse, lock-screen previews | NIST "restricted" |
+| Voice code | The phone number, or the voicemail | Yes | Voicemail PINs | Same channel as SMS |
+| Email code | The mailbox password | Yes | Often shares the account password | NIST: not for out-of-band authentication |
+| TOTP app (Part 6) | The shared secret, or a look at the app | Yes | Secret stored on the server too | No network needed |
+| Push, approve only | The password plus a tired user | Yes | MFA fatigue | No longer acceptable per NIST |
+| Push with number matching | The password plus a user on a fake page | Yes | Real-time relay | Strong against bulk attacks |
+| Passkey (Part 9) | The device and its unlock | No | Recovery (Part 11) | Phishing-resistant |
+
+Every row except the last says "Yes" in the relay column. That single column is the reason Part 8 exists.
+
+## Recovery codes
+
+Every second factor can be lost. Phones break, get stolen or get replaced; authenticator apps get deleted. If the second factor is required and the user has no other way in, the account is locked forever, or the support desk has to bypass MFA on the strength of a phone call, which is exactly what attackers hope for (Part 11).
+
+**Recovery codes** (also called backup codes) are the standard answer: a short list of single-use codes, shown once when MFA is set up, that the user prints or stores in a password manager. Each code can stand in for the second factor exactly once.
+
+NIST SP 800-63B-4 calls these **saved recovery codes** and sets three requirements: each must contain **at least 64 bits** of randomness, the service must store them **hashed**, and each must stop working **after it is used**.
+
+### What ASP.NET Core Identity gives you
+
+ASP.NET Core Identity has recovery codes built in. The `UserManager<TUser>` methods are:
+
+| Method | What it does |
+| --- | --- |
+| `GenerateNewTwoFactorRecoveryCodesAsync(user, 10)` | Creates new codes, replacing any old ones, and returns them for display |
+| `RedeemTwoFactorRecoveryCodeAsync(user, code)` | Checks a code and removes it if it matches |
+| `CountRecoveryCodesAsync(user)` | How many unused codes remain |
+
+and `SignInManager<TUser>.TwoFactorRecoveryCodeSignInAsync(code)` completes a sign-in with one. The project templates wire these into the "two-factor authentication" pages.
+
+Reading the source on GitHub (the `UserManager.cs` and `UserStoreBase.cs` files in the `dotnet/aspnetcore` repository, `release/10.0` branch) shows two things worth knowing:
+
+- Each code is **10 characters** from a 26-character alphabet chosen to avoid look-alike characters (`23456789BCDFGHJKMNPQRTVWXY`), formatted as `XXXXX-XXXXX`. That is about 47 bits of randomness, which you can check in PowerShell:
+
+```powershell
+[Math]::Round(10 * [Math]::Log(26, 2), 1)   # 47
+```
+
+- The default Entity Framework store keeps the codes in the `AspNetUserTokens` table, under login provider `[AspNetUserStore]` and name `RecoveryCodes`, as **one string with the codes joined by semicolons**. They are not hashed. Anyone who can read that table can read every user's unused recovery codes.
+
+47 bits of randomness is plenty against online guessing when combined with lockout. The plain-text storage is the bigger concern: database backups, read replicas and support tools all become places where a second factor can be read. NIST's 64-bit and hashed-at-rest requirements exist for that reason.
+
+<NoteToSelf>
+"The codes are in the app's own database, so they are safe" mixes up two threats. MFA exists so that a stolen **password** is not enough. A leaked **database** is a different threat, and a good design survives it too: Part 2 hashes passwords for exactly this reason. Recovery codes stand in for a factor, so they deserve the same treatment.
+</NoteToSelf>
+
+### A recovery code store that follows NIST
+
+The following builds codes of 16 characters from a 32-character alphabet (Crockford's Base32, which leaves out `I`, `L`, `O` and `U` to avoid confusion), so each code carries exactly 80 bits:
+
+```csharp
+using System.Security.Cryptography;
+using System.Text;
+
+public static class RecoveryCodes
+{
+    // Crockford-style Base32 alphabet: no I, L, O or U, so codes are easy to read aloud.
+    private const string Alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+    // 16 characters x 5 bits = 80 bits of randomness per code.
+    public static string NewCode()
+    {
+        Span<char> chars = stackalloc char[16];
+        for (int i = 0; i < chars.Length; i++)
+        {
+            chars[i] = Alphabet[RandomNumberGenerator.GetInt32(Alphabet.Length)];
+        }
+        return $"{chars[..4]}-{chars[4..8]}-{chars[8..12]}-{chars[12..]}";
+    }
+
+    // Uppercase and drop separators, so "abcd efgh..." and "ABCD-EFGH-..." match.
+    public static string Normalize(string input) =>
+        new(input.ToUpperInvariant().Where(c => Alphabet.Contains(c)).ToArray());
+
+    // A fast hash is enough here: the code is 80 random bits, not a human-chosen password.
+    public static byte[] Hash(string code) =>
+        SHA256.HashData(Encoding.ASCII.GetBytes(Normalize(code)));
+}
+
+public sealed class RecoveryCodeStore
+{
+    private readonly List<byte[]> _hashes = [];
+
+    // Returns the plain codes exactly once, for the user to save. Only hashes are kept.
+    public IReadOnlyList<string> Regenerate(int count = 10)
+    {
+        _hashes.Clear();
+        var codes = Enumerable.Range(0, count).Select(_ => RecoveryCodes.NewCode()).ToList();
+        _hashes.AddRange(codes.Select(RecoveryCodes.Hash));
+        return codes;
+    }
+
+    public int Remaining => _hashes.Count;
+
+    // Single use: a matching hash is removed, so the same code cannot work twice.
+    public bool TryRedeem(string attempt)
+    {
+        var attemptHash = RecoveryCodes.Hash(attempt);
+        for (int i = 0; i < _hashes.Count; i++)
+        {
+            if (CryptographicOperations.FixedTimeEquals(_hashes[i], attemptHash))
+            {
+                _hashes.RemoveAt(i);
+                return true;
+            }
+        }
+        return false;
+    }
+}
+```
+
+Running it:
+
+```csharp
+var store = new RecoveryCodeStore();
+var codes = store.Regenerate();
+Console.WriteLine("Show these once to Asha:");
+foreach (var code in codes) Console.WriteLine($"  {code}");
+
+var typed = codes[3].ToLowerInvariant().Replace("-", " ");
+Console.WriteLine($"Redeem '{typed}': {store.TryRedeem(typed)}  (left: {store.Remaining})");
+Console.WriteLine($"Redeem it again: {store.TryRedeem(typed)}");
+Console.WriteLine($"Redeem a guess: {store.TryRedeem("AAAA-BBBB-CCCC-DDDD")}");
+```
+
+```text
+Show these once to Asha:
+  K0J2-1EVF-92MR-34VE
+  TQWY-0EP5-4ESH-841Z
+  45V8-4EXN-0GH6-AGRX
+  M3TM-34CW-W2DK-6HEX
+  ...
+Redeem 'm3tm 34cw w2dk 6hex': True  (left: 9)
+Redeem it again: False
+Redeem a guess: False
+```
+
+Why SHA-256 and not the slow password hash from Part 2? Slow hashing exists because human-chosen passwords are guessable: an attacker with the hash tries likely passwords. An 80-bit random code has 2 to the power 80 possibilities and no "likely" ones, so even a fast hash cannot be reversed by guessing. This is the same reasoning used for hashing high-entropy API keys and password-reset tokens.
+
+In a real app, the hashes live in a table keyed by user, and the list is persisted after each redemption. In ASP.NET Core Identity you can plug this in by implementing `IUserTwoFactorRecoveryCodeStore<TUser>` (its methods are `ReplaceCodesAsync`, `RedeemCodeAsync` and `CountCodesAsync`) in your user store, hashing in `ReplaceCodesAsync` and comparing hashes in `RedeemCodeAsync`; `UserManager` keeps calling the same methods.
+
+### The rules around recovery codes
+
+The code is only half of it. The behaviour around it matters as much:
+
+- **Show them once.** Display the codes immediately after generation with a "download" or "copy" option, and never again. If the user loses them, they generate a new set, which invalidates the old one.
+- **Require a fresh sign-in to generate new ones.** Regenerating codes is a sensitive action: someone sitting at an unlocked, signed-in browser should not be able to mint themselves a permanent way back in. Ask for the password and the second factor again.
+- **Notify on use.** Every time a recovery code is used, send a notification to the user's email and any other channel: "A recovery code was used to sign in to PhotoDrop". If it was not them, they find out immediately. NIST requires a notification after account recovery for this reason.
+- **Show the count.** After use, tell the user how many remain, and prompt them to set up a new second factor and new codes when few are left.
+- **Treat them as a separate method, not a password.** Rate limit attempts exactly as for one-time codes.
+
+Part 11 builds on this with the rest of account recovery, where recovery codes are one tool among several.
+
+## Common questions
+
+**Is SMS-based MFA better than no MFA?**
+Yes. It defeats attackers who only have a password from a breach list, which is the most common attack by far. It is weak against targeted attacks such as SIM swaps and fake sign-in pages, so it should be a fallback with a stronger option offered alongside it, not the strongest method a service supports.
+
+**Why do some services still offer SMS if it is so weak?**
+Reach. Every phone receives texts, nobody needs to install anything, and many users will not set up an app. Services offer SMS so that people use MFA at all, then encourage stronger methods. NIST's "restricted" status describes exactly this: allowed, with an alternative and a migration plan.
+
+**Is a code sent to an email address really a second factor?**
+Only as strong as the email account. If the mailbox is protected by the same password as the account, the email code adds almost nothing against a password leak. NIST does not allow email for out-of-band authentication, while still allowing it to confirm addresses and deliver recovery codes.
+
+**What exactly does number matching protect against?**
+Blind approvals: someone tapping Approve on a request they did not start, because of repeated prompts or a persuasive caller. Because the number is only visible on the sign-in screen, approving requires looking at the screen that started the sign-in. It does not protect against a fake page that shows the real number.
+
+**How many attempts should a six-digit code allow?**
+A small number, such as three to five, before the code is discarded, plus limits on how many codes can be requested per hour. Combined with a lifetime of a few minutes, that keeps an attacker's chance of guessing tiny.
+
+**Should recovery codes be hashed even though they are random?**
+Yes. Randomness protects against guessing; hashing protects against anyone who can read the database, backups or logs. With 80-bit codes, a fast hash such as SHA-256 is enough, because there is nothing guessable to brute-force.
+
+**Do recovery codes defeat the purpose of MFA?**
+No, as long as each code is long, random, single-use, stored hashed and generated only after a fresh sign-in. Physically, they are another "something you have": a piece of paper or a password manager entry. Without them, users who lose a phone are pushed toward support-desk resets, which are easier to abuse.
+
+**Are ASP.NET Core Identity's built-in recovery codes good enough?**
+Yes, they work, and 47 bits is enough against online guessing with lockout. Be aware that the default store keeps them as plain text in `AspNetUserTokens`. If your threat model includes database leaks, implement `IUserTwoFactorRecoveryCodeStore<TUser>` to store hashes instead.
+
+## Further reading
+
+- [NIST SP 800-63B-4: Authentication and Authenticator Management](https://pages.nist.gov/800-63-4/sp800-63b.html): restricted authenticators, out-of-band rules, push fatigue, saved recovery codes
+- [OWASP Multifactor Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Multifactor_Authentication_Cheat_Sheet.html): pros and cons of each factor, MFA fatigue, recovery
+- [How number matching works in MFA push notifications for Authenticator](https://learn.microsoft.com/en-us/entra/identity/authentication/how-to-mfa-number-match): Microsoft Entra's number matching
+- [Phone authentication methods in Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity/authentication/concept-authentication-phone-options): SMS and voice in a real identity platform
+- [UserManager.GenerateNewTwoFactorRecoveryCodesAsync](https://learn.microsoft.com/en-us/dotnet/api/microsoft.aspnetcore.identity.usermanager-1.generatenewtwofactorrecoverycodesasync): the Identity recovery code API
+- [UserStoreBase.cs on GitHub](https://github.com/dotnet/aspnetcore/blob/release/10.0/src/Identity/Extensions.Stores/src/UserStoreBase.cs): where the default store keeps recovery codes

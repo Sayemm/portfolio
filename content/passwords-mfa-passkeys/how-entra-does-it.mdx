@@ -1,0 +1,301 @@
+---
+title: "How Microsoft Entra does it"
+date: 2026-12-10
+status: written
+minutes: 17
+order: 12
+lead: "Microsoft Entra ID is a sign-in server that has already built everything in this topic: MFA, number matching, passkeys, attestation, recovery passes and rules that demand phishing-resistant sign-in. This part maps each idea from Parts 1 to 11 onto the Entra feature that implements it, in a workforce tenant (security defaults, the authentication methods policy, Microsoft Authenticator, passkey profiles, authentication strengths) and in an external tenant for customers, then reads the policy and a user's methods with Microsoft Graph PowerShell."
+---
+
+Parts 1 to 11 built the ideas from the ground up: what attacks sign-in, how passwords are stored and checked, what MFA means, how TOTP, SMS and push work, why only origin-bound methods resist relaying, how passkeys work and how ASP.NET Core Identity implements them, and how recovery can undo it all. A real identity platform has to make every one of those decisions. Looking at how Microsoft Entra makes them is a good way to check your understanding, and it is what you will configure when PhotoDrop's sign-in moves to Entra.
+
+Entra has two kinds of tenant, which Azure Identity [Part 2](/notes/azure-identity/tenants) introduced:
+
+- A **workforce tenant**, for an organisation's own employees and administrators. Most of this part is about workforce tenants, where the full set of methods and policies exists.
+- An **external tenant** (Microsoft Entra External ID), for an app's customers, such as PhotoDrop's members. The customer identity topic's [Part 7](/notes/customer-identity/entra-external-id) created one. Its sign-in options are a deliberately smaller set, covered near the end.
+
+## The map
+
+| Idea from this topic | Where it lives in Entra |
+| --- | --- |
+| Attacks on sign-in, password spraying (Part 1) | Smart lockout, banned passwords, risk detection (ID Protection, P2 licence) |
+| A baseline of MFA for everyone (Part 5) | **Security defaults**, or Conditional Access policies |
+| Which methods a user may register and use (Parts 6 and 7) | The **authentication methods policy** |
+| TOTP (Part 6) | Software and hardware OATH tokens, codes in Microsoft Authenticator |
+| SMS, voice, email codes (Part 7) | Phone methods, email OTP (for password reset and guests) |
+| Push with number matching (Part 7) | **Microsoft Authenticator** notifications, number matching always on |
+| Phishing resistance (Part 8) | Passkeys, Windows Hello for Business, certificate-based authentication |
+| Passkeys, attestation, AAGUIDs (Part 9) | The **Passkey (FIDO2)** method and **passkey profiles** |
+| Requiring a strong method, not just offering it (Part 8) | **Authentication strengths** in Conditional Access |
+| Session theft (Part 8) | Sign-in frequency, continuous access evaluation, **token protection** |
+| Recovery and bootstrapping (Part 11) | **Temporary Access Pass**, self-service password reset, identity-verified recovery |
+
+## Security defaults: a free baseline
+
+**Security defaults** are a single switch that turns on a fixed set of protections, at no extra licence cost. Microsoft's documentation describes them as being for organisations that want to raise their security without knowing where to start, and for those on the free tier of Entra ID. They are enabled on new tenants by default, with a 24-hour grace period before enforcement.
+
+What they enforce:
+
+| Protection | Detail |
+| --- | --- |
+| Everyone registers for MFA | Since 29 July 2024 there is no longer a 14-day grace period for registering |
+| Administrators always do MFA | A list of privileged roles, such as Global Administrator and Authentication Administrator, is prompted at every sign-in |
+| Users do MFA when necessary | Microsoft decides when, based on signals such as location, device, role and task |
+| Legacy authentication is blocked | Old protocols such as POP3, IMAP and basic authentication cannot do MFA, so they are refused |
+| Device code flow is blocked | Attackers abuse it in phishing; new tenants block it as part of security defaults from 1 July 2026 |
+| Azure management needs MFA | Every user reaching the Azure portal, admin center, Azure PowerShell or Azure CLI |
+
+The method users register under security defaults is **Microsoft Authenticator with notifications**, with number matching (Part 7). Users can also use verification codes from Authenticator or any TOTP app.
+
+Security defaults are all or nothing: they cannot exclude an emergency account or require a passkey for one app. That flexibility comes from **Conditional Access**, a policy engine that evaluates every sign-in ("if this user, on this app, from this device or location, then require this"). Conditional Access needs at least a Microsoft Entra ID P1 licence, and turning it on means turning security defaults off; Microsoft offers managed Conditional Access policies that reproduce the defaults as a starting point. The toggle is under **Entra ID** > **Overview** > **Properties** > **Manage security defaults**.
+
+## The authentication methods policy
+
+The **authentication methods policy** decides which methods are enabled, for which groups of users, with which settings. It is under **Entra ID** > **Authentication methods** > **Policies**, and an **Authentication Policy Administrator** manages it.
+
+Microsoft's overview lists where each method can be used:
+
+| Method | Primary sign-in | Second factor (MFA) | Password reset |
+| --- | --- | --- | --- |
+| Password | Yes | No | No |
+| Passkey (FIDO2), including synced passkeys | Yes | Yes | No |
+| Passkey in Microsoft Authenticator | Yes | Yes | No |
+| Windows Hello for Business | Yes | Yes (with conditions) | No |
+| Certificate-based authentication | Yes | Yes | No |
+| Microsoft Authenticator passwordless (phone sign-in) | Yes | No | No |
+| Microsoft Authenticator push notifications | No | Yes | Yes |
+| Software OATH tokens (TOTP) | No | Yes | Yes |
+| SMS sign-in | Yes | Yes | Yes |
+| Voice call | No | Yes | Yes |
+| Temporary Access Pass | Yes | Yes | No |
+| Email OTP | No | For guests | Yes |
+
+Two historical notes that explain older tenants and older articles:
+
+- Methods used to be configured in two **legacy policies**, one for MFA and one for self-service password reset. Microsoft announced their deprecation in March 2023, and since 30 September 2025 methods can no longer be managed there. Older tenants went through a migration with three states, **Pre-migration**, **Migration in Progress** and **Migration Complete**; only in the last is the authentication methods policy the single source of truth.
+- Before that change, a method enabled in **any** of the three policies could be used. That is why an old tenant could surprise its administrators with users signing in by voice call although "voice was disabled".
+
+## Microsoft Authenticator
+
+Microsoft Authenticator is one app with several distinct methods inside it, and they are not equally strong:
+
+| Mode | How it works | Phishing-resistant? |
+| --- | --- | --- |
+| OATH verification code | A TOTP code, exactly Part 6 | No |
+| Push notification for MFA | Approve after a password, with **number matching** and optional context | No |
+| Passwordless phone sign-in | No password; the sign-in page shows a number to select in the app | No |
+| **Passkey in Authenticator** | A device-bound FIDO2 passkey (Part 9) | Yes |
+
+Number matching is turned on for every Authenticator push notification; users cannot opt out. The app can also show **additional context** in the notification, such as the name of the app being signed in to and the sign-in location, configured in the Authenticator settings of the methods policy. Both are Part 7's defences against MFA fatigue. Microsoft also stopped sending notifications for sign-ins it considers anomalous: the user must open the app and refresh to see them, which removes the unexpected buzz that fatigue attacks rely on.
+
+**Passkeys in Authenticator** are device-bound: on iOS the key is created in the Secure Enclave, on Android in the Secure Element where available, otherwise the Trusted Execution Environment. They need Android 14 or later, or iOS 17 or later. Signing in on a computer with a passkey on the phone uses the hybrid transport with its Bluetooth proximity check (Part 9), so Bluetooth must be allowed on both devices. When attestation is enforced, Entra verifies that the genuine Authenticator app created the passkey, using Apple's App Attest service on iOS and Google's Play Integrity or Android key attestation on Android. The app's AAGUIDs, which the documentation publishes, identify it in key restrictions:
+
+| App | AAGUID |
+| --- | --- |
+| Microsoft Authenticator for Android | `de1e552d-db1d-4423-a619-566b625cdc84` |
+| Microsoft Authenticator for iOS | `90a3ccdf-635c-4729-a248-9b709135078f` |
+
+## Passkeys (FIDO2) and passkey profiles
+
+The **Passkey (FIDO2)** method covers security keys, passkeys in Authenticator and synced passkeys from providers such as Apple Passwords or Google Password Manager. Microsoft states that passkeys are available in **all** Entra ID editions, including the free one, with no extra licence.
+
+Configuration happens through **passkey profiles**: named sets of rules applied to groups. Opting in moves the existing settings into a **Default passkey profile**; the documentation says up to three profiles, including the default, are supported, and that opting in cannot be undone. Each profile sets:
+
+| Setting | Choices | Part 9 concept |
+| --- | --- | --- |
+| **Passkey types** | Device-bound, Synced, or both | The BE flag: synced or not |
+| **Enforce attestation** | Yes or No | Attestation; Yes effectively excludes synced passkeys, which are not attested |
+| **Key restrictions** (target specific AAGUIDs) | Allow or block a list of AAGUIDs | Authenticator models |
+
+Plus one global setting, **Allow self-service set up**, which lets users register passkeys themselves on their Security info page.
+
+Details worth knowing, all from Microsoft's passkey documentation:
+
+- Users must have completed **MFA within the past five minutes** before registering a passkey. This is Part 11's rule that adding a credential is a sensitive action.
+- With **Enforce attestation** set to No, Entra cannot guarantee anything about a passkey, including whether it is synced or device-bound. The AAGUID is then only what the authenticator claimed, so the documentation calls AAGUID lists a policy guide rather than a strict security control in that case.
+- Turning on attestation later does not block passkeys already registered without it.
+- Removing an AAGUID that was previously allowed stops users from signing in with passkeys of that model.
+- Microsoft's guidance on synced passkeys: treat them as phishing-resistant, but with the same security posture as other unattested authenticators.
+
+A typical arrangement, echoing the documentation's examples: administrators and other high-privilege groups get a profile with device-bound passkeys only and attestation enforced; everyone else gets a profile allowing synced and device-bound passkeys without attestation.
+
+## Authentication strengths: requiring, not just offering
+
+Part 8 warned that offering a phishing-resistant method is not enough if the account also accepts weaker ones. Entra's answer is the **authentication strength**: a Conditional Access control that lists which combinations of methods satisfy a policy. Three are built in:
+
+| Method combination | MFA strength | Passwordless MFA strength | Phishing-resistant MFA strength |
+| --- | --- | --- | --- |
+| FIDO2 security key (passkey) | Yes | Yes | Yes |
+| Windows Hello for Business or platform credential | Yes | Yes | Yes |
+| Certificate-based authentication (multifactor) | Yes | Yes | Yes |
+| Microsoft Authenticator (phone sign-in) | Yes | Yes | No |
+| Temporary Access Pass | Yes | No | No |
+| Password plus something the user has (SMS, voice, push, OATH) | Yes | No | No |
+| SMS sign-in, password alone | No | No | No |
+
+(The authentication strengths page names the passkey row "FIDO2 security key"; the passkey documentation calls the method "Passkey (FIDO2)" and uses the same strengths to enforce passkey sign-in.)
+
+A Conditional Access policy such as "for the Azure portal, require **Phishing-resistant MFA strength**" makes passkeys mandatory exactly where they matter. Custom strengths can go further, for example allowing only passkeys with particular AAGUIDs.
+
+Two limitations from the documentation reinforce earlier parts:
+
+- **Strengths are checked after the first factor.** A user can still type a password first; the policy then demands a phishing-resistant method before continuing. The strength decides what completes the sign-in, not what the user tries first.
+- **Watch for loops.** A policy requiring a passkey for **all** resources also applies to the Authenticator app itself, so a user who has no passkey yet cannot sign in to Authenticator to create one. The documented workarounds include targeting specific apps instead of all, or letting users bootstrap with a Temporary Access Pass.
+
+## Bootstrapping and recovery: the Temporary Access Pass
+
+Part 11 recommended that support desks issue a **time-limited pass** rather than removing MFA. Entra's **Temporary Access Pass** (TAP) is exactly that: a passcode, created by an administrator for a user, that works as a sign-in method for a limited time so the user can register passkeys or other methods.
+
+| Setting | Default | Allowed range |
+| --- | --- | --- |
+| Minimum lifetime | 1 hour | 10 minutes to 30 days |
+| Maximum lifetime | 8 hours | 10 minutes to 30 days |
+| Default lifetime | 1 hour | 10 minutes to 30 days |
+| One-time use | Off | On or off |
+| Length | 8 characters | 8 to 48 characters |
+
+Points that connect to earlier parts:
+
+- **Who can create one** is limited by role: Authentication Administrators for regular users, Privileged Authentication Administrators for administrators too. The value is shown once at creation and cannot be viewed again, the same "show once" rule as recovery codes in Part 7.
+- With a **one-time** TAP, a new method must be registered within 10 minutes of signing in.
+- **Tokens issued during a TAP sign-in** have their lifetime capped at the TAP's expiry, but expiry does not end sessions that already exist; session lifetime comes from Conditional Access. Part 8's point again: sign-in and session are separate controls.
+
+For users who have lost everything, Entra also offers **high-assurance account recovery**: the user proves their identity with a government-issued document and a live selfie through an identity verification partner and Microsoft Entra Verified ID, and is then allowed to set up new credentials, without a help desk agent deciding. This is NIST's "repeated identity proofing" from Part 11, implemented as a product.
+
+## Reading what happened: amr and the sign-in logs
+
+How does an app know how a user signed in? Entra tokens carry an **`amr`** (authentication methods references) claim, an array of strings. The access token claims reference lists the values:
+
+| Value | Meaning |
+| --- | --- |
+| `pwd` | Password |
+| `rsa` | Proof of an RSA key, for example with Microsoft Authenticator |
+| `otp` | One-time passcode by email or text message |
+| `mfa` | Multifactor authentication was used |
+| `ngcmfa` | Equivalent to `mfa`, for provisioning certain advanced credential types |
+| `wia` | Windows Integrated Authentication |
+| `fed` | A federated assertion |
+
+A sign-in with a password and Authenticator, for example, can produce `["mfa", "rsa", "pwd"]`. Decode an ID token from your own app at `https://jwt.ms` to see it, as the Cryptography topic's [Part 15](/notes/cryptography/the-jwt-flow-and-its-limits) did with an Entra token.
+
+<Callout label="Watch out">
+Avoid writing API logic such as "allow if `amr` contains `mfa`". Microsoft's claims reference warns that apps should not depend on particular claims being present, and `amr` describes what happened, not what the resource requires. The supported way to demand a stronger sign-in for a sensitive operation is **Conditional Access authentication context**: the resource asks for a named context, Conditional Access maps it to an authentication strength, and the token's `acrs` claim says which contexts were satisfied.
+</Callout>
+
+For administrators, the **sign-in logs** in the Microsoft Entra admin center show every sign-in with an **Authentication Details** section listing each method used, whether it succeeded, and which Conditional Access policies applied. When a user reports "the passkey prompt never appeared", that is the place to look.
+
+## Hands-on: read the policy with Microsoft Graph PowerShell
+
+Everything in the portal is also available through Microsoft Graph. With the Microsoft Graph PowerShell SDK and an account that has read access to a **test** tenant:
+
+```powershell
+Install-Module Microsoft.Graph -Scope CurrentUser    # once
+Connect-MgGraph -Scopes "Policy.Read.All", "UserAuthenticationMethod.Read.All"
+
+# 1. Which methods are enabled in the authentication methods policy?
+$policy = Get-MgPolicyAuthenticationMethodPolicy
+$policy.AuthenticationMethodConfigurations | Select-Object Id, State
+
+# 2. The passkey configuration, as raw JSON
+Invoke-MgGraphRequest -Method GET `
+    -Uri "https://graph.microsoft.com/v1.0/policies/authenticationMethodsPolicy/authenticationMethodConfigurations/fido2" |
+    ConvertTo-Json -Depth 5
+
+# 3. The built-in authentication strengths and the combinations each allows
+Get-MgPolicyAuthenticationStrengthPolicy -Filter "policyType eq 'builtIn'" |
+    Select-Object DisplayName, @{ n = 'Combinations'; e = { $_.AllowedCombinations -join ' | ' } }
+
+# 4. Which methods has one user registered?
+Get-MgUserAuthenticationMethod -UserId "asha@contoso-test.example" |
+    ForEach-Object { $_.AdditionalProperties['@odata.type'] }
+```
+
+What to look for:
+
+1. Each method (`Fido2`, `MicrosoftAuthenticator`, `Sms`, `TemporaryAccessPass` and so on) with its `State`, `enabled` or `disabled`.
+2. For the passkey method: whether attestation is enforced, the key restrictions and their AAGUID list, and whether self-service setup is allowed. The property names map one to one onto the portal settings above.
+3. The three built-in strengths, with allowed combinations such as `fido2` and `windowsHelloForBusiness` for the phishing-resistant one, and combinations such as `password,microsoftAuthenticatorPush` appearing only under the plain MFA strength.
+4. Each registered method as an OData type, for example `#microsoft.graph.passwordAuthenticationMethod` and `#microsoft.graph.fido2AuthenticationMethod`.
+
+Use a test tenant and a test user; the user principal name above is a placeholder. Reading policies needs only read scopes, and nothing here changes the tenant.
+
+## External tenants: sign-in for PhotoDrop's members
+
+An external tenant offers customers a smaller, consumer-oriented set of methods. From Microsoft's supported-features page for external tenants:
+
+| Method | Sign-in | Sign-up | Password reset | MFA |
+| --- | --- | --- | --- | --- |
+| Email with password | Yes | Yes | Not applicable | Not applicable |
+| Email one-time passcode | Yes | Yes | Yes | Yes |
+| SMS | No | No | Yes | Yes (paid add-on) |
+| TOTP (authenticator app) | No | No | No | Yes |
+| Passkey (FIDO2) | Yes | No | No | Yes |
+| Apple, Facebook, Google, other OpenID Connect providers | Yes | Yes | Not applicable | Not applicable |
+
+MFA is required through a Conditional Access policy in the external tenant. The first factor limits the second: someone who signs in with an email one-time passcode cannot use email again as their second factor (Part 7's "the same mailbox twice is not two factors"), and passkeys are not available to them.
+
+**Passkeys in external tenants** come with a specific set of conditions, all from Microsoft's "Sign in with passkeys" page for External ID and its MFA page:
+
+- They work with **Microsoft-hosted sign-in pages**, both as passwordless sign-in and as a second factor, but not through the native authentication API.
+- Only **email-and-password** and **username-and-password** local accounts can register a passkey; email one-time passcode and social accounts cannot yet.
+- Users must complete MFA (within the last five minutes) before registering one, and the MFA page states that passkey registration requires a **custom URL domain** for the tenant.
+- There is **no built-in registration page**: the app builds its own "manage passkeys" experience using Microsoft's credential management API, with a sample provided.
+- **Microsoft Authenticator is not supported** as a passkey provider for customers; Windows Hello, security keys, Apple, Google and third-party password managers are.
+- **Authentication strengths are not supported** in external tenants, so phishing-resistant sign-in cannot be required by policy; passkeys can be offered and MFA can be required.
+- Related origins, one passkey across several domains, are not supported.
+
+For PhotoDrop, that means the design from this topic maps onto an external tenant as: email and password with MFA (email code, SMS or TOTP) for everyone, passkeys offered to password users from PhotoDrop's own account page, and recovery through the hosted password reset with email or SMS codes. The rules in Parts 7 and 11 about not letting recovery undo the strength of sign-in still apply, and Microsoft's notes about what is in preview or on the roadmap are worth re-reading before launch, because this area is changing quickly.
+
+## What Entra gives you that your own Identity code does not
+
+| You build with ASP.NET Core Identity | Entra provides |
+| --- | --- |
+| Password hashing and rehashing (Part 2) | Done for you; plus banned password lists and smart lockout |
+| Rate limiting and lockout (Parts 3 and 4) | Built in, with risk signals across all Microsoft sign-ins |
+| TOTP, recovery codes (Parts 6 and 7) | OATH tokens, Authenticator, TAP |
+| Passkeys (Part 10) | Passkey profiles, attestation with vendor metadata, AAGUID restrictions |
+| "Require a passkey for this action" (Part 8) | Authentication strengths and authentication context (workforce tenants) |
+| Recovery flows (Part 11) | Self-service password reset, TAP, identity-verified recovery |
+| Session controls | Sign-in frequency, continuous access evaluation, token protection |
+
+The trade-off is the usual one from the customer identity topic's [build or buy](/notes/customer-identity/build-or-buy) discussion: a platform takes these decisions off your hands, and in exchange you accept its feature set, its pricing and its pace of change.
+
+## Common questions
+
+**Do security defaults and Conditional Access work together?**
+No. They are alternatives. Using Conditional Access requires turning security defaults off, and then Microsoft-managed policies or your own must provide the same protections.
+
+**Is a paid licence needed for passkeys in Entra?**
+No. Microsoft states that passkeys (FIDO2) are available in all Entra ID editions, including the free one. Requiring them through authentication strengths uses Conditional Access, which needs at least a P1 licence.
+
+**Is passwordless phone sign-in with Authenticator phishing-resistant?**
+No. It removes the password, but the user still selects a number shown on a sign-in page, which a relaying page can display. That is why the built-in Phishing-resistant MFA strength does not include it, while passkeys in Authenticator are included as passkeys.
+
+**Should synced passkeys be allowed for administrators?**
+Microsoft's own example profiles give administrators device-bound passkeys with attestation enforced, and other users synced or device-bound passkeys. Synced passkeys are phishing-resistant, but their security also depends on the provider account that syncs them, and they cannot be attested.
+
+**Why can a user still type a password when a policy requires phishing-resistant MFA?**
+Conditional Access is evaluated after the first authentication step. The authentication strength then requires a phishing-resistant method before access is granted; the password alone is never enough.
+
+**Can customers in an external tenant use passkeys from Microsoft Authenticator?**
+Not at the time of writing. External ID supports platform authenticators, security keys and password managers for customers, and the documentation lists Authenticator as not supported.
+
+**Should an API check the amr claim?**
+Prefer not to make authorization decisions on it. Use Conditional Access, and authentication context for step-up, so that the policy lives in one place and the token says which requirements were met.
+
+## Further reading
+
+- [Microsoft Entra authentication overview](https://learn.microsoft.com/en-us/entra/identity/authentication/overview-authentication): every method, where it can be used, and the phishing-resistant list
+- [Security defaults in Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/fundamentals/security-defaults): what is enforced and when to use Conditional Access instead
+- [Authentication methods policy](https://learn.microsoft.com/en-us/entra/identity/authentication/concept-authentication-methods-manage): the policy and the legacy migration
+- [How number matching works in Authenticator](https://learn.microsoft.com/en-us/entra/identity/authentication/how-to-mfa-number-match): number matching scenarios
+- [Microsoft Authenticator authentication method](https://learn.microsoft.com/en-us/entra/identity/authentication/concept-authentication-authenticator-app): passkeys, notifications and codes in the app
+- [Enable passkeys (FIDO2) in Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity/authentication/how-to-enable-passkey-fido2): passkey profiles, attestation, key restrictions, synced passkeys
+- [Enable passkeys in Microsoft Authenticator](https://learn.microsoft.com/en-us/entra/identity/authentication/how-to-enable-authenticator-passkey): Authenticator requirements, attestation and AAGUIDs
+- [Conditional Access authentication strengths](https://learn.microsoft.com/en-us/entra/identity/authentication/concept-authentication-strengths): the built-in strengths and their limits
+- [Temporary Access Pass](https://learn.microsoft.com/en-us/entra/identity/authentication/howto-authentication-temporary-access-pass): settings, roles and behaviour
+- [Access token claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference): `amr`, `acrs` and the other claims
+- [Supported features in Microsoft Entra External ID](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-supported-features-customers): methods by tenant type and approach
+- [Sign in with passkeys in Microsoft Entra External ID](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-sign-in-with-passkey): passkeys for customers and their current limits
+- [Multifactor authentication in External ID](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-multifactor-authentication-customers): MFA methods, first-factor restrictions, SMS add-on
+- [Get-MgPolicyAuthenticationMethodPolicy](https://learn.microsoft.com/en-us/powershell/module/microsoft.graph.identity.signins/get-mgpolicyauthenticationmethodpolicy): the Graph PowerShell cmdlet used above

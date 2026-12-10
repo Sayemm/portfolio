@@ -1,0 +1,480 @@
+---
+title: "Sign-in flows done right"
+date: 2026-12-10
+status: written
+minutes: 18
+order: 4
+lead: "A strong password hash does not help if the sign-in page tells attackers which accounts exist, the reset link lives for a week, or a password reset leaves the attacker's session running. This part builds PhotoDrop's sign-in, forgot-password and reset flows in ASP.NET Core Identity, measures a timing leak and closes it, opens Identity's reset tokens and security stamp, and adds the ASP.NET Core rate limiter, testing each step against a running app."
+---
+
+Parts 2 and 3 dealt with the password itself: how it is stored, and which passwords are allowed. But a sign-in system is more than a password check. There is the sign-in form, the "forgot your password?" link, the reset page, the email confirmation, the lockout, and what happens to sessions when any of these change. Most real sign-in vulnerabilities live in these flows, not in the hashing.
+
+This part builds them for PhotoDrop as a small ASP.NET Core minimal API with Identity, called `PhotoDrop.SignIn`, and tests each one with `curl.exe` against the running app.
+
+## The lab app
+
+Create the project and add Identity with an in-memory database (fine for learning; a real app uses SQL Server or similar):
+
+```powershell
+dotnet new web -n PhotoDrop.SignIn
+cd PhotoDrop.SignIn
+dotnet add package Microsoft.AspNetCore.Identity.EntityFrameworkCore --version "10.0.*"
+dotnet add package Microsoft.EntityFrameworkCore.InMemory --version "10.0.*"
+```
+
+The skeleton of `Program.cs`, with the `PasswordOptions` and `LockoutOptions` from Part 3 and the breached-password validator from that part:
+
+```csharp
+using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
+using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.AspNetCore.WebUtilities;
+using Microsoft.EntityFrameworkCore;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddDbContext<PhotoDropDb>(o => o.UseInMemoryDatabase("photodrop"));
+
+builder.Services.AddIdentity<IdentityUser, IdentityRole>(options =>
+    {
+        options.Password.RequiredLength = 15;
+        options.Password.RequireDigit = false;
+        options.Password.RequireLowercase = false;
+        options.Password.RequireUppercase = false;
+        options.Password.RequireNonAlphanumeric = false;
+
+        options.Lockout.MaxFailedAccessAttempts = 10;
+        options.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(15);
+
+        options.User.RequireUniqueEmail = true;
+        options.SignIn.RequireConfirmedEmail = true;
+    })
+    .AddEntityFrameworkStores<PhotoDropDb>()
+    .AddDefaultTokenProviders()
+    .AddPasswordValidator<PwnedPasswordValidator>();
+
+builder.Services.AddAuthorization();
+
+var app = builder.Build();
+app.UseAuthentication();
+app.UseAuthorization();
+
+// endpoints go here
+
+app.Run();
+
+class PhotoDropDb(DbContextOptions<PhotoDropDb> options) : IdentityDbContext<IdentityUser>(options);
+```
+
+`AddIdentity` registers `UserManager`, `SignInManager`, the password hasher from Part 2, and the cookie authentication from [HTTP Part 8](/notes/http/cookies-and-sessions) that keeps a signed-in user signed in. `IdentityDbContext` provides the tables: users, roles, logins, tokens. `AddDefaultTokenProviders` registers the classes that make reset links and confirmation codes, which this part opens shortly. A seeding block at startup creates Asha with email `asha@photodrop.example`, a confirmed email address and the password `lantern mosaic river tulip`.
+
+## User enumeration
+
+**User enumeration** means learning which accounts exist. It sounds harmless, but it is the first step of most attacks from Part 1: a credential stuffer saves effort by only trying emails that exist, a phisher targets confirmed PhotoDrop users, and a sprayer builds a list of valid usernames. A list of who uses a service can also be sensitive on its own (consider a clinic or a dating site).
+
+Sign-in flows leak account existence in three ways.
+
+**Different messages.** "No account with that email" versus "Wrong password" is the obvious one. The fix is one message for every failure: "Email or password is incorrect."
+
+**Different status codes or response shapes.** A `404` for unknown users and a `401` for wrong passwords leaks just as much as different words. Use the same status code and the same body shape.
+
+**Different timing.** This is the subtle one. Look at the natural way to write the endpoint:
+
+```csharp
+var user = await users.FindByEmailAsync(request.Email);
+if (user is null)
+    return Results.Problem("Email or password is incorrect.", statusCode: 400);   // fast
+
+var result = await signIn.CheckPasswordSignInAsync(user, request.Password, lockoutOnFailure: true);   // slow
+```
+
+The messages are identical. But when the user exists, the code runs PBKDF2 with 100,000 or more iterations (Part 2), and when the user does not, it returns immediately. Measured against the lab app with `curl.exe`, which can report how long a request took:
+
+```powershell
+$body = '{"email":"asha@photodrop.example","password":"nope"}'
+curl.exe -s -o NUL -w "%{time_total}`n" -X POST http://localhost:5299/signin-leaky `
+    -H "Content-Type: application/json" -d $body
+```
+
+`-w "%{time_total}"` prints the total time in seconds; `-o NUL` throws the body away. Five rounds, alternating a real account and an unknown one:
+
+```text
+known=0.140353  unknown=0.031800
+known=0.108500  unknown=0.002568
+known=0.095755  unknown=0.002685
+known=0.075446  unknown=0.002735
+known=0.075363  unknown=0.002793
+```
+
+About 75 milliseconds versus about 3. Anyone can tell the difference with a single request, no statistics needed. The slow hash that protects stored passwords has made account existence visible.
+
+### Closing the timing leak
+
+The fix is to do the same expensive work whether or not the user exists. When there is no user, verify the typed password against a **dummy hash**: a real Identity hash of a random password, computed once at startup:
+
+```csharp
+// A real hash of a random password, used when the user does not exist
+string dummyHash = new PasswordHasher<IdentityUser>().HashPassword(
+    new IdentityUser(), Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)));
+
+app.MapPost("/signin", async (SignInRequest request, UserManager<IdentityUser> users,
+    SignInManager<IdentityUser> signIn, IPasswordHasher<IdentityUser> hasher) =>
+{
+    var user = await users.FindByEmailAsync(request.Email);
+    if (user is null)
+    {
+        // Spend the same time as a real check, then fail the same way
+        hasher.VerifyHashedPassword(new IdentityUser(), dummyHash, request.Password);
+        return Results.Problem("Email or password is incorrect.", statusCode: 400);
+    }
+
+    var result = await signIn.PasswordSignInAsync(user, request.Password,
+        isPersistent: false, lockoutOnFailure: true);
+
+    if (result.Succeeded) return Results.Ok(new { message = "Signed in." });
+    if (result.RequiresTwoFactor) return Results.Ok(new { message = "Enter the code from your authenticator app." });
+    return Results.Problem("Email or password is incorrect.", statusCode: 400);
+});
+
+record SignInRequest(string Email, string Password);
+```
+
+The dummy hash must be made by the **same hasher with the same settings**, so that its verification costs exactly as much as a real one. Hashing it at startup means it automatically follows any change to the iteration count. After the change:
+
+```text
+known=0.076772  unknown=0.075313
+known=0.084469  unknown=0.062911
+known=0.062193  unknown=0.064569
+known=0.080358  unknown=0.066052
+```
+
+The two columns now overlap; normal variation between requests is larger than any remaining difference.
+
+Notice the last `return`. `PasswordSignInAsync` returns a `SignInResult` with several possible outcomes: `Succeeded`, `RequiresTwoFactor`, `IsLockedOut`, `IsNotAllowed` (for example, email not confirmed) or plain failure. The endpoint deliberately reports **locked out** and **not allowed** with the same message as a wrong password. "This account is locked" would confirm the account exists. OWASP's Authentication Cheat Sheet recommends exactly this: one generic message for wrong credentials, locked accounts and disabled accounts. The user who really is locked out learns about it through the email that their reset request triggers, or simply by waiting.
+
+`RequiresTwoFactor` is the one result that differs, and that is acceptable: it is only returned after the correct password, so it reveals nothing to someone who does not already know the password. Part 6 handles that second step.
+
+<NoteToSelf>Equal messages are not enough. An endpoint is only free of enumeration when the message, the status code, the response shape and the time taken are all the same for "no such user" and "wrong password".</NoteToSelf>
+
+### Enumeration in the other flows
+
+The same reasoning applies everywhere an email address goes in:
+
+| Flow | Leaky response | Safe response |
+| --- | --- | --- |
+| Sign-in | "No account with that email" | "Email or password is incorrect" |
+| Forgot password | "We could not find that email" | "If that address has an account, a reset link is on its way" |
+| Registration | "That email is already registered" | "Check your email to continue"; the email itself says either "confirm your account" or "someone tried to register with your address; did you mean to reset your password?" |
+| Resend confirmation | "That account is already confirmed" | The same message every time |
+
+Registration is the hardest to make fully silent, because a person registering needs to know if something went wrong. Moving the answer into an email, which only the owner of the address can read, keeps it private.
+
+## Forgot password and reset tokens
+
+The reset flow is a second front door. If it is weaker than the sign-in page, attackers use it instead. A good reset flow has these properties:
+
+- The link contains a **token** that cannot be guessed: made from enough random bits or protected cryptographically ([Cryptography Part 4](/notes/cryptography/randomness) explained why at least 128 bits).
+- The token is **tied to one user and one purpose**: a reset token cannot confirm an email, and Asha's token cannot reset Ben's password.
+- It is **short-lived**: minutes or hours, not days.
+- It is **single use**: once the password has been reset, the link stops working.
+- It is **safe at rest**: if the database leaks, outstanding tokens cannot be read out of it.
+- The response to the request is **the same for every email address**, as above.
+
+### The forgot-password endpoint
+
+```csharp
+app.MapPost("/forgot-password", async (ForgotPasswordRequest request,
+    UserManager<IdentityUser> users, IEmailQueue emails) =>
+{
+    var user = await users.FindByEmailAsync(request.Email);
+    if (user is not null && await users.IsEmailConfirmedAsync(user))
+    {
+        string token = await users.GeneratePasswordResetTokenAsync(user);
+        string code = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(token));
+
+        // The base address comes from configuration, never from the request's Host header
+        string link = $"https://photodrop.example/reset-password?email={Uri.EscapeDataString(user.Email!)}&code={code}";
+        emails.Enqueue(user.Email!, "Reset your PhotoDrop password", link);
+    }
+
+    return Results.Ok(new { message = "If that address has an account, a reset link is on its way." });
+});
+
+record ForgotPasswordRequest(string Email);
+```
+
+(`IEmailQueue` stands for whatever sends email in your app; the lab version just logs the link.) Three details:
+
+- **The token is Base64URL-encoded for the URL.** Identity's token is Base64, which contains `+` and `/`; `WebEncoders.Base64UrlEncode` makes it safe in a query string ([Cryptography Part 2](/notes/cryptography/base64-and-base64url)), and the reset endpoint decodes it again.
+- **The link's address is fixed.** Building it from the incoming request's `Host` header is a known flaw called **host header injection**: an attacker requests a reset for Asha while sending a forged `Host: evil.example`, and the real email, sent by PhotoDrop, contains a link to the attacker's server. When Asha clicks it, her token goes to the attacker. OWASP's Forgot Password Cheat Sheet says to use a fixed or validated base URL.
+- **The email is queued, not sent inline.** Sending email takes time. If the endpoint waited for it only when the account exists, the response time would reveal existence again, just like the sign-in timing leak.
+
+Both requests get the same answer:
+
+```text
+{"message":"If that address has an account, a reset link is on its way."} 200
+{"message":"If that address has an account, a reset link is on its way."} 200
+```
+
+### Inside Identity's reset token
+
+What does `GeneratePasswordResetTokenAsync` actually produce? The decoded link parameter starts like this:
+
+```text
+CfDJ8OCDpI2Zfr9Gnor3KoM9tosFtInCKJzem57PMTadS04PK8TQ9CumyzqEybV4sQKPJZbWZmg/JDqY...
+```
+
+If `CfDJ8` looks familiar, it is: HTTP Part 8 showed an ASP.NET Core cookie starting with the same characters. Both are payloads protected by ASP.NET Core **Data Protection**, the framework's system for encrypting and authenticating small pieces of data with keys that only the server holds ([Cryptography Part 8](/notes/cryptography/symmetric-encryption) explained the encryption underneath). The `CfDJ8` prefix is the Base64 of Data Protection's fixed header bytes.
+
+`AddDefaultTokenProviders` registers several **token providers**, each a class that can generate and validate one kind of token. Identity's `TokenOptions` says which provider each purpose uses:
+
+| Purpose | Provider | What the token is |
+| --- | --- | --- |
+| Password reset | `DataProtectorTokenProvider` ("Default") | A protected blob, as below |
+| Email confirmation | `DataProtectorTokenProvider` ("Default") | The same, with a different purpose |
+| Change email | `DataProtectorTokenProvider` ("Default") | The same, with a different purpose |
+| Two-factor by email or phone | `EmailTokenProvider`, `PhoneNumberTokenProvider` | A short numeric code (Part 7) |
+| Authenticator app | `AuthenticatorTokenProvider` | A TOTP code (Part 6) |
+
+The ASP.NET Core source of `DataProtectorTokenProvider.GenerateAsync` shows what goes inside the protected blob, in order:
+
+1. The **creation time** (UTC).
+2. The **user id**.
+3. The **purpose**, for example `ResetPassword`.
+4. The user's **security stamp** (explained below).
+
+The whole thing is then encrypted and authenticated by Data Protection, and Base64-encoded. Validation reverses it: unprotect (which fails if a single bit was changed), check the creation time plus `TokenLifespan` has not passed, check the user id and purpose match, and check the security stamp still equals the user's current stamp.
+
+That design gives each required property without a database table:
+
+| Property | How Identity gets it |
+| --- | --- |
+| Unguessable | Encrypted and authenticated with server-held keys; a forged token fails to unprotect |
+| Tied to one user and purpose | User id and purpose are inside and checked |
+| Short-lived | Creation time inside, compared with `TokenLifespan` |
+| Single use | Resetting the password changes the security stamp, so the stamp inside the old token no longer matches |
+| Safe at rest | Nothing is stored at all; the token exists only in the email |
+
+The default lifespan is **one day**, which is generous for a reset link. Shorten it:
+
+```csharp
+builder.Services.Configure<DataProtectionTokenProviderOptions>(o =>
+    o.TokenLifespan = TimeSpan.FromMinutes(30));
+```
+
+This setting is shared by every purpose that uses the default provider, including email confirmation, so 30 minutes applies to both. If confirmation links need longer, register a second `DataProtectorTokenProvider` with its own options for that purpose.
+
+One side effect of the stamp design: **any** change to the stamp invalidates every outstanding token. If Asha requests two reset links and uses the second, the first stops working too, which is what you want.
+
+### If you are not using Identity
+
+The same properties can be built with the recipe from Cryptography Part 4: 32 bytes from `RandomNumberGenerator`, Base64URL-encoded, sent in the email; the database stores only the token's SHA-256, the user id, an expiry time and a used flag. On use, hash the incoming token, look it up, check expiry and the flag, then mark it used and delete the user's other outstanding tokens. A fast hash is right here because the token is random, as Cryptography Part 6 explained.
+
+### The reset endpoint
+
+```csharp
+app.MapPost("/reset-password", async (ResetPasswordRequest request, UserManager<IdentityUser> users) =>
+{
+    var user = await users.FindByEmailAsync(request.Email);
+    if (user is null) return Results.Problem("This reset link is invalid or has expired.", statusCode: 400);
+
+    string token = Encoding.UTF8.GetString(WebEncoders.Base64UrlDecode(request.Code));
+    var result = await users.ResetPasswordAsync(user, token, request.NewPassword);
+    if (!result.Succeeded)
+    {
+        string message = result.Errors.Any(e => e.Code == "InvalidToken")
+            ? "This reset link is invalid or has expired."
+            : string.Join(" ", result.Errors.Select(e => e.Description));   // password rules, breach check
+        return Results.Problem(message, statusCode: 400);
+    }
+
+    // Proving control of the email also ends any lockout
+    await users.SetLockoutEndDateAsync(user, null);
+    await users.ResetAccessFailedCountAsync(user);
+    return Results.Ok(new { message = "Password changed. Sign in with the new password." });
+});
+
+record ResetPasswordRequest(string Email, string Code, string NewPassword);
+```
+
+`ResetPasswordAsync` validates the token, runs the new password through every password validator from Part 3 (length, breach check), stores the new hash and changes the security stamp. The endpoint then clears any lockout, following OWASP's advice that a locked-out user must be able to recover through the reset flow.
+
+Using a link twice, against the lab app:
+
+```text
+{"message":"Password changed. Sign in with the new password."} 200
+{"title":"Bad Request","status":400,"detail":"This reset link is invalid or has expired."} 400
+```
+
+A few more rules from the OWASP Forgot Password Cheat Sheet that belong to the page rather than the API:
+
+- **Do not sign the user in automatically** after the reset. Make them sign in with the new password, which also passes through any second factor.
+- **Send a notification** to the account's email saying the password was changed, without including the password. If it was not Asha, she knows at once.
+- The reset page should send **`Referrer-Policy: no-referrer`**. The token is in the page's URL, and without this header, any link or resource on that page could carry the URL to another site in the `Referer` header.
+
+## Email confirmation
+
+`options.SignIn.RequireConfirmedEmail = true` makes `PasswordSignInAsync` refuse to sign in (with `IsNotAllowed`) until the user has proved they own the email address. Confirmation uses the same provider and the same kind of token:
+
+```csharp
+string token = await users.GenerateEmailConfirmationTokenAsync(user);
+// email a link containing the Base64URL-encoded token, then, when it is clicked:
+IdentityResult result = await users.ConfirmEmailAsync(user, decodedToken);
+```
+
+Why it matters for security: without confirmation, anyone can register `ben@photodrop.example` before Ben does, and the forgot-password flow, which sends links only to confirmed addresses in the code above, would be pointless. Confirmed email is what makes the email address a trustworthy recovery channel. Part 11 returns to how far that trust should go.
+
+## Signing out everywhere: the security stamp
+
+Here is the scenario that makes this section necessary. An attacker has Asha's password and is signed in on their own laptop. Asha notices something odd and resets her password. Is the attacker's session over?
+
+With ASP.NET Core's cookie authentication alone, no. HTTP Part 8 explained that the cookie contains the user's identity, encrypted by the server, and stays valid until it expires. Changing the password does not touch a cookie that sits in the attacker's browser.
+
+Identity solves this with the **security stamp**: a random value stored on each user (`IdentityUser.SecurityStamp`, 20 random bytes written as Base32), which Identity regenerates whenever something security-relevant changes:
+
+- the password is set, changed or reset (including the rehash from Part 2),
+- two-factor authentication is turned on or off, or the authenticator key is reset,
+- an external login is added or removed,
+- your code calls `UserManager.UpdateSecurityStampAsync(user)` explicitly.
+
+When Identity signs a user in, it copies the current stamp into the cookie as a claim named `AspNet.Identity.SecurityStamp`. Then, on requests, the **`SecurityStampValidator`** compares the stamp in the cookie with the one in the database. If they differ, the cookie is rejected and the user must sign in again.
+
+Comparing on every request would mean a database read per request, so the validator only checks once per **`ValidationInterval`**, which defaults to **30 minutes**. Between checks, the cookie is trusted as is. For PhotoDrop, a minute is a better balance:
+
+```csharp
+builder.Services.Configure<SecurityStampValidatorOptions>(o =>
+    o.ValidationInterval = TimeSpan.FromMinutes(1));
+```
+
+Watching it work against the lab app: sign in and save the cookie, reset the password using a reset link, then use the old cookie.
+
+```powershell
+curl.exe -s -c jar.txt -X POST http://localhost:5299/signin -H "Content-Type: application/json" `
+    -d '{"email":"asha@photodrop.example","password":"lantern mosaic river tulip"}'
+# ... reset the password through /forgot-password and /reset-password ...
+curl.exe -s -b jar.txt -w " %{http_code}`n" http://localhost:5299/me
+```
+
+`-c jar.txt` saves cookies to a file and `-b jar.txt` sends them back. Immediately after the reset, and again after waiting just over a minute:
+
+```text
+{"name":"asha@photodrop.example"} 200
+302 http://localhost:5299/Account/Login?ReturnUrl=%2Fme
+```
+
+The first request still succeeded: the stamp had not been rechecked yet. The second was rejected and redirected to the sign-in page (the cookie handler's default for a browser request), because the stamp in the old cookie no longer matched. The attacker's session is over within one validation interval.
+
+<Callout label="Watch out">The security stamp protects Identity's own cookies. If your app also issues JWT access tokens after sign-in (the JWT topic covers them), those are not checked against the stamp and stay valid until they expire. Short token lifetimes, or a check of the stamp when tokens are refreshed, close that gap.</Callout>
+
+OWASP also suggests asking the user, after a reset, whether to end all their other sessions. With Identity the reset ends them anyway, which is the safer default. A separate "sign out of all devices" button is just a call to `UpdateSecurityStampAsync`.
+
+## Rate limiting the sign-in endpoints
+
+Part 3's lockout limits guesses **per account**. Part 1 showed the attacks that keep per-account failures low: spraying (one guess per account) and stuffing (one attempt per stolen pair). Those need limits on the **source** of the requests and on the endpoint as a whole. Rate limits also protect the server: each sign-in attempt costs 50 to 100 milliseconds of PBKDF2, so an unlimited endpoint is an easy way to exhaust CPU.
+
+ASP.NET Core has built-in rate limiting middleware (`Microsoft.AspNetCore.RateLimiting`), part of the framework since .NET 7. It offers four algorithms:
+
+| Limiter | How it counts | Good for |
+| --- | --- | --- |
+| Fixed window | N requests per window (say, 10 per minute), counter resets at the window edge | Simple caps like sign-in attempts |
+| Sliding window | Like fixed, but the window is split into segments that expire one by one | Smoother caps without bursts at window edges |
+| Token bucket | A bucket refills at a steady rate; each request takes a token | Allowing short bursts with a steady average |
+| Concurrency | N requests in progress at once | Protecting expensive work |
+
+A **partition** is a separate counter. Partitioning by client IP address gives each address its own limit. For PhotoDrop's sign-in endpoints, a fixed window per address:
+
+```csharp
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy("signin", httpContext =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 10,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0,
+            }));
+});
+
+// after builder.Build():
+app.UseRateLimiter();
+
+app.MapPost("/signin", /* as above */).RequireRateLimiting("signin");
+app.MapPost("/forgot-password", /* as above */).RequireRateLimiting("signin");
+app.MapPost("/reset-password", /* as above */).RequireRateLimiting("signin");
+```
+
+`RejectionStatusCode` is set because the default is `503 Service Unavailable`, which suggests the server is broken; `429 Too Many Requests` tells the client exactly what happened. `QueueLimit = 0` rejects extra requests immediately instead of holding them. Eight quick sign-in attempts from one address, after a few earlier requests in the same minute:
+
+```text
+400 429 429 429 429 429 429 429
+```
+
+The first is an ordinary failed sign-in; the rest are refused before any password hashing happens.
+
+Some practical points:
+
+- **Behind a proxy, every request seems to come from the proxy.** In Azure App Service, behind Azure Front Door or any load balancer, `RemoteIpAddress` is the proxy's address unless the app processes the `X-Forwarded-For` header with the Forwarded Headers middleware, configured to trust only your own proxies. Otherwise every user shares one partition, and ten requests a minute lock out the whole site.
+- **IP limits alone do not stop distributed stuffing.** Part 1's stuffing burst came from six addresses. Add a global limit on the endpoint (a concurrency or token bucket limiter with a fixed partition key) to cap the total rate, and watch the share of failed sign-ins: a sudden jump is the signal.
+- **Limit by account where it matters.** For forgot-password, also limit how many reset emails one account can receive per hour, inside the endpoint. OWASP points out that without it, an attacker can flood a person's inbox (or phone, for SMS) with thousands of reset messages.
+- **Rate limiting is per server instance.** The middleware keeps counters in memory. With several instances, each has its own counters; for strict global limits, use a shared store (a distributed cache) or a gateway in front of the app such as Azure API Management.
+
+## The flows together
+
+<Diagram title="PhotoDrop sign-in, with each defence in place">
+  <DiagramRow>
+    <DiagramNode title="Rate limiter" sub="per address, per endpoint" items="429 before any hashing" />
+    <DiagramArrow label="then" />
+    <DiagramNode title="Sign-in" sub="same message, same time" items="dummy hash, lockoutOnFailure" />
+    <DiagramArrow label="or" />
+    <DiagramNode title="Reset" sub="30-minute token" items="stamp changes, sessions end" />
+  </DiagramRow>
+</Diagram>
+
+| Flow | Defence | Attack from Part 1 it stops |
+| --- | --- | --- |
+| Sign-in messages, status, timing | Generic response, dummy hash | Enumeration before stuffing and spraying |
+| Sign-in attempts | `lockoutOnFailure: true`, rate limiter | Brute force, spraying, CPU exhaustion |
+| Forgot password | Same response for all, fixed link host, queued email | Enumeration, host header injection, inbox flooding |
+| Reset token | Protected, purpose-bound, 30 minutes, stamp-bound | Guessing and reusing reset links |
+| After reset | Security stamp, short validation interval | An attacker's session surviving the reset |
+| Registration | Confirmed email required | Squatting on someone else's address |
+
+## Common questions
+
+**Is user enumeration really worth this effort?**
+For most consumer apps, yes: it is cheap to fix in sign-in and reset, and it removes the first step of stuffing and targeted phishing. Some services decide registration must say "this email is taken" for usability, and accept the leak there. Make that a decision, not an accident.
+
+**Why compute the dummy hash at startup instead of hard-coding one?**
+So it always uses the current settings. If the iteration count is raised and the dummy hash is not, unknown users become fast again and the leak returns.
+
+**Are Identity's reset tokens stored anywhere?**
+No. The token is the user id, purpose, time and security stamp, encrypted and authenticated by Data Protection. The server checks it by decrypting it. That is why it needs no table, and why it stops working when the stamp changes.
+
+**Does requesting a second reset link break the first one?**
+It does not, by default: generating a token does not change the stamp. The first link stops working when the second is *used*, because using it resets the password and changes the stamp.
+
+**What if the app runs on several servers?**
+The Data Protection keys must be shared across them (HTTP Part 8 mentioned this for cookies), or a token made on one server cannot be read on another. In Azure, keys are commonly kept in Blob Storage and protected with Key Vault.
+
+**Should the sign-in page use a CAPTCHA?**
+It can be one layer. OWASP treats it as defence in depth, best shown only after a few failures, because it inconveniences real users and can be solved by paid services. Rate limits and breached-password checks do more of the work.
+
+**Does `UpdateSecurityStampAsync` sign the user out immediately?**
+Within one `ValidationInterval`. The current request is unaffected; each other session is rejected at its next stamp check. A shorter interval means faster sign-out and more database reads.
+
+## Further reading
+
+- [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html): generic messages, timing, lockout and re-authentication
+- [OWASP Forgot Password Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Forgot_Password_Cheat_Sheet.html): token properties, host header injection, referrer policy, notifications
+- [Account confirmation and password recovery in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/accconfirm): Identity's confirmation and reset flows
+- [DataProtectionTokenProviderOptions.TokenLifespan](https://learn.microsoft.com/en-us/dotnet/api/microsoft.aspnetcore.identity.dataprotectiontokenprovideroptions.tokenlifespan): the reset token lifetime and its one-day default
+- [SecurityStampValidatorOptions.ValidationInterval](https://learn.microsoft.com/en-us/dotnet/api/microsoft.aspnetcore.identity.securitystampvalidatoroptions.validationinterval): how often cookies are checked against the stamp
+- [Rate limiting middleware in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/performance/rate-limit): the limiters, partitions and options used above
+- [OWASP Session Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html): session lifetimes and invalidation

@@ -1,0 +1,284 @@
+---
+title: "How sign-in gets attacked"
+date: 2026-12-10
+status: written
+minutes: 15
+order: 1
+lead: "Before building any defence, it helps to know what it defends against. This part walks through the attacks that real sign-in pages face, from guessing and credential stuffing to fake sign-in pages, malware and stolen session cookies, explains each one as an idea rather than a recipe, and ends with a table that pairs every attack with its defence and the part of this topic that builds it."
+---
+
+A sign-in page looks like a simple thing: two boxes and a button. To an attacker it is the front door to every account behind it, and they have many ways to try the handle. Some guess. Some reuse passwords leaked from other sites. Some build a copy of the page and wait for people to type into it. Some do not touch the sign-in page at all and steal what the browser holds *after* a successful sign-in.
+
+This part is a map. It names each attack, explains how it works in ideas (never as instructions), and says which defence stops it and where this topic builds that defence. The rest of the topic is easier to follow once the attacks have names, because every design decision in Parts 2 to 12 exists to stop one of them.
+
+## What the attacker is after
+
+It is tempting to think the attacker wants the password. Usually they want something more specific: **a working session**, meaning a signed-in browser (or a token) that the server will accept as the account owner. The password is just the most common way to get one.
+
+[HTTP Part 8](/notes/http/cookies-and-sessions) showed what happens after a successful sign-in: the server sets a **session cookie**, and every later request carries it. From then on, the server does not ask for the password again. It trusts the cookie. So there are three places an attacker can strike:
+
+<Diagram title="Three places to attack a sign-in">
+  <DiagramRow>
+    <DiagramNode title="The secret" sub="before sign-in" items="guess it, reuse a leaked one, trick the person into typing it" />
+    <DiagramArrow label="then" />
+    <DiagramNode title="The ceremony" sub="during sign-in" items="relay the second factor, wear the person down, take over the phone number" />
+    <DiagramArrow label="then" />
+    <DiagramNode title="The session" sub="after sign-in" items="steal the cookie or token" />
+  </DiagramRow>
+</Diagram>
+
+Each defence in this topic covers one or two of those places, never all three. That is why real systems layer them.
+
+Two more terms before the attacks themselves.
+
+- **Online attack**: the attacker tries passwords against the real sign-in page, one request at a time. The server sees every attempt and can slow them down or stop them.
+- **Offline attack**: the attacker has a copy of the stored password hashes (from a database leak) and guesses against that copy on their own hardware. Nobody is watching, and there is no limit except the cost of computing each guess. [Cryptography Part 6](/notes/cryptography/hashing-passwords) covered this case in detail.
+
+Most of the attacks below are online. The defences for the two kinds are completely different: online attacks are stopped by limits and monitoring, offline attacks by slow hashing.
+
+## Attacks on the secret
+
+### Brute force: many guesses at one account
+
+**Brute force** in the strict sense means trying every possible password. Against a sign-in page that is hopeless: even a short password has billions of possibilities, and each attempt is a network request. In practice, "brute force" means trying a **list** of likely passwords against one account: `123456`, `password`, the person's name with a year, their pet's name.
+
+What makes it work: an account with a weak, common password and a server that allows unlimited attempts.
+
+What stops it: limiting how many wrong guesses one account can receive (throttling or lockout, Part 3), and refusing common passwords in the first place (a blocklist, Part 3). A server that allows ten wrong guesses per account per hour turns a list of a million passwords into more than a century of trying.
+
+### Credential stuffing: passwords leaked somewhere else
+
+People reuse passwords. When any website leaks its users' email addresses and passwords, those pairs end up in large collections that circulate among attackers. **Credential stuffing** is trying those exact pairs on other sites: if Ben used the same email and password on a forum that leaked and on PhotoDrop, the attacker gets into PhotoDrop on the first try.
+
+Credential stuffing looks very different from brute force in the logs. Each account is tried **once or twice**, with the exact password the person really used somewhere else. Most attempts fail (the person used a different password, or has no account), but across millions of pairs, a small percentage succeed, and that is plenty. The traffic is usually spread across many IP addresses so that no single address stands out.
+
+What makes it work: password reuse, plus a server that has no idea the password was already public.
+
+What stops it:
+
+- **Breached-password checks** (Part 3): refuse a password, at sign-up or when it is changed, if it appears in known breach collections. Ben cannot choose the password that leaked.
+- **A second factor** (Parts 5 to 8): the leaked password alone is no longer enough.
+- **Rate limits and bot detection** (Part 4) at the level of the whole sign-in page, not just per account, since each account sees only one attempt.
+- **Passkeys** (Part 9): nothing to reuse, because there is no shared password.
+
+### Password spraying: one common password, many accounts
+
+**Password spraying** turns brute force sideways. Instead of many passwords against one account, the attacker tries **one** common password (say, `Winter2026!`) against **many** accounts, then waits, then tries the next common password. Each account receives only one wrong guess per round, so per-account lockout never triggers. In a large organisation, a few accounts almost always use the season-and-year password that the password rules happen to allow.
+
+What makes it work: password rules that push people towards predictable patterns (Part 3 explains how composition rules do exactly that), and defences that only count failures per account.
+
+What stops it: a blocklist of common and predictable passwords, monitoring failures across *all* accounts from one source, and a second factor. Microsoft publishes a whole investigation playbook for spraying against Entra tenants, which shows how common it is.
+
+### Phishing: a fake sign-in page
+
+**Phishing** is tricking a person into giving their secret to the attacker. The classic form is an email ("Your PhotoDrop storage is full, sign in to keep your photos") with a link to a page that looks exactly like PhotoDrop's sign-in page, on an address that is not PhotoDrop's: `photodrop-support.example`, or `login.photodrop.example.storage-help.example`. Asha types her email and password; the page saves them.
+
+The important point for a developer is that **the server cannot see phishing happen**. Asha never visits PhotoDrop during the attack. The attacker later signs in with a correct password, from a new place, and the server sees a normal successful sign-in.
+
+What stops it, from weakest to strongest:
+
+- User training helps a little, and attackers are good at defeating it.
+- A **password manager** helps more than it is given credit for: it fills the password only on the exact site it was saved for, so on a look-alike address it stays silent, and that silence is a warning.
+- A **second factor** stops the attacker from using the password later, as long as the second factor cannot also be captured. The next attack shows that most can.
+- **Passkeys** (Part 9) are bound to the real site's address, so there is nothing a fake page can collect.
+
+### Adversary-in-the-middle: a fake page that relays everything
+
+The modern form of phishing does not save the password for later. The fake page sits **between** the person and the real site and passes everything through in real time: Asha's password goes to the real PhotoDrop, PhotoDrop's request for a code comes back to Asha, Asha's code goes to PhotoDrop, and PhotoDrop's session cookie comes back... to the attacker, who keeps a copy before passing the page on. This is called an **adversary-in-the-middle** (AitM) attack, and the fake site is a kind of reverse proxy.
+
+From Asha's point of view, everything worked: she signed in, she typed her code, she sees her albums. From PhotoDrop's point of view, everything also worked. The attacker now holds a valid session cookie.
+
+This is the attack that defeats most second factors: one-time codes from an app, codes in text messages, and push approvals are all things a person can be persuaded to pass along. Part 8 explains the idea fully, and why only methods bound to the site's origin, such as passkeys, defeat it. For now, the lesson is that "MFA is turned on" does not by itself mean "phishing is handled".
+
+## Attacks on the person's device
+
+### Keyloggers and infostealers
+
+A **keylogger** is malicious software that records keystrokes, including passwords as they are typed. An **infostealer** is broader malware that collects everything valuable it can find on a computer and sends it to the attacker: passwords saved in browsers, files from password managers that are unlocked, and, increasingly, **the browser's cookies**.
+
+The cookies are the prize, because a stolen session cookie needs no password and no second factor (the next sections come back to this). Collections of stolen cookies and saved passwords from infected machines are traded much like leaked password lists.
+
+A server cannot stop malware on someone's computer. It can limit what the stolen material is worth:
+
+- A second factor makes a stolen password alone useless.
+- Passkeys cannot be copied out by typing, and the private key is protected by the device.
+- Short session lifetimes and re-authentication before sensitive actions limit what a stolen cookie can do.
+- Noticing a session suddenly used from a different country or device, and asking for proof again, catches some theft.
+
+## Attacks on the second factor
+
+The next parts explain second factors properly. These attacks are named here so the map is complete.
+
+### SIM swap
+
+Many services send a code by text message (SMS). A **SIM swap** is persuading a mobile network to move the victim's phone number to a SIM card the attacker controls, usually by calling the network's support line and impersonating the victim. From then on, every text message for that number, including sign-in codes and password reset codes, goes to the attacker. Part 7 covers SMS and why NIST calls it a restricted method.
+
+### MFA fatigue
+
+Some services sign in with a **push notification**: the phone shows "Are you trying to sign in? Approve / Deny". If the attacker already has the password, they can trigger that prompt again and again, at night, dozens of times, until the person taps Approve to make it stop, or approves by mistake. This is **MFA fatigue**, also called push bombing. Number matching, where the person must type a number shown on the sign-in screen into the phone, is the main fix. Part 7 covers it.
+
+### Attacks on account recovery
+
+Every sign-in system has a way back in for people who lose their password or phone: a reset email, recovery codes, a support desk. If that path is weaker than the front door, attackers use it instead. A convincing call to a support desk ("I've lost my phone and I'm travelling, please remove the second factor") has taken over many accounts. Part 4 builds the password reset flow; Part 11 treats recovery as a whole.
+
+## Attacks on the session
+
+### Session cookie theft
+
+After a successful sign-in, the session cookie *is* the account. Anyone who presents it is treated as the person who signed in, until it expires or the server revokes it. Ways it gets stolen:
+
+- **Infostealer malware**, described above, copies it out of the browser's storage.
+- **Cross-site scripting** (XSS): a bug that lets an attacker's script run on the real site. If the cookie is readable by scripts, the script can send it away. HTTP Part 8 showed the `HttpOnly` attribute that prevents exactly this.
+- **An adversary-in-the-middle page**, described above, receives it directly during sign-in.
+- **Unencrypted connections**, which the `Secure` attribute and HTTPS prevent.
+
+What limits the damage:
+
+| Defence | What it does |
+| --- | --- |
+| `HttpOnly`, `Secure`, `SameSite` on the cookie | Blocks theft by scripts, by eavesdroppers and by cross-site requests (HTTP Part 8) |
+| Reasonable lifetimes | A cookie that expires after hours is worth less than one that lasts months |
+| Re-authentication for sensitive actions | Changing the email address or password needs the password or a second factor again, so a stolen cookie cannot lock the owner out (Part 5) |
+| Revoking sessions when something changes | After a password reset, every existing session ends (Part 4 builds this with Identity's security stamp) |
+| Binding the session to the device | Newer techniques tie a session to a key held by the device, so a copied cookie fails elsewhere (Part 8 explains the idea) |
+
+## Attacks on the stored passwords
+
+### Database leaks and offline cracking
+
+Finally, the attack that Cryptography Part 6 was all about. If the password table leaks, the attacker can guess offline at whatever speed their hardware allows. The defence is entirely in how the passwords were stored: a unique random salt per password and a deliberately slow hash, with the work factor kept current. Part 2 opens up how ASP.NET Core Identity does this and how to upgrade old hashes.
+
+Two details connect this attack to the others. First, a leak at *another* site feeds credential stuffing against yours, which is why breached-password checks matter even if your own storage is perfect. Second, a leaked hash that is cracked becomes a working password for the attacker, which a second factor then blocks.
+
+## The whole map
+
+| Attack | What it needs to succeed | Main defences | Built in |
+| --- | --- | --- | --- |
+| Brute force (online) | A weak password and unlimited attempts | Throttling or lockout, blocklist, minimum length | Part 3 |
+| Credential stuffing | A password reused from a breached site | Breached-password check, MFA, sign-in rate limits, passkeys | Parts 3, 4, 5, 9 |
+| Password spraying | A common password allowed by the rules | Blocklist, monitoring across accounts, MFA | Parts 3, 5 |
+| Phishing (saved for later) | A person typing into a fake page | Password managers, MFA, passkeys | Parts 5, 9 |
+| Adversary-in-the-middle | A relayable factor (password, code, push) | Phishing-resistant methods bound to the origin | Parts 8, 9 |
+| Keylogger, infostealer | Malware on the person's device | MFA, passkeys, short sessions, re-authentication | Parts 5, 8, 9 |
+| SIM swap | A second factor sent by SMS | Stronger factors, SMS only as a fallback | Part 7 |
+| MFA fatigue | Plain approve/deny push prompts | Number matching, limits on prompts | Part 7 |
+| Recovery abuse | A reset path weaker than sign-in | Strong reset tokens, recovery codes, careful support processes | Parts 4, 11 |
+| Session cookie theft | A cookie that can be read, copied or relayed | Cookie attributes, lifetimes, revocation, device binding | Parts 4, 8 |
+| Offline cracking | A leaked password table | Salt and slow hashing, kept current | Part 2 |
+
+<NoteToSelf>MFA is not one defence against everything. It stops attacks that only have the password (stuffing, spraying, cracked hashes, keyloggers). It does not stop an adversary-in-the-middle page or a stolen session cookie, because both act after the second factor has already been used. Only origin-bound methods and session protections cover those.</NoteToSelf>
+
+## Hands-on: telling the patterns apart in a sign-in log
+
+A defender's first job is to recognise which attack is happening, because the defences differ. The three guessing attacks leave different fingerprints in a sign-in log, and a few lines of PowerShell are enough to see them.
+
+The log below is invented for PhotoDrop, with addresses from the ranges reserved for documentation (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`). Notice what it does **not** contain: the passwords that were tried. A sign-in log must never record them, not even wrong ones, because a wrong password is often a typo of the right one.
+
+```powershell
+$log = @'
+Time,Ip,User,Result
+09:00:01,203.0.113.7,ben@photodrop.example,BadPassword
+09:00:02,203.0.113.7,ben@photodrop.example,BadPassword
+09:00:03,203.0.113.7,ben@photodrop.example,BadPassword
+09:00:04,203.0.113.7,ben@photodrop.example,BadPassword
+09:00:05,203.0.113.7,ben@photodrop.example,BadPassword
+09:00:06,203.0.113.7,ben@photodrop.example,LockedOut
+09:10:00,198.51.100.20,asha@photodrop.example,BadPassword
+09:10:30,198.51.100.20,ben@photodrop.example,BadPassword
+09:11:00,198.51.100.20,chen@photodrop.example,BadPassword
+09:11:30,198.51.100.20,dara@photodrop.example,BadPassword
+09:12:00,198.51.100.20,eli@photodrop.example,Success
+09:12:30,198.51.100.20,fay@photodrop.example,BadPassword
+09:20:00,192.0.2.11,gus@photodrop.example,UnknownUser
+09:20:00,192.0.2.54,hana@photodrop.example,BadPassword
+09:20:01,192.0.2.98,ivan@photodrop.example,UnknownUser
+09:20:01,192.0.2.140,jo@photodrop.example,Success
+09:20:02,192.0.2.201,kai@photodrop.example,UnknownUser
+09:20:02,192.0.2.230,lee@photodrop.example,BadPassword
+'@ | ConvertFrom-Csv
+```
+
+`ConvertFrom-Csv` turns the text into objects with `Time`, `Ip`, `User` and `Result` properties, so the log can be grouped and counted like a small table.
+
+**Brute force** shows up as many failures against one account:
+
+```powershell
+$log | Where-Object Result -ne 'Success' | Group-Object User |
+    Where-Object Count -ge 3 | Select-Object Count, Name | Format-Table -AutoSize
+```
+
+```text
+Count Name
+----- ----
+    7 ben@photodrop.example
+```
+
+Ben's account received five wrong passwords in five seconds from one address, and the sixth attempt was refused because the account was locked. The seventh failure belongs to the next pattern.
+
+**Password spraying** shows up as one address touching many accounts, slowly, with roughly one attempt each:
+
+```powershell
+$log | Group-Object Ip | ForEach-Object {
+    [pscustomobject]@{
+        Ip       = $_.Name
+        Accounts = ($_.Group.User | Sort-Object -Unique).Count
+        Attempts = $_.Count
+    }
+} | Where-Object Accounts -ge 3 | Format-Table -AutoSize
+```
+
+```text
+Ip            Accounts Attempts
+--            -------- --------
+198.51.100.20        6        6
+```
+
+Six accounts, six attempts, thirty seconds apart: no account saw more than one failure, so per-account lockout never noticed. And one attempt succeeded, for `eli`, whose password must have been the common one being sprayed. That account needs a forced reset now.
+
+**Credential stuffing** shows up as a burst from many addresses, each trying a different account once, with a high share of accounts that do not exist at all (the list came from another site, where people had accounts PhotoDrop never saw):
+
+```powershell
+$unknown = ($log | Where-Object Result -eq 'UnknownUser').Count
+'{0} of {1} attempts named an account that does not exist' -f $unknown, $log.Count
+```
+
+```text
+3 of 18 attempts named an account that does not exist
+```
+
+In the last six lines, half the attempts name unknown users, six different addresses are used in two seconds, and one attempt (`jo`) succeeded on the first try. That success is the dangerous one: a correct password on the first attempt from a new address, in the middle of a burst, is the signature of a reused password.
+
+Real systems do this with a log analytics tool rather than PowerShell, but the questions are the same three: failures per account, accounts per source, and how many attempts name accounts that do not exist.
+
+<Callout label="Why it matters">The spraying and stuffing successes in this log produced no lockouts and no alarms under a per-account rule. Defences that only count failures per account miss both. That is why Part 4 adds limits per source and across the whole sign-in endpoint, and why Part 3 refuses common and breached passwords before they can be sprayed or stuffed.</Callout>
+
+## Common questions
+
+**If attackers can relay codes, is MFA still worth adding?**
+Yes. Most account takeovers use passwords alone: stuffing, spraying, guessing and cracked hashes. A second factor stops all of those. Relaying takes more effort and targets fewer people. MFA raises the cost of attacking an account a great deal; phishing-resistant MFA raises it further.
+
+**Why does credential stuffing work when the site's own password storage is perfect?**
+Because the password did not leak from you. It leaked from another site where the same person used the same password. Your server receives a correct password and has no way to know it was public, unless you check it against known breaches (Part 3) or ask for a second factor.
+
+**What is the difference between spraying and brute force?**
+Brute force tries many passwords against one account. Spraying tries one password against many accounts. Brute force trips per-account lockout quickly; spraying is designed to stay under it, which is why it needs different defences.
+
+**Can the server detect phishing?**
+Not directly. During classic phishing, the person never talks to the real server. The server only sees the attacker's later sign-in, which uses a correct password. Signals such as a new device or location can raise suspicion, but the reliable defence is a method that cannot be phished, such as a passkey.
+
+**Why would an attacker steal a cookie instead of a password?**
+Because the cookie represents a sign-in that has already passed every check, including the second factor. Presenting it skips the password, the code and any prompt. That is why session lifetimes, revocation and re-authentication matter as much as the sign-in itself.
+
+**Should a sign-in log record failed passwords to help investigations?**
+Never. Wrong passwords are often near-misses of the right one, or the person's password for a different site typed by mistake. Log the time, account, source, result and reason, never the password.
+
+**Is lockout after a few failures enough protection?**
+It handles brute force against one account, and it can be abused to lock real people out deliberately. It does nothing against spraying or stuffing, which keep failures per account low. Part 3 compares lockout with throttling, and Part 4 adds limits per source.
+
+## Further reading
+
+- [OWASP Credential Stuffing Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Credential_Stuffing_Prevention_Cheat_Sheet.html): defences against stuffing and spraying, layered
+- [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html): sign-in page rules, logging and monitoring
+- [Password spray investigation](https://learn.microsoft.com/en-us/security/operations/incident-response-playbook-password-spray): Microsoft's playbook for recognising and responding to spraying
+- [Protecting tokens in Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity/devices/protecting-tokens-microsoft-entra-id): how token and session theft works and what limits it
+- [NIST SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b.html): the authentication guidance that later parts follow

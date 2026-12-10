@@ -1,0 +1,547 @@
+---
+title: "Passkeys and WebAuthn, ceremony by ceremony"
+date: 2026-12-10
+status: written
+minutes: 23
+order: 9
+lead: "A passkey is a key pair made for one site, with the private key locked inside the user's device and only the public key stored by the server. This part names the pieces (WebAuthn, CTAP, FIDO2, relying party, authenticator), walks through registration and sign-in field by field, explains user presence versus user verification, synced versus device-bound passkeys, attestation and the signature counter, and then verifies a sign-in by hand in C# so that nothing about it stays a black box."
+---
+
+Part 8 showed that the only second factors that survive a relaying fake site are the ones whose proof is bound to the real site by software the attacker cannot control. Passkeys are the mainstream way to get that property on the web. They also remove the password entirely, which removes most of the attacks in Part 1 at the same time.
+
+Everything here rests on two earlier ideas from the Cryptography topic: **key pairs** ([Part 9](/notes/cryptography/key-pairs)), where a private key never leaves its owner and a public key can be shown to anyone, and **digital signatures** ([Part 10](/notes/cryptography/digital-signatures)), where only the private key can sign and anyone with the public key can check. A passkey is those two ideas, applied carefully to signing in.
+
+## The idea in one paragraph
+
+When Asha creates a passkey for PhotoDrop, her device generates a **brand new key pair just for PhotoDrop**. The private key stays in her device's secure storage. PhotoDrop receives and stores only the public key. To sign in later, PhotoDrop sends a random challenge; her device asks her to unlock it (fingerprint, face or PIN), then signs the challenge, together with the site's identity, using the private key. PhotoDrop checks the signature with the stored public key. There is no shared secret anywhere: nothing for Asha to type, nothing for PhotoDrop to leak, nothing that works on any other site.
+
+Compare that with a password:
+
+| | Password | Passkey |
+| --- | --- | --- |
+| What the server stores | A hash of a secret the user also knows (Part 2) | A public key, useless to a thief |
+| What travels at sign-in | The secret itself | A signature over a fresh challenge |
+| Reused across sites | Often | Never: one key pair per site |
+| Works on a fake site | Yes | No: bound to the site's name |
+| Guessable | Often | No: a random key, not chosen by a person |
+| What the user does | Remember and type | Unlock the device |
+
+## The names: WebAuthn, CTAP, FIDO2 and passkey
+
+Several overlapping names describe the same technology. It helps to sort them once:
+
+| Name | What it is | Who publishes it |
+| --- | --- | --- |
+| **WebAuthn** (Web Authentication) | The browser JavaScript API (`navigator.credentials.create` and `navigator.credentials.get`) and the data formats a server verifies. Level 3 became a W3C Recommendation in August 2026 | W3C |
+| **CTAP** (Client to Authenticator Protocol) | How the browser or operating system talks to an authenticator: over USB, NFC, Bluetooth, or to a phone using the "hybrid" transport | FIDO Alliance |
+| **FIDO2** | The umbrella name for WebAuthn plus CTAP | FIDO Alliance and W3C |
+| **U2F** | The older FIDO standard for security keys as a second factor only; WebAuthn replaced it | FIDO Alliance |
+| **Passkey** | The everyday name for a FIDO credential that is **discoverable** (explained below). The WebAuthn specification itself lists "passkey" as a term for a client-side discoverable credential | Industry term, adopted by FIDO and W3C |
+
+The FIDO Alliance asks for "passkey" to be written as a common noun, lowercase like "password". As a developer, you write WebAuthn code on the server and in the page; you never implement CTAP yourself, because the browser and operating system handle it.
+
+## The three parties
+
+<Diagram title="Who is involved in a WebAuthn ceremony">
+  <DiagramRow>
+    <DiagramNode title="Relying party" sub="the server" items="login.photodrop.example, issues challenges, stores public keys, verifies" />
+    <DiagramArrow label="options and responses over HTTPS" />
+    <DiagramNode title="Client" sub="browser and operating system" items="runs WebAuthn, adds the origin, talks CTAP" />
+    <DiagramArrow label="CTAP or platform API" />
+    <DiagramNode title="Authenticator" sub="holds private keys" items="Windows Hello, phone, security key, password manager" />
+  </DiagramRow>
+</Diagram>
+
+- The **relying party** (RP) is the website that wants to know who the user is: here, PhotoDrop's sign-in server. "Relying party" is the standard's word for a site that relies on the authentication.
+- The **client** is the browser together with the operating system's credential services. It is trusted to report the page's true origin.
+- The **authenticator** creates and holds the key pairs and performs signatures after checking the user. Authenticators come in two broad kinds:
+  - **Platform authenticators** are built into the device: Windows Hello, the Apple and Google password managers on phones and computers, and third-party password managers that act as passkey providers.
+  - **Roaming authenticators** are separate devices: a FIDO2 **security key** (a small USB or NFC device), or a phone used for a sign-in on a different computer.
+
+## The relying party ID
+
+Every passkey belongs to one **relying party ID** (RP ID). It is a domain name, and it is what the browser uses to decide which passkeys a page may use.
+
+The rule: the RP ID must be **equal to the page's domain or a parent of it**, and must not be a public suffix such as `example` or `co.uk`. Concretely, a page on `https://login.photodrop.example` may choose:
+
+| RP ID | Allowed? | Effect |
+| --- | --- | --- |
+| `login.photodrop.example` | Yes | The passkey works only on that host and its subdomains |
+| `photodrop.example` | Yes | The passkey works on `photodrop.example` and every subdomain, such as `login.` and `www.` |
+| `example` | No | A public suffix; would cover unrelated sites |
+| `photodrop-login.example` | No | Not a parent of the page's domain |
+
+This is the first lock that stops the relay from Part 8: a look-alike site at `photodrop-login.example` cannot ask for PhotoDrop's passkeys, because `photodrop.example` is not a parent of its domain. The browser refuses before the authenticator is even asked.
+
+<Callout label="Watch out">
+Choose the RP ID once and keep it. Every passkey is permanently tied to the RP ID it was created with. If PhotoDrop starts with `login.photodrop.example` and later moves sign-in to `auth.photodrop.example`, every existing passkey stops working there. Picking the parent domain, `photodrop.example`, keeps options open, at the price that every subdomain can use the passkeys, so no subdomain may ever serve content an attacker controls.
+</Callout>
+
+## Registration: creating a passkey
+
+WebAuthn calls each exchange a **ceremony**, because it involves a human as well as the computers. Registration (also called **attestation**, for reasons explained later) creates a passkey for an account that already exists, or for a new account.
+
+<Diagram title="Registration ceremony">
+  <DiagramRow>
+    <DiagramNode title="1. Server" sub="creation options" items="challenge, rp, user, algorithms" />
+    <DiagramArrow label="JSON" />
+    <DiagramNode title="2. Browser" sub="navigator.credentials.create" items="checks rp.id against origin" />
+    <DiagramArrow label="CTAP" />
+    <DiagramNode title="3. Authenticator" sub="user verifies" items="new key pair for this RP ID" />
+  </DiagramRow>
+  <DiagramRow>
+    <DiagramNode title="4. Browser" sub="adds client data" items="type, challenge, origin" />
+    <DiagramArrow label="credential JSON" />
+    <DiagramNode title="5. Server" sub="verifies" items="challenge, origin, RP ID hash, flags" />
+    <DiagramArrow label="store" />
+    <DiagramNode title="6. Credential record" sub="per user" items="credential ID, public key, counter" />
+  </DiagramRow>
+</Diagram>
+
+### Step 1: the server sends creation options
+
+The server builds a JSON object describing the credential it wants. Here is one produced by ASP.NET Core Identity on .NET 10 (Part 10 shows the code). It was generated on `localhost`; the `rp` values below are changed to PhotoDrop's and the algorithm list is shortened from nine entries to three, otherwise it is unchanged:
+
+```json
+{
+  "rp": { "name": "PhotoDrop", "id": "photodrop.example" },
+  "user": {
+    "id": "dXNlci0xMDQy",
+    "name": "asha@photodrop.example",
+    "displayName": "Asha Rahman"
+  },
+  "challenge": "j5EtSW8sRZvIa7mook6_gAGbXJD4lHhXpDV-lCCl_Y4",
+  "pubKeyCredParams": [
+    { "type": "public-key", "alg": -7 },
+    { "type": "public-key", "alg": -37 },
+    { "type": "public-key", "alg": -257 }
+  ],
+  "timeout": 180000,
+  "excludeCredentials": [],
+  "authenticatorSelection": {
+    "residentKey": "required",
+    "requireResidentKey": true,
+    "userVerification": "required"
+  },
+  "hints": [],
+  "attestationFormats": []
+}
+```
+
+Field by field:
+
+- **`rp`**: the relying party's display name and its RP ID.
+- **`user.id`**: the **user handle**, an opaque identifier for the account, Base64URL-encoded. Here it decodes to `user-1042`. The specification says it must not contain personal information such as an email address, because authenticators store it and may show it to other software. A random value or an internal ID is right.
+- **`user.name`** and **`user.displayName`**: what the device shows in its account picker. These can change later.
+- **`challenge`**: 32 random bytes, Base64URL-encoded, from the cryptographic random source (Cryptography [Part 4](/notes/cryptography/randomness)). It must be new for every ceremony and remembered by the server until the response arrives. MDN's guidance is at least 16 bytes.
+- **`pubKeyCredParams`**: the signature algorithms the server accepts, in order of preference, as **COSE** algorithm numbers (COSE, CBOR Object Signing and Encryption, is the binary cousin of the JOSE family used by JWTs). `-7` is ES256 (ECDSA with P-256 and SHA-256), `-37` is PS256 and `-257` is RS256, the same algorithms the JWT topic uses under their JOSE names. Almost every authenticator picks ES256.
+- **`timeout`**: a hint, in milliseconds, for how long the browser should wait.
+- **`excludeCredentials`**: credential IDs the user already has, so the same authenticator is not registered twice.
+- **`authenticatorSelection`**: `residentKey` asks for a discoverable credential (a passkey proper, below); `userVerification` says whether the device must check who is holding it (below).
+- **`attestation`** (absent here, so the default `none`): whether the server wants proof of the authenticator's make and model.
+
+### Steps 2 to 4: the browser and the authenticator
+
+The page passes these options to the browser:
+
+```javascript
+const options = PublicKeyCredential.parseCreationOptionsFromJSON(optionsJson);
+const credential = await navigator.credentials.create({ publicKey: options });
+```
+
+`parseCreationOptionsFromJSON` turns the Base64URL strings into the binary buffers the API needs; it is a newer convenience in the WebAuthn API (check browser support on MDN for older browsers). Then:
+
+1. The browser checks that `rp.id` is allowed for the page's origin, using the rule above, and that the page is served over HTTPS (or from `localhost` during development).
+2. The browser shows its own dialog: which authenticator to use, perhaps a QR code for a phone.
+3. The authenticator verifies the user (fingerprint, face, PIN), generates a **new key pair** scoped to the RP ID, assigns it a random **credential ID**, and stores the private key along with the RP ID and user handle.
+4. The browser builds the **client data**: a small JSON document with `"type": "webauthn.create"`, the challenge, and the page's origin, exactly as Part 8 showed for sign-in.
+
+The result is a `PublicKeyCredential` object containing:
+
+| Part | Content |
+| --- | --- |
+| `id` / `rawId` | The credential ID, in Base64URL and as bytes |
+| `response.clientDataJSON` | The client data, as UTF-8 JSON bytes |
+| `response.attestationObject` | A CBOR structure (CBOR is a compact binary format, like JSON in bytes) holding the **authenticator data** and an optional attestation statement |
+| `response.getTransports()` | How the authenticator can be reached: `internal`, `usb`, `nfc`, `ble`, `hybrid` |
+
+Inside the authenticator data is the **attested credential data**: the authenticator's model identifier (AAGUID), the credential ID, and the new **public key**, encoded as a COSE key.
+
+### Step 5: the server verifies registration
+
+The WebAuthn specification lists the relying party's checks in its section on registering a new credential. In short, the server:
+
+1. Parses the client data and checks `type` is `webauthn.create`.
+2. Checks `challenge` equals the one it issued for this ceremony, and then forgets that challenge.
+3. Checks `origin` is one of its own origins.
+4. Checks that the first 32 bytes of the authenticator data, the **RP ID hash**, equal the SHA-256 hash of its RP ID.
+5. Checks the **flags**: user present, and user verified if it asked for verification.
+6. Checks the public key's algorithm is one it offered.
+7. Optionally verifies the attestation statement.
+8. Checks the credential ID is not already registered to any user.
+
+### Step 6: the credential record
+
+If everything passes, the server stores a **credential record** for the user. ASP.NET Core Identity's version of this record (Part 10) has these fields, which match what the specification describes:
+
+| Field | Purpose |
+| --- | --- |
+| Credential ID | Looks up the record when the passkey is used |
+| Public key | Verifies future signatures |
+| Signature counter | Detects cloned authenticators (below) |
+| Transports | Hints for the browser next time |
+| User verified at registration | Whether verification happened |
+| Backup eligible / backed up | Whether the passkey can sync, and whether it has |
+| Created at, friendly name | For the user's "manage passkeys" page |
+
+The record contains no secret. If PhotoDrop's database leaks, the attacker gets public keys, which, as Cryptography Part 9 explained, cannot be turned back into private keys.
+
+## Authentication: signing in with a passkey
+
+Sign-in (called **assertion** in the specification) follows the same shape:
+
+### The request options
+
+```json
+{
+  "challenge": "u2ywZw6Z8OjPkvTBfl8N69RKxOonXqez994e9g_mTt4",
+  "timeout": 180000,
+  "rpId": "photodrop.example",
+  "allowCredentials": [],
+  "userVerification": "required",
+  "hints": []
+}
+```
+
+This is again output from ASP.NET Core Identity, with `rpId` changed from `localhost` to PhotoDrop's. `allowCredentials` is empty because the server does not yet know who is signing in: it lets the device offer any PhotoDrop passkey it holds. If Asha had typed her email address first, the server could list her credential IDs here instead.
+
+```javascript
+const options = PublicKeyCredential.parseRequestOptionsFromJSON(optionsJson);
+const assertion = await navigator.credentials.get({ publicKey: options });
+```
+
+### What comes back
+
+| Part | Content |
+| --- | --- |
+| `id` | Which credential was used |
+| `response.clientDataJSON` | `"type": "webauthn.get"`, the challenge, the origin |
+| `response.authenticatorData` | RP ID hash, flags, signature counter |
+| `response.signature` | The signature over authenticator data and the hash of the client data |
+| `response.userHandle` | The user handle stored at registration, so the server knows which account |
+
+### What the server checks
+
+| Check | Defends against |
+| --- | --- |
+| The credential ID belongs to a known credential record, and the user handle matches that record's user | Using someone else's passkey for this account |
+| `type` is `webauthn.get` | Confusing a registration response with a sign-in |
+| `challenge` matches the one issued for this ceremony, used once | Replaying an old response |
+| `origin` is the server's own origin | Relaying through a fake site (Part 8) |
+| RP ID hash equals SHA-256 of the RP ID | A credential made for another site |
+| User present flag set; user verified flag set if required | Silent use; use without the PIN or biometric |
+| The signature verifies with the stored public key | Forgery; any change to the signed bytes |
+| The signature counter increased (when it is not zero) | Cloned authenticators |
+
+## The authenticator data, byte by byte
+
+The authenticator data is a compact binary structure that WebAuthn defines precisely. It is at least 37 bytes:
+
+| Bytes | Field | Content |
+| --- | --- | --- |
+| 0 to 31 | `rpIdHash` | SHA-256 of the RP ID |
+| 32 | `flags` | Eight bit flags |
+| 33 to 36 | `signCount` | Signature counter, unsigned 32-bit, big-endian |
+| 37 onward | `attestedCredentialData` | Only at registration: AAGUID, credential ID length and value, public key |
+| after that | `extensions` | Optional, CBOR |
+
+The flags byte, with bit 0 the least significant:
+
+| Bit | Value | Name | Meaning |
+| --- | --- | --- | --- |
+| 0 | `0x01` | UP | User present: someone interacted with the authenticator |
+| 2 | `0x04` | UV | User verified: the authenticator checked who it was (PIN, biometric) |
+| 3 | `0x08` | BE | Backup eligible: this credential can be synced to other devices |
+| 4 | `0x10` | BS | Backup state: this credential is currently backed up |
+| 6 | `0x40` | AT | Attested credential data is included |
+| 7 | `0x80` | ED | Extension data is included |
+
+Bits 1 and 5 are reserved. The signature covers the authenticator data **followed by** the SHA-256 hash of the client data JSON. Because the client data contains the origin and the challenge, and the authenticator data contains the RP ID hash and flags, one signature binds them all.
+
+## User presence versus user verification
+
+These two flags are easy to confuse and matter a lot:
+
+- **User presence (UP)** means a human interacted: touched the security key, clicked a dialog. It proves a person is there, not **which** person. Anyone holding Asha's unlocked security key could produce it.
+- **User verification (UV)** means the authenticator checked **who** is there, locally: a PIN, a fingerprint, a face. The biometric or PIN never leaves the device; the server only sees the UV flag.
+
+With UV, a passkey on its own is **multifactor**: possession of the device (something you have) plus the PIN or biometric that unlocks it (something you know or are), in one gesture. That is why a passkey can replace a password **and** a second factor. Without UV, a passkey is only "something you have", similar to an old U2F security key used as a second factor.
+
+Servers therefore usually set `userVerification` to `"required"` for passwordless sign-in, and check the UV flag in the response; asking without checking is pointless, because a modified client could simply ignore the request.
+
+## Discoverable credentials and username-less sign-in
+
+A **discoverable credential** (the older name is **resident key**) is one where the authenticator stores the user handle and account name alongside the private key, so it can list "your PhotoDrop accounts" without the server first saying who the user is. This enables:
+
+- **Username-less sign-in**: the user clicks "Sign in with a passkey", picks the account in the device's dialog, and is in. That is what the empty `allowCredentials` above does.
+- **Autofill sign-in** (called **conditional mediation** or conditional UI): the username box of a sign-in form offers passkeys in its autofill list. The page marks the field with `autocomplete="username webauthn"` and calls `navigator.credentials.get` with `mediation: "conditional"` when the page loads. Part 10 shows the ASP.NET Core template doing exactly this.
+
+A **non-discoverable** credential cannot be listed; the server must send its credential ID in `allowCredentials`, so the user must identify themselves first. Security keys used purely as second factors often work this way. By the WebAuthn specification's terminology, "passkey" means a **discoverable** credential.
+
+## Synced and device-bound passkeys
+
+Where the private key lives is the biggest practical difference between passkeys:
+
+| | Device-bound | Synced |
+| --- | --- | --- |
+| Where the private key lives | One device, often in secure hardware, never copied | Created on one device, then end-to-end encrypted and synced through the user's passkey provider account to their other devices |
+| Examples | FIDO2 security keys, Windows Hello, passkeys in Microsoft Authenticator | Apple Passwords (iCloud Keychain), Google Password Manager, third-party password managers |
+| Flags | BE = 0 | BE = 1, BS = 1 once backed up |
+| Lost device | Passkey is gone; another method needed | Still available on other devices |
+| Attestation | Can be attested | Generally not attested |
+| Security depends on | The device | The device **and** the provider account that syncs it |
+
+The FIDO Alliance describes device-bound passkeys on modern security keys as offering the highest assurance, and both kinds as phishing-resistant. NIST SP 800-63B-4 allows syncable authenticators at AAL2 but not at AAL3, where keys must not be exportable. Synced passkeys solve the biggest practical problem with device-bound ones, losing the only device, at the cost of trusting the sync provider's account security.
+
+The backup flags let a server act on this. If a user's only passkey has BE = 0, PhotoDrop can encourage them to add a second passkey or keep recovery codes, a theme Part 11 develops. Microsoft's ASP.NET Core passkey documentation gives the same advice using Identity's `IsBackedUp` property.
+
+## Using a phone for a sign-in on another computer
+
+What if Asha's passkey is on her phone, but she is signing in on a library computer? WebAuthn's **hybrid** transport (part of CTAP) handles this:
+
+1. The computer's browser shows a QR code.
+2. Asha scans it with her phone, which verifies her and prepares the signature.
+3. The phone and computer confirm they are **physically near each other over Bluetooth**, then exchange the data through an encrypted relay service.
+
+The Bluetooth proximity check is a security feature: an attacker on the other side of the world cannot complete this flow by sending Asha a QR code, because their computer is not near her phone. This is why the Entra documentation lists Bluetooth as a requirement for cross-device passkey sign-in (Part 12).
+
+## Attestation in brief
+
+**Attestation** is an optional proof, produced at registration, of **what kind of authenticator** made the key: a signature over the new credential by a key embedded in the authenticator at manufacture, plus a certificate chain to the manufacturer. Its main identifier is the **AAGUID**, a 128-bit identifier for the authenticator model (Entra's documentation, for example, lists the AAGUIDs of Microsoft Authenticator for Android and iOS).
+
+| Attestation preference | Meaning |
+| --- | --- |
+| `none` (default) | The server does not want it; the browser may strip identifying data |
+| `indirect` | The server accepts an anonymised form |
+| `direct` | The server wants the authenticator's own attestation |
+| `enterprise` | Individually identifying attestation, for managed devices |
+
+Consumer services almost never need attestation: any passkey the user chooses is far better than a password, and MDN warns relying parties against maintaining allowlists of authenticators. Organisations that must restrict which hardware is used (for example, only FIPS-certified security keys for administrators) turn it on; Part 12 shows Entra's **Enforce attestation** setting. Synced passkeys generally do not provide attestation, so requiring it effectively requires device-bound passkeys.
+
+## The signature counter
+
+Authenticators should keep a **signature counter** per credential that goes up on every sign-in, and include it in the authenticator data. The server stores the last value. If a response arrives with a counter that is **not greater** than the stored one, and either value is non-zero, the WebAuthn specification says that may signal a cloned authenticator, a malfunction, or a race between two sign-ins.
+
+Two practical notes:
+
+- Many authenticators, especially synced passkey providers, always report **0**, because one passkey on several devices cannot keep a single increasing count. When both the stored and received values are zero, there is nothing to compare, and that is normal.
+- What to do on a decrease is a policy decision: reject the sign-in, flag the account for review, or just log it. A clone of a hardware key is rare; a misbehaving counter is more common.
+
+## Hands-on: verify a sign-in by hand in C#
+
+Libraries hide the ceremony behind one method call. To open that box, this console app plays all three parts itself: a toy authenticator with a real P-256 key, a toy browser that writes the client data, and a server-side verifier that performs the checks from the table above. It needs nothing beyond .NET 10 (`Base64Url` lives in `System.Buffers.Text`).
+
+Create it with `dotnet new console -n WebAuthnByHand` and put this in `Program.cs`:
+
+```csharp
+using System.Buffers.Binary;
+using System.Buffers.Text;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+const string Origin = "https://login.photodrop.example";
+const string RpId = "photodrop.example";
+
+var authenticator = new ToyAuthenticator(RpId);
+var stored = new StoredCredential(authenticator.PublicKey, SignCount: 0);
+
+// 1. A normal sign-in.
+var challenge = RandomNumberGenerator.GetBytes(32);
+var clientData = ToyBrowser.ClientDataJson("webauthn.get", challenge, Origin);
+var (authData, sig) = authenticator.GetAssertion(clientData, userVerified: true);
+Console.WriteLine("clientDataJSON: " + Encoding.UTF8.GetString(clientData));
+Console.WriteLine("authenticatorData: " + Convert.ToHexString(authData));
+var result = AssertionVerifier.Verify(clientData, authData, sig, challenge, Origin, RpId, stored, out var count);
+Console.WriteLine($"1. Normal sign-in: {result}");
+stored = stored with { SignCount = count };
+
+// 2. Replaying the same response later, against a new challenge.
+var challenge2 = RandomNumberGenerator.GetBytes(32);
+Console.WriteLine($"2. Replay: {AssertionVerifier.Verify(clientData, authData, sig, challenge2, Origin, RpId, stored, out _)}");
+
+// 3. A look-alike site relays the real challenge. The browser writes the look-alike's origin.
+var challenge3 = RandomNumberGenerator.GetBytes(32);
+var phishedClientData = ToyBrowser.ClientDataJson("webauthn.get", challenge3, "https://photodrop-login.example");
+var (a3, s3) = authenticator.GetAssertion(phishedClientData, userVerified: true);
+Console.WriteLine($"3. Relayed through a look-alike origin: {AssertionVerifier.Verify(phishedClientData, a3, s3, challenge3, Origin, RpId, stored, out _)}");
+
+// 4. Tampering with one byte of the signed data.
+var challenge4 = RandomNumberGenerator.GetBytes(32);
+var clientData4 = ToyBrowser.ClientDataJson("webauthn.get", challenge4, Origin);
+var (a4, s4) = authenticator.GetAssertion(clientData4, userVerified: true);
+a4[32] |= 0x10;
+Console.WriteLine($"4. Flags changed after signing: {AssertionVerifier.Verify(clientData4, a4, s4, challenge4, Origin, RpId, stored, out _)}");
+
+// 5. Presence only, no PIN or biometric, while the server requires verification.
+var challenge5 = RandomNumberGenerator.GetBytes(32);
+var clientData5 = ToyBrowser.ClientDataJson("webauthn.get", challenge5, Origin);
+var (a5, s5) = authenticator.GetAssertion(clientData5, userVerified: false);
+Console.WriteLine($"5. Touch without verification: {AssertionVerifier.Verify(clientData5, a5, s5, challenge5, Origin, RpId, stored, out _)}");
+
+// 6. A key that is not the registered one.
+var other = new ToyAuthenticator(RpId);
+var challenge6 = RandomNumberGenerator.GetBytes(32);
+var clientData6 = ToyBrowser.ClientDataJson("webauthn.get", challenge6, Origin);
+var (a6, s6) = other.GetAssertion(clientData6, userVerified: true);
+Console.WriteLine($"6. Someone else's authenticator: {AssertionVerifier.Verify(clientData6, a6, s6, challenge6, Origin, RpId, stored, out _)}");
+
+// Plays the authenticator's part: holds one private key per relying party ID.
+public sealed class ToyAuthenticator
+{
+    private readonly ECDsa _key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    private uint _signCount;
+
+    public string RpId { get; }
+    public ToyAuthenticator(string rpId) => RpId = rpId;
+
+    public ECParameters PublicKey => _key.ExportParameters(includePrivateParameters: false);
+
+    // authenticatorData = SHA-256(rpId) | flags | signCount (big-endian)
+    public (byte[] AuthenticatorData, byte[] Signature) GetAssertion(byte[] clientDataJson, bool userVerified)
+    {
+        _signCount++;
+        var authData = new byte[37];
+        SHA256.HashData(Encoding.UTF8.GetBytes(RpId)).CopyTo(authData, 0);
+        byte flags = 0x01;                 // UP: user present
+        if (userVerified) flags |= 0x04;   // UV: user verified (PIN, fingerprint, face)
+        authData[32] = flags;
+        BinaryPrimitives.WriteUInt32BigEndian(authData.AsSpan(33), _signCount);
+
+        // The signature covers authenticatorData followed by SHA-256(clientDataJSON).
+        byte[] signed = [.. authData, .. SHA256.HashData(clientDataJson)];
+        var signature = _key.SignData(signed, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+        return (authData, signature);
+    }
+}
+
+// Plays the browser's part: it, not the page, writes the origin into clientDataJSON.
+public static class ToyBrowser
+{
+    public static byte[] ClientDataJson(string type, byte[] challenge, string origin) =>
+        JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            type,
+            challenge = Base64Url.EncodeToString(challenge),
+            origin,
+            crossOrigin = false
+        });
+}
+
+public sealed record StoredCredential(ECParameters PublicKey, uint SignCount);
+
+public static class AssertionVerifier
+{
+    public static string Verify(
+        byte[] clientDataJson, byte[] authData, byte[] signature,
+        byte[] expectedChallenge, string expectedOrigin, string expectedRpId,
+        StoredCredential credential, out uint newSignCount)
+    {
+        newSignCount = credential.SignCount;
+
+        using var doc = JsonDocument.Parse(clientDataJson);
+        var client = doc.RootElement;
+        if (client.GetProperty("type").GetString() != "webauthn.get")
+            return "fail: wrong type";
+        if (client.GetProperty("challenge").GetString() != Base64Url.EncodeToString(expectedChallenge))
+            return "fail: challenge does not match the one this server issued";
+        if (client.GetProperty("origin").GetString() != expectedOrigin)
+            return $"fail: origin {client.GetProperty("origin").GetString()} is not {expectedOrigin}";
+
+        if (!authData.AsSpan(0, 32).SequenceEqual(SHA256.HashData(Encoding.UTF8.GetBytes(expectedRpId))))
+            return "fail: rpIdHash is not SHA-256 of the expected RP ID";
+
+        byte flags = authData[32];
+        if ((flags & 0x01) == 0) return "fail: user not present";
+        if ((flags & 0x04) == 0) return "fail: user not verified";
+
+        using var key = ECDsa.Create(credential.PublicKey);
+        byte[] signed = [.. authData, .. SHA256.HashData(clientDataJson)];
+        if (!key.VerifyData(signed, signature, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence))
+            return "fail: bad signature";
+
+        uint counter = BinaryPrimitives.ReadUInt32BigEndian(authData.AsSpan(33, 4));
+        if ((counter != 0 || credential.SignCount != 0) && counter <= credential.SignCount)
+            return $"fail: counter {counter} did not increase past {credential.SignCount} (possible clone)";
+
+        newSignCount = counter;
+        return "ok";
+    }
+}
+```
+
+Run it with `dotnet run`:
+
+```text
+clientDataJSON: {"type":"webauthn.get","challenge":"OhzyU6tEWUROwi8JG3IOUNFcc8yyF9dnGWYMY0Uw08g","origin":"https://login.photodrop.example","crossOrigin":false}
+authenticatorData: F686CA0754265A6ECA7D621AFBA905D840F24F90D7B70D9103FBC6D69D705D440500000001
+1. Normal sign-in: ok
+2. Replay: fail: challenge does not match the one this server issued
+3. Relayed through a look-alike origin: fail: origin https://photodrop-login.example is not https://login.photodrop.example
+4. Flags changed after signing: fail: bad signature
+5. Touch without verification: fail: user not verified
+6. Someone else's authenticator: fail: bad signature
+```
+
+Read the authenticator data in that output against the byte table: the first 64 hex characters are the 32-byte SHA-256 of `photodrop.example`; the next byte, `05`, is the flags (`0x01` UP plus `0x04` UV); and `00000001` is the counter, 1, big-endian. Your challenge will differ, because it is random; the RP ID hash will be identical, because SHA-256 of the same text is always the same.
+
+What each case teaches:
+
+1. **The happy path** is a signature check plus a handful of equality checks. There is no secret on the server side.
+2. **Replay** fails because the server only accepts the challenge it issued for this ceremony. A captured response is worthless later.
+3. **The relay** fails on the origin, the Part 8 defence, even though the challenge, the key and the signature are all genuine.
+4. **Tampering** with any signed byte, here flipping the BS flag, breaks the signature.
+5. **Presence without verification** is rejected because this server requires UV.
+6. **A different authenticator** cannot produce a signature that the stored public key accepts.
+
+<Callout label="Watch out">
+Two details trip up hand-written verifiers. First, ECDSA signatures in WebAuthn are **ASN.1 DER-encoded** (the specification's signature formats section says so), while .NET's `ECDsa` defaults to the fixed-length IEEE P1363 format; hence `DSASignatureFormat.Rfc3279DerSequence`. Second, real responses deliver the public key as a COSE key inside CBOR at registration, which this toy skips by sharing `ECParameters` directly. That parsing, plus attestation formats, is a good reason to use a well-tested library in production, as Part 10 does.
+</Callout>
+
+## Common questions
+
+**If the server only stores public keys, what happens if PhotoDrop's database is stolen?**
+The attacker gets public keys and credential IDs. Public keys cannot be turned into private keys, and they cannot be used to sign in anywhere. Compare that with password hashes, which can be cracked when the passwords are weak (Part 2).
+
+**Does the fingerprint or face scan get sent to the website?**
+No. The biometric check happens entirely inside the device and only unlocks the private key. The website receives a signature and a flag saying the user was verified. It never learns which finger or what face, or even whether a PIN was used instead.
+
+**Is a passkey one factor or two?**
+With user verification, it combines possession of the device with a PIN or biometric checked by the device, so it counts as multifactor. Without user verification, it is only possession, like a security key used as a second factor.
+
+**What is the difference between a passkey and a FIDO2 security key?**
+A security key is a type of authenticator: a small hardware device. A passkey is a type of credential: a discoverable FIDO key pair. A security key can hold passkeys (device-bound ones); so can a phone, a laptop or a password manager.
+
+**Can one passkey be used for two different websites?**
+No. Each passkey is tied to one RP ID. Two related domains that want to share passkeys need special arrangements (WebAuthn calls them related origins), which not every platform supports yet.
+
+**Why is the challenge needed if every response is signed anyway?**
+A signature proves who signed, not when (Cryptography Part 10). Without a fresh challenge, a recorded response could be replayed forever. The challenge makes each response valid for one ceremony only.
+
+**Why does the server need to check the origin if the browser already refuses look-alike sites?**
+Defence in depth. The browser's RP ID rule stops a fake site from using the passkey; the server's origin check also catches mistakes such as an RP ID shared too widely, a compromised subdomain, or a non-browser client. The WebAuthn specification requires both.
+
+**Should a consumer app request attestation?**
+Usually not. It adds complexity, may reduce user privacy, and excludes synced passkeys, which are what most people use. Enterprises that must control which hardware is used are the main audience for attestation.
+
+**A synced passkey always reports a signature counter of zero. Is that broken?**
+No. A passkey shared across several devices cannot keep one increasing counter, so many providers report zero. The specification treats zero as "no counter", and verifiers skip the comparison when both values are zero.
+
+## Further reading
+
+- [Web Authentication: An API for accessing Public Key Credentials, Level 3](https://www.w3.org/TR/webauthn-3/): the W3C Recommendation; sections on authenticator data, flags, the signature counter and the relying party's verification steps
+- [Web Authentication API (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/Web_Authentication_API): the JavaScript API, JSON helpers, conditional mediation and server checks
+- [Passkeys (FIDO Alliance)](https://fidoalliance.org/passkeys/): the FIDO definition of passkeys, synced and device-bound
+- [NIST SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b.html): syncable authenticators and assurance levels
+- [Enable Web Authentication API (WebAuthn) passkeys in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/passkeys/?view=aspnetcore-10.0): Microsoft's explanation of attestation and assertion, used in Part 10
+- [Passkeys (FIDO2) authentication method in Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity/authentication/concept-authentication-passkeys-fido2): how an identity platform treats synced and device-bound passkeys

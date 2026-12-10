@@ -1,0 +1,283 @@
+---
+title: "Phishing resistance: why codes can be relayed and keys cannot"
+date: 2026-12-10
+status: written
+minutes: 14
+order: 8
+lead: "A fake sign-in page that forwards everything to the real one in real time defeats passwords, text codes, authenticator codes and push approvals alike. This part explains that relay idea at the level of concepts, shows what is missing from every one of those factors (binding to the real site), defines what 'phishing-resistant' means precisely, and then looks at the attack that remains even after a perfect sign-in: stealing the session cookie."
+---
+
+Part 7 ended with a table in which almost every second factor had a "Yes" in the column "Can a fake site relay it?". This part explains why that column matters more than any other, and what a factor has to do to get a "No".
+
+The content here is deliberately conceptual. It describes how relay attacks work so that you can design sign-in flows that resist them; it does not describe how to run one.
+
+## Classic phishing, and why MFA first helped
+
+Phishing in its oldest form is simple. An attacker sends Asha an email that looks like it comes from PhotoDrop: "Your storage is almost full, sign in to keep your photos". The link goes to `https://photodrop-login.example`, a site the attacker controls, which looks exactly like `https://login.photodrop.example`. Asha types her email address and password. The fake site saves them. Later, the attacker signs in to the real PhotoDrop with them.
+
+A second factor broke this classic version. When the attacker later tries the stolen password, the real site asks for a code that only arrives on Asha's phone, and the attacker is stuck. For years, that was enough.
+
+## The relay: an adversary in the middle
+
+Attackers adapted by removing the word "later". Instead of saving the password and using it afterwards, the fake site **forwards everything to the real site immediately**, and forwards the real site's responses back to Asha. This is called an **adversary-in-the-middle** (AiTM) attack, or a **reverse proxy phishing** attack: the fake site acts as a go-between, the way a reverse proxy sits in front of a web server (the HTTP topic's [Part 14](/notes/http/who-sits-in-the-middle) covers proxies).
+
+<Diagram title="A relay sits between the user and the real sign-in server">
+  <DiagramRow>
+    <DiagramNode title="Asha's browser" sub="thinks it is PhotoDrop" items="types password, types code, approves push" />
+    <DiagramArrow label="everything she sends" />
+    <DiagramNode title="Fake site" sub="photodrop-login.example" items="forwards both ways, keeps copies" />
+    <DiagramArrow label="forwarded as if from Asha" />
+    <DiagramNode title="Real sign-in server" sub="login.photodrop.example" items="sees a correct password and a correct code" />
+  </DiagramRow>
+</Diagram>
+
+Step by step, in concept:
+
+1. Asha opens the fake link. The fake site fetches the real sign-in page and shows it to her, so it looks perfect, because it **is** the real page, passed through.
+2. She types her password. The fake site passes it to the real server, which accepts it and asks for a second factor.
+3. The fake site shows her that request, again the real one passed through.
+4. Asha completes the second factor, whatever it is. A TOTP code is typed and forwarded. An SMS code is typed and forwarded. A push with number matching: the real server sends the number to the page, the fake site passes the page through, Asha sees the real number and types it into her phone in good faith.
+5. The real server is satisfied and responds with what every web sign-in ends with: a **session cookie** (the HTTP topic's [Part 8](/notes/http/cookies-and-sessions) explains cookies and sessions).
+6. The fake site keeps a copy of that cookie, then perhaps redirects Asha to the real PhotoDrop so nothing seems wrong.
+
+The attacker now holds a valid, fully authenticated session cookie, MFA and all. They do not need Asha's password or phone again until that session expires.
+
+## Why every typed or tapped factor fails here
+
+Look at what each factor actually proves:
+
+| Factor | What it proves to the server |
+| --- | --- |
+| Password | Someone typed the right password |
+| SMS, email or TOTP code | Someone typed the right code within the time window |
+| Push with number matching | The owner of the phone typed the number that the sign-in screen showed |
+
+None of these proves **which website the user was looking at** when they did it. A code is just six digits; it has no idea whether it was typed into `login.photodrop.example` or `photodrop-login.example`. The only thing standing between the user and the attacker is the user's ability to notice a wrong address, and convincing look-alike domains, swapped characters and urgent wording make that unreliable for everyone, including security professionals.
+
+<NoteToSelf>
+"Users should just check the address bar" sounds like a fix, but security that depends on every person noticing one wrong character, every time, on every device, while in a hurry, fails at scale. Phishing resistance is valuable precisely because it removes that judgement from the user.
+</NoteToSelf>
+
+## The missing ingredient: binding to the real site
+
+To beat a relay, the proof the user produces must **contain the identity of the site it was produced for**, in a way neither the user nor the fake site can change. Then a proof produced on the fake site says "this was for `photodrop-login.example`", and the real server rejects it.
+
+NIST SP 800-63B-4 describes two ways to achieve this:
+
+- **Verifier name binding.** The authenticator's output is tied to the name of the site that asked, such as its hostname. The site name is supplied by something the attacker cannot control, namely the **browser**, which knows for certain which address it is on. WebAuthn, the standard behind passkeys, works this way.
+- **Channel binding.** The authenticator's output is tied to the specific encrypted connection it travels over. If a relay sits in the middle, there are two different connections (Asha to the fake site, fake site to the real site), so the binding does not match. Client certificates in TLS (certificate-based authentication, sometimes called mutual TLS) work this way.
+
+Both rely on the same idea from Cryptography: a **digital signature** ([Part 10](/notes/cryptography/digital-signatures)) over data that includes something the attacker cannot forge.
+
+### The origin, from the browser
+
+The browser identifies a site by its **origin**: the scheme, host and port together, such as `https://login.photodrop.example`. The HTTP topic's [Part 10](/notes/http/same-origin-and-cors) introduced origins for the same-origin policy. Two facts make the origin trustworthy here:
+
+- A page cannot lie to its own browser about its origin. JavaScript on `photodrop-login.example` runs with that origin, whatever the page looks like.
+- The browser, not the page, writes the origin into the data that gets signed.
+
+Part 9 builds the whole passkey ceremony. For now, here is the single piece that defeats the relay. When a passkey signs in, the browser assembles a small JSON document, called the **client data**, which the authenticator's signature covers. It travels Base64URL-encoded (Cryptography [Part 2](/notes/cryptography/base64-and-base64url)). Decode two of them in PowerShell:
+
+```powershell
+function ConvertFrom-Base64Url([string]$text) {
+    $base64 = $text.Replace('-', '+').Replace('_', '/')
+    switch ($base64.Length % 4) { 2 { $base64 += '==' } 3 { $base64 += '=' } }
+    [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($base64))
+}
+
+$real = 'eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiT2h6eVU2dEVXVVJPd2k4SkczSU9VTkZjYzh5eUY5ZG5HV1lNWTBVdzA4ZyIsIm9yaWdpbiI6Imh0dHBzOi8vbG9naW4ucGhvdG9kcm9wLmV4YW1wbGUiLCJjcm9zc09yaWdpbiI6ZmFsc2V9'
+$fake = 'eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiT2h6eVU2dEVXVVJPd2k4SkczSU9VTkZjYzh5eUY5ZG5HV1lNWTBVdzA4ZyIsIm9yaWdpbiI6Imh0dHBzOi8vcGhvdG9kcm9wLWxvZ2luLmV4YW1wbGUiLCJjcm9zc09yaWdpbiI6ZmFsc2V9'
+
+ConvertFrom-Base64Url $real | ConvertFrom-Json | Format-List
+(ConvertFrom-Base64Url $fake | ConvertFrom-Json).origin
+```
+
+```text
+type        : webauthn.get
+challenge   : OhzyU6tEWUROwi8JG3IOUNFcc8yyF9dnGWYMY0Uw08g
+origin      : https://login.photodrop.example
+crossOrigin : False
+
+https://photodrop-login.example
+```
+
+Both carry the **same challenge**: the random value the real server issued, which the relay passed along. The difference is the `origin` field, written by Asha's browser. The real server checks that field against its own origin and rejects the second one. The attacker cannot edit it, because the signature covers it, and the private key that made the signature never left Asha's device.
+
+In practice the attack fails even earlier. A passkey is created for one site name (its **relying party ID**, Part 9), and the browser refuses to use it on a page whose address does not match that name. On the fake site, Asha's PhotoDrop passkey is simply not offered. The server-side origin check is the second lock on the same door.
+
+## What "phishing-resistant" means precisely
+
+NIST SP 800-63B-4 defines phishing resistance as the ability of the authentication protocol to prevent the disclosure of authentication secrets and valid authenticator outputs to an impostor site **without relying on the vigilance of the user**. It then states plainly that methods where the user manually enters an output, such as one-time codes and out-of-band codes, **shall not be considered phishing-resistant**.
+
+That gives a clean test:
+
+| Question | Phishing-resistant if... |
+| --- | --- |
+| Does the user type, read or approve something that could be shown by any page? | No |
+| Is the proof bound to the site's name or the connection, by software the attacker does not control? | Yes |
+| Does the proof involve a private key the user cannot export or reveal by mistake? | Yes |
+
+How this maps onto real methods:
+
+| Method | Phishing-resistant? | Why |
+| --- | --- | --- |
+| Password | No | Typed; works on any page |
+| SMS, voice, email codes | No | Typed |
+| TOTP | No | Typed |
+| Push with number matching | No | The number can be shown by a relaying page |
+| Passkeys (WebAuthn) | Yes | Origin and site name bound by the browser, signed by a device key |
+| FIDO2 security keys | Yes | The same protocol, key on dedicated hardware |
+| Certificate-based authentication | Yes | Key in the TLS handshake, bound to the connection |
+| Windows Hello for Business | Yes | Device-bound key pair used through a protocol bound to the sign-in service |
+
+NIST ties this to assurance levels from Part 5: services at AAL2 **must offer** at least one phishing-resistant option, and AAL3 **requires** one. Microsoft's guidance lists Windows Hello for Business, platform credentials on macOS, synced passkeys, FIDO2 security keys, passkeys in Microsoft Authenticator and certificate-based authentication as its phishing-resistant methods (Part 12).
+
+<Callout label="Watch out">
+Offering a phishing-resistant method is not the same as requiring it. If Asha has a passkey but her account also accepts a password plus an SMS code, a relaying page can simply show the "Sign in another way" option and steer her to the weaker method. Phishing resistance only protects an account when the weaker methods are turned off for it, or when the sensitive resource demands the strong one. Entra calls that requirement an **authentication strength** (Part 12).
+</Callout>
+
+## After sign-in: the cookie is the new target
+
+Suppose PhotoDrop now requires passkeys and the relay attack fails. Attackers move to the next weakest point: **the session that exists after a successful sign-in**.
+
+Every web sign-in ends with the server handing the browser a session cookie (or, for APIs, a token). From then on, that cookie **is** the user, as far as the server is concerned. Whoever presents it is treated as signed in. That makes it a **bearer** credential, the same idea as the bearer tokens in the JWT topic.
+
+Ways a cookie gets stolen without any phishing of the sign-in:
+
+- **Infostealer malware** on the user's computer reads the browser's cookie store and uploads it.
+- **A relay against a different, phishable sign-in**, such as a partner site that still uses passwords and codes, if the cookie or token is shared.
+- **Cross-site scripting** reading a cookie that was not marked `HttpOnly`, or a token stored in JavaScript-readable storage (JWT topic, [Part 8](/notes/jwt/where-the-client-keeps-the-token)).
+- **Logs, crash dumps and support tickets** that captured a `Cookie` header.
+
+### Seeing it on your own machine
+
+A tiny ASP.NET Core app makes the point concrete. It uses cookie authentication, signs in Asha with one endpoint (standing in for a full sign-in with MFA), and protects another:
+
+```csharp
+using System.Security.Claims;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
+    .AddCookie(options =>
+    {
+        options.Cookie.Name = "photodrop.session";
+        options.Cookie.HttpOnly = true;
+        options.Cookie.SecurePolicy = CookieSecurePolicy.Always;
+        options.Cookie.SameSite = SameSiteMode.Lax;
+        options.ExpireTimeSpan = TimeSpan.FromHours(8);
+    });
+builder.Services.AddAuthorization();
+
+var app = builder.Build();
+app.UseAuthentication();
+app.UseAuthorization();
+
+// Stands in for a full sign-in with password and a second factor.
+app.MapPost("/signin", async (HttpContext context) =>
+{
+    var identity = new ClaimsIdentity(
+        [new Claim(ClaimTypes.NameIdentifier, "user-1042"), new Claim(ClaimTypes.Name, "Asha Rahman"),
+         new Claim("amr", "pwd"), new Claim("amr", "otp")],
+        CookieAuthenticationDefaults.AuthenticationScheme);
+    await context.SignInAsync(new ClaimsPrincipal(identity));
+    return Results.Ok("Signed in");
+});
+
+app.MapGet("/me", (ClaimsPrincipal user) =>
+    Results.Ok(new { id = user.FindFirstValue(ClaimTypes.NameIdentifier), name = user.Identity!.Name }))
+   .RequireAuthorization();
+
+app.Run();
+```
+
+Create it with `dotnet new web -n CookieLab`, replace `Program.cs`, run it with `dotnet run --urls https://localhost:7600`, and in a second PowerShell window:
+
+```powershell
+# Sign in and look at the cookie the server sets
+curl.exe -sk -i -X POST https://localhost:7600/signin
+
+# Without the cookie: redirected to a sign-in page
+curl.exe -sk -o NUL -w "%{http_code}`n" https://localhost:7600/me
+
+# With only the copied cookie, from a "different machine"
+curl.exe -sk -H "Cookie: photodrop.session=PASTE-THE-VALUE-HERE" https://localhost:7600/me
+```
+
+```text
+HTTP/1.1 200 OK
+Set-Cookie: photodrop.session=CfDJ8OCDpI2Zfr9Gnor3KoM9tovn0ahzh9fck1g64zo...; path=/; secure; samesite=lax; httponly
+
+302
+{"id":"user-1042","name":"Asha Rahman"}
+```
+
+No password, no second factor, no passkey: one header was enough. `HttpOnly` stopped scripts in the page from reading the cookie, which is valuable against cross-site scripting, but it does nothing against malware that reads the browser's files or against a relay that receives the `Set-Cookie` header directly. Stop the app with Ctrl+C when finished.
+
+## Defences after sign-in
+
+No single control solves session theft today, so several are layered:
+
+| Defence | What it does | Limits |
+| --- | --- | --- |
+| Short sessions and sign-in frequency | A stolen cookie works for hours, not months | More prompts for real users |
+| Re-authentication for sensitive actions | Changing the email address, adding a new passkey, exporting all photos requires a fresh sign-in | Only protects those actions |
+| Invalidate sessions on important changes | A password reset or a removed factor ends every existing session (Identity's security stamp, Part 4) | Only after someone notices |
+| Signals and anomaly checks | A cookie suddenly used from a new country or device type triggers re-authentication or revocation | Attackers route traffic through the victim's region |
+| Device-bound sessions | The session is tied to a private key that stays on the device; a copied cookie alone is useless | Needs browser and platform support |
+| Sender-constrained tokens | For APIs, an access token is only accepted together with proof of a key the client holds | Needs client and server support |
+
+The last two rows apply the passkey idea to the session itself: replace "whoever holds this value" with "whoever can sign with this key".
+
+- **Device Bound Session Credentials** (DBSC) is a draft specification being developed in the W3C's web application security group. The browser creates a key pair for a site's session, keeps the private key in secure hardware where possible, and periodically proves possession so the server can keep refreshing a short-lived cookie. A copied cookie expires quickly and cannot be refreshed elsewhere. Check current browser support before planning around it.
+- **DPoP** (Demonstrating Proof of Possession, RFC 9449) and mutual-TLS-bound tokens (RFC 8705) do the same for OAuth access tokens. The OAuth topic's [Part 11](/notes/oauth/oauth-21-and-security-advice) explains both.
+- **Microsoft Entra token protection** is a Conditional Access session control that only accepts sign-in session tokens bound to a registered device. At the time of writing, Microsoft documents it as generally available for native applications on Windows, iOS and iPadOS, and macOS, with browser-based support in preview for selected web apps.
+
+<Callout label="Why it matters">
+Phishing-resistant sign-in and session protection solve different problems. A passkey guarantees that the person who signed in was on the real site with the real device. It says nothing about who holds the cookie an hour later. A complete design needs both: strong sign-in, then short, revocable and ideally device-bound sessions.
+</Callout>
+
+## Putting it together for PhotoDrop
+
+| Threat | Defence |
+| --- | --- |
+| Password reused from a breach | Any second factor (Part 7) |
+| Push bombing | Number matching, push limits (Part 7) |
+| Real-time relay through a fake site | Passkeys, required rather than merely offered (Parts 9 and 10) |
+| Steering the user to a weaker method | Turn off phishable methods for the account, or require phishing-resistant strength for sensitive actions (Part 12) |
+| Stolen session cookie | `HttpOnly` and `Secure` cookies, short sessions, re-authentication for sensitive actions, session invalidation, device-bound sessions where supported |
+| Losing the passkey device | Recovery that does not reopen the phishable path (Part 11) |
+
+## Common questions
+
+**If number matching makes the user look at the screen, why is it not phishing-resistant?**
+Because the screen the user looks at can be the attacker's relay, which displays the real number from the real server. Number matching proves the user saw the sign-in screen; it cannot prove which website that screen belonged to.
+
+**Can a relaying site just pass the passkey request through as well?**
+It can pass the server's challenge along, but the browser on the fake site either refuses to use the PhotoDrop passkey at all (the site name does not match) or, in any case, writes the fake origin into the signed client data. The real server sees the wrong origin and rejects it. The relay has nothing it can edit.
+
+**Is HTTPS on the real site not enough to stop this?**
+No. The fake site has its own valid HTTPS certificate for its own domain. HTTPS proves you are talking privately to the site in the address bar; it does not prove that the address bar shows the site you meant to visit.
+
+**Does a passkey stop malware on the user's computer?**
+It stops malware from stealing a reusable secret, because there is none to steal: the private key stays inside the authenticator. Malware that controls the browser can still act during a session or steal the session cookie afterwards, which is why session protections matter too.
+
+**Are client certificates phishing-resistant as well?**
+Yes, when the certificate's private key is used in the TLS handshake with the real server. A relay creates a separate connection, so it cannot present the user's certificate to the real server. The difficulty with certificates is distribution and management, not resistance.
+
+**If cookies can be stolen, should the session be stored somewhere else?**
+Where it is stored changes which attacks can reach it. An `HttpOnly`, `Secure`, `SameSite` cookie is still the safest default for browsers because scripts cannot read it. The JWT topic's Part 8 compares the options. Against malware that reads files, only binding the session to a device key helps.
+
+**What does the attacker need for an adversary-in-the-middle attack to succeed?**
+A convincing domain, a way to get the user to it, and a user whose account accepts at least one phishable method. Requiring phishing-resistant methods removes the third ingredient, which is the one a service controls.
+
+## Further reading
+
+- [NIST SP 800-63B-4: Authentication and Authenticator Management](https://pages.nist.gov/800-63-4/sp800-63b.html): the definitions of phishing resistance, channel binding and verifier name binding
+- [Microsoft Entra authentication overview](https://learn.microsoft.com/en-us/entra/identity/authentication/overview-authentication): Microsoft's list of phishing-resistant methods and why remote phishing defeats codes
+- [Web Authentication: Level 3 (W3C)](https://www.w3.org/TR/webauthn-3/): the standard whose client data carries the origin
+- [Device Bound Session Credentials (W3C draft)](https://w3c.github.io/webappsec-dbsc/): binding browser sessions to a device key
+- [Token protection in Conditional Access](https://learn.microsoft.com/en-us/entra/identity/conditional-access/concept-token-protection): Entra's device-bound session tokens
+- [Protecting tokens in Microsoft Entra](https://learn.microsoft.com/en-us/entra/identity/devices/protecting-tokens-microsoft-entra-id): defence in depth against token theft
+- [RFC 9449: OAuth 2.0 Demonstrating Proof of Possession (DPoP)](https://datatracker.ietf.org/doc/html/rfc9449): sender-constrained access tokens

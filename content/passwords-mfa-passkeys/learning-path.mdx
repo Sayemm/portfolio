@@ -1,0 +1,140 @@
+---
+title: "Learning path: passwords, MFA and passkeys"
+date: 2026-12-10
+status: written
+minutes: 9
+order: 0
+lead: "The map for this topic: how a person proves who they are to a sign-in server, from stored password hashes through one-time codes to passkeys. It shows where the topic sits next to Cryptography and OAuth, what each of the thirteen parts covers, and which hands-on labs you build along the way."
+---
+
+Every sign-in system answers one question: **is the person at the keyboard really the owner of this account?** The answer is never certain. A password can be guessed, a code can be read over someone's shoulder, a phone can be stolen. What a good system does is make the answer *very likely* to be right, and make the wrong answer expensive for an attacker.
+
+This topic is about that question, from the developer's side. It covers how sign-in gets attacked, how to store and check passwords properly, how to build the flows around them (forgot password, lockout, rate limits), what multi-factor authentication really means, and how passkeys remove the shared secret altogether. Everything is shown in C# on .NET 10, with ASP.NET Core Identity as the framework, and with PowerShell for the experiments.
+
+The same two rules as every series in this notebook apply. **No forward references**: no part leans on a term an earlier part has not built. And **no permanent black boxes**: when a part says "the library does X", some part opens X at least once. Two examples from this topic: Part 2 takes apart the exact bytes that ASP.NET Core Identity stores for a password, and Part 6 computes the six-digit code an authenticator app shows, by hand, and checks it against the official test values.
+
+## Where this topic sits
+
+Three earlier topics meet here.
+
+**Cryptography** gave you the building blocks. [Part 4](/notes/cryptography/randomness) made secret tokens from `RandomNumberGenerator`. [Part 6](/notes/cryptography/hashing-passwords) explained why passwords are stored with a salted, deliberately slow hash such as PBKDF2, and showed the string that ASP.NET Core Identity produces. [Part 7](/notes/cryptography/hmac) built HMAC, the keyed hash that sits at the heart of authenticator codes. [Part 10](/notes/cryptography/digital-signatures) explained digital signatures, which are what a passkey uses. This topic uses all four and does not repeat them, beyond a short recap with a link.
+
+**HTTP** gave you cookies and sessions ([Part 8](/notes/http/cookies-and-sessions)): after a successful sign-in, a cookie is what keeps the person signed in. Several attacks in this topic target that cookie rather than the password.
+
+**OAuth and OpenID Connect** is the neighbouring topic, and the two are easy to confuse. The difference is worth fixing in your head now:
+
+| | OAuth and OpenID Connect | Passwords, MFA and passkeys |
+| --- | --- | --- |
+| Question it answers | What may this app do, on whose behalf? | Is this person really the account owner? |
+| Where it happens | Between apps, the sign-in server and APIs | Between the person and the sign-in server |
+| What it produces | Access tokens, ID tokens | A successful sign-in, usually a session cookie at the sign-in server |
+| PhotoDrop example | PrintShop asks for permission to read Asha's albums | Asha proves she is Asha at `login.photodrop.example` |
+
+OAuth deliberately leaves the "prove who you are" step to the sign-in server. When the OAuth topic's authorization code flow says "the user signs in", this topic is what happens inside that sentence. The two meet at one point: OpenID Connect can report *how* the person signed in (for example, whether a second factor was used), which only makes sense once you know what the methods are.
+
+<Diagram title="Where this topic fits in a sign-in">
+  <DiagramRow>
+    <DiagramNode title="The person" sub="Asha" items="password, phone, passkey" />
+    <DiagramArrow label="proves who she is" />
+    <DiagramNode title="Sign-in server" sub="login.photodrop.example" items="this topic" />
+    <DiagramArrow label="issues tokens" />
+    <DiagramNode title="Apps and APIs" sub="PrintShop, PhotoDrop API" items="OAuth and JWT topics" />
+  </DiagramRow>
+</Diagram>
+
+## The running example: PhotoDrop
+
+PhotoDrop is the fictional photo-upload service used across the notebook. Its sign-in server is `https://login.photodrop.example`, its web app `https://photodrop.example`. The demo user is **Asha Rahman** (`user-1042`, role `member`). A second user, **Ben Okafor** (`user-2077`), appears when a part needs a victim or a second account.
+
+PhotoDrop starts this topic with a password-only sign-in page and ends it with passkeys, authenticator apps, a safe recovery process and sensible limits. Each part adds one piece.
+
+## The parts
+
+<Diagram title="Three stages">
+  <DiagramRow>
+    <DiagramNode title="Passwords done right" sub="Parts 1-4" items="attacks, storage, rules, flows" />
+    <DiagramArrow label="then" />
+    <DiagramNode title="A second factor" sub="Parts 5-8" items="factors, TOTP, weaker factors, phishing" />
+    <DiagramArrow label="then" />
+    <DiagramNode title="Beyond passwords" sub="Parts 9-12" items="passkeys, recovery, Entra" />
+  </DiagramRow>
+</Diagram>
+
+### Stage 1: passwords done right
+
+**Part 1: [How sign-in gets attacked](/notes/passwords-mfa-passkeys/how-sign-in-gets-attacked).** Before building defences, a map of the attacks: phishing, adversary-in-the-middle proxies, credential stuffing, password spraying, brute force, keyloggers and infostealers, SIM swap, MFA fatigue and session cookie theft. Each is explained at the level of ideas, never as instructions, and the part ends with a table that pairs every attack with its defence and the part that builds it.
+
+**Part 2: [Storing passwords properly](/notes/passwords-mfa-passkeys/storing-passwords-properly).** A short recap of Cryptography Part 6, then ASP.NET Core Identity's `PasswordHasher<TUser>` opened up: the stored format byte by byte, the version byte, the iteration count and why it is lower than current advice, `PasswordVerificationResult.SuccessRehashNeeded`, upgrading hashes on sign-in, migrating hashes from an old system, and adding a pepper.
+
+**Part 3: [Password rules that help](/notes/passwords-mfa-passkeys/password-rules-that-help).** What NIST SP 800-63B-4 actually requires (length over composition rules, no forced periodic changes, a blocklist), a breached-password check against the Have I Been Pwned range API built by hand in PowerShell and C# (and why it never sends your password), throttling versus lockout, and Identity's `PasswordOptions` and `LockoutOptions` set to match.
+
+**Part 4: [Sign-in flows done right](/notes/passwords-mfa-passkeys/sign-in-flows-done-right).** The flows around the password: user enumeration through messages and timing, password reset tokens (single use, short-lived, safe at rest) and Identity's token providers, email confirmation, signing out every other session after a reset with the security stamp, and rate limiting with the ASP.NET Core rate limiter. Everything is tested against a small running app.
+
+### Stage 2: a second factor
+
+**Part 5: [What MFA means](/notes/passwords-mfa-passkeys/what-mfa-means).** The three kinds of factor (something you know, have, are), why two passwords are not MFA, NIST's authenticator assurance levels AAL1 to AAL3, step-up authentication before sensitive actions, and "remember this device" with its risks.
+
+**Part 6: [TOTP by hand: the six digits in an authenticator app](/notes/passwords-mfa-passkeys/totp-by-hand).** HOTP (RFC 4226) and TOTP (RFC 6238) computed by hand in PowerShell and C#: the Base32 secret, the counter, HMAC-SHA1, dynamic truncation. Checked against the official test vectors. Then the `otpauth://` URI behind the QR code, clock drift windows, replay protection, and how ASP.NET Core Identity's authenticator support works inside (including what it does not do).
+
+**Part 7: [Weaker second factors: SMS, email, push and recovery codes](/notes/passwords-mfa-passkeys/weaker-second-factors).** Text messages and voice calls (SIM swap, interception), email codes, push approvals and number matching, MFA fatigue, and recovery codes done properly: random, hashed and single-use.
+
+**Part 8: [Phishing resistance: why codes can be relayed and keys cannot](/notes/passwords-mfa-passkeys/phishing-resistance).** Why every code and every push can be relayed by a fake site sitting between the person and the real one (explained as a concept, never as tooling), what binding a sign-in to the real site's origin means, what "phishing-resistant" means precisely, and the attack that remains after a perfect sign-in: theft of the session cookie, shown with a small cookie lab, and the defences against it.
+
+### Stage 3: beyond passwords
+
+**Part 9: [Passkeys and WebAuthn, ceremony by ceremony](/notes/passwords-mfa-passkeys/passkeys-and-webauthn).** A key pair per site; the registration and authentication ceremonies step by step; the challenge, the `rpId` and the origin check; user presence versus user verification; platform authenticators, phones and security keys; synced versus device-bound passkeys; attestation in brief; the signature counter; how the names FIDO2, CTAP and WebAuthn fit together; and a sign-in verified by hand in a C# console app.
+
+**Part 10: [Passkeys in ASP.NET Core Identity on .NET 10](/notes/passwords-mfa-passkeys/passkeys-in-aspnet-core).** Passkey support in ASP.NET Core Identity on .NET 10, the browser's `navigator.credentials.create` and `navigator.credentials.get` calls, the server-side options and verification, how credentials are stored, and testing with the WebAuthn virtual authenticator in Edge DevTools.
+
+**Part 11: [Account recovery: the way in that attackers prefer](/notes/passwords-mfa-passkeys/account-recovery).** Recovery as the weakest link in any sign-in system: recovery codes, registering several passkeys, re-verification, support-desk social engineering, cooling-off periods and notifications.
+
+**Part 12: [How Microsoft Entra does it](/notes/passwords-mfa-passkeys/how-entra-does-it).** The same ideas in Microsoft Entra: security defaults, the authentication methods policy, Microsoft Authenticator (push with number matching, passkeys), FIDO2 security keys, Conditional Access authentication strengths, passwordless sign-in, the Temporary Access Pass for bootstrapping and recovery, reading `amr` and the sign-in logs, the policy read with Microsoft Graph PowerShell, and the sign-in options for customer-facing apps in External ID. It links to the [Azure identity](/notes/azure-identity/tenants) and [customer identity](/notes/customer-identity/learning-path) topics for setup details.
+
+## The labs
+
+The hands-on parts build small, throwaway programs on your own machine. None of them is meant for production; each exists to make one idea visible.
+
+| Lab | Parts | What it is |
+| --- | --- | --- |
+| PowerShell snippets | 2, 3, 6 | Decode an Identity hash, query the breached-password API, compute a TOTP code, all in the Windows PowerShell that ships with Windows |
+| `PwLab` console app | 2, 3 | `PasswordHasher<TUser>` taken apart, rehash on upgrade, a legacy-hash migration, a pepper, a breached-password checker |
+| `PhotoDrop.SignIn` minimal API | 4, 5, 6 | ASP.NET Core Identity with an in-memory database: sign-in, forgot and reset password, lockout, rate limits, authenticator setup |
+| `TotpLab` console app | 6 | HOTP and TOTP from scratch, Base32, a verifier with a drift window and replay protection |
+| `CookieLab` minimal API | 8 | A signed-in session cookie, and what a copied cookie can do |
+| `WebAuthnByHand` console app | 9 | A toy authenticator, browser and verifier that run a passkey sign-in by hand |
+| `PhotoDrop.Web` Blazor app | 10, 11 | The .NET 10 Identity template with passkeys configured, then a clean account recovery |
+
+You need the .NET 10 SDK, a code editor (VS Code or Visual Studio), Windows PowerShell 5.1 or PowerShell 7, and Microsoft Edge. An authenticator app on your phone (Microsoft Authenticator or any other) is useful for Part 6.
+
+## How to read it
+
+Parts 1 to 4 stand on their own and are worth reading even if you never add a second factor: most real sign-in bugs live in the flows around the password, not in the hash. Parts 5 to 8 build on each other closely; read them in order. Parts 9 and 10 can be read straight after Part 5 if passkeys are your main interest, but Part 8 explains *why* passkeys matter, so it is worth the detour.
+
+Each part ends with the questions a beginner usually asks at that point, and with the sources it used. The sources are primary ones wherever possible: NIST SP 800-63B-4, the RFCs, the OWASP cheat sheets, Microsoft Learn and the ASP.NET Core source code.
+
+## Common questions
+
+**Is this topic still needed when an app uses Microsoft Entra or another identity provider for sign-in?**
+You need less of the building, but all of the understanding. Choosing settings in Entra (which methods to allow, whether to require phishing-resistant MFA, how recovery works) is only sensible if you know what each option protects against. Parts 1, 5, 7, 8 and 12 matter most in that case.
+
+**Is this the same as the OAuth topic?**
+No. OAuth answers "what may this app do for this person?" and leaves the act of signing in to the sign-in server. This topic is about that act. The two meet when an ID token reports how the person authenticated.
+
+**Why start with passwords if passkeys are better?**
+Because most systems will accept passwords for years yet, and because the weaknesses of passwords explain every design decision in MFA and passkeys. Passkeys are easier to understand once you have seen what they fix.
+
+**Is cryptography needed first?**
+Cryptography Parts 4, 6, 7 and 10 are the ones this topic relies on: randomness, password hashing, HMAC and signatures. Each part here links back where it uses one of them.
+
+**Is any of this offensive security?**
+No. Attacks are explained so that defences make sense, at the level of ideas. No part gives instructions or tools for attacking a real system.
+
+**What version of .NET does the code target?**
+.NET 10 and ASP.NET Core Identity 10. Where a default value matters (an iteration count, a time window), the part says where it was checked in the source code or documentation, so you can recheck it on a newer version.
+
+## Further reading
+
+- [NIST SP 800-63B-4: Authentication and Authenticator Management](https://pages.nist.gov/800-63-4/sp800-63b.html): the US guidance this topic follows for passwords and assurance levels
+- [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html): practical rules for sign-in pages
+- [Introduction to Identity on ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/identity): the framework used throughout
+- [OWASP Multifactor Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Multifactor_Authentication_Cheat_Sheet.html): factor types and implementation advice

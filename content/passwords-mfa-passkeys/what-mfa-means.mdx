@@ -1,0 +1,219 @@
+---
+title: "What MFA means"
+date: 2026-12-10
+status: written
+minutes: 13
+order: 5
+lead: "Multi-factor authentication is more than 'a password and something else'. This part defines the three kinds of factor, shows why two secrets of the same kind add little, reads NIST's three authenticator assurance levels, and builds two things every MFA system needs in ASP.NET Core Identity: step-up authentication before sensitive actions, and 'remember this device' with its risks understood."
+---
+
+Parts 1 to 4 made the password as strong as a password can be: stored with a slow hash, checked against breaches, protected by limits, surrounded by careful flows. And Part 1 listed the attacks that none of that stops: a phishing page, a keylogger, a password reused from another site's leak. In each case the attacker ends up with the correct password, and a password-only system cannot tell them apart from the real owner.
+
+The answer is to ask for more than one kind of proof. This part defines what that means precisely, because "MFA" is used loosely, and several setups that look like MFA are not.
+
+## Factors: know, have, are
+
+An **authentication factor** is a category of evidence that a person is who they claim to be. There are three:
+
+| Factor | Also called | Examples | What it takes to steal |
+| --- | --- | --- | --- |
+| **Something you know** | Knowledge | Password, PIN, passphrase | Learning the secret: phishing, guessing, a leak, watching someone type |
+| **Something you have** | Possession | Phone with an authenticator app, hardware security key, smart card | Getting the object, or a copy of the secret inside it |
+| **Something you are** | Inherence | Fingerprint, face, voice | A physical copy, or tricking a sensor |
+
+**Multi-factor authentication** (MFA) means proving identity with evidence from **at least two different factors**. **Two-factor authentication** (2FA) is the common case of exactly two. A password plus a code from an authenticator app is 2FA: the password is something you know, and the code proves you have the phone that holds the app's secret.
+
+NIST uses a slightly different word that is useful here. An **authenticator** is the thing a person uses to prove their identity: a password, an authenticator app, a security key. Some authenticators carry one factor; some carry two at once. A passkey on a phone that is unlocked with a fingerprint is a **multi-factor authenticator**: possession of the phone and the fingerprint (or the phone's PIN) used to unlock its key, in one step. Part 9 covers passkeys.
+
+### Why the factors must be different
+
+The whole point of MFA is that each factor fails in a **different way**, so one attack does not break both. Look at the "steal it" column again: phishing gets a password but not a phone; a stolen phone gives a device but not the PIN that unlocks it.
+
+Two things of the same kind fail together. A password plus a security question ("your first school") is two pieces of knowledge. A phishing page can ask for both; a keylogger records both; a database leak exposes both (and security answers are usually stored with weaker protection than passwords). That setup is sometimes called "two-step" sign-in, but it is not multi-factor, and the OWASP MFA Cheat Sheet says plainly that requiring several instances of the same factor does not count.
+
+<NoteToSelf>Two steps are not two factors. A password then a security question is one factor asked twice. MFA needs evidence of different kinds, so that one attack cannot collect both.</NoteToSelf>
+
+Less obvious ways the factors end up depending on each other:
+
+- **A code sent by email, when the email account uses the same password.** If Asha reuses her PhotoDrop password for her mailbox, the attacker who has the password can read the code. The second factor collapsed into the first.
+- **An authenticator app on the same laptop that holds the saved password.** Malware that takes over the laptop gets both. A separate phone keeps them apart.
+- **A recovery flow that skips the second factor.** If "forgot password" resets the account with only an email link, MFA protects the front door while the back door stays single-factor. Part 11 returns to this.
+
+### What about location and behaviour?
+
+Sign-in systems also look at **signals**: the IP address, the country, the device, the time of day, how fast the person types. These are useful for deciding *when* to ask for more proof (an unknown device in a new country is suspicious), and Part 12 shows Entra doing exactly that. But they are not factors. The OWASP cheat sheet is explicit: location and behaviour inform risk decisions; they do not count as MFA on their own. An attacker can use a proxy in the right country.
+
+### A word on biometrics
+
+"Something you are" is the factor people misunderstand most. A fingerprint is not a secret: it is left on every glass you touch, and a face is on every photo. It also cannot be changed if it leaks. So a server should never receive a fingerprint and compare it, the way it compares a password.
+
+What modern devices do instead is **match locally**: the fingerprint or face is checked by the phone or laptop itself, and a successful match **unlocks a key stored on that device**. The server never sees the biometric; it sees a signature made with the key (Part 9). That is why NIST allows biometrics only in combination with a physical authenticator, never alone over a network. When you use Windows Hello or Face ID with a passkey, the biometric is one factor (are) and the device holding the key is the other (have).
+
+## Authenticator assurance levels
+
+Not every MFA setup is equally strong, and not every action needs the strongest. NIST SP 800-63B-4 (introduced in Part 3) grades sign-in into three **authenticator assurance levels** (AALs): how confident the server can be that the person signing in controls the account's authenticators.
+
+| | AAL1 | AAL2 | AAL3 |
+| --- | --- | --- | --- |
+| NIST's description | Basic confidence | High confidence | Very high confidence |
+| Factors | One is enough (MFA should be offered) | Two distinct factors | Two distinct factors, one a cryptographic key in hardware |
+| Typical authenticators | Password alone; a single-factor code | Password plus authenticator app; a passkey | A device-bound passkey or security key, unlocked with a PIN or biometric |
+| Replay resistance | Not required | At least one authenticator must resist replay | Required |
+| Phishing resistance | Not required | Must be **offered** as an option | **Required** |
+| Re-authenticate after | 30 days at most (recommended) | 24 hours overall, 1 hour of inactivity (recommended) | 12 hours overall (required), 15 minutes of inactivity (recommended) |
+
+Three terms in that table:
+
+- **Replay resistance**: a captured proof cannot be used again. A password is not replay-resistant (it works every time); a one-time code is, once the server refuses reuse (Part 6 builds that).
+- **Phishing resistance**: a fake site cannot collect a proof it can use on the real site. Codes typed by a person are not phishing-resistant, however short-lived. Part 8 explains why and what is.
+- **Device-bound** versus **synced**: a key that cannot leave the hardware it was made in, versus a passkey copied between a person's devices through their cloud account. NIST says syncable authenticators shall not be used at AAL3, because the key exists in more than one place. Parts 9 and 12 come back to this distinction.
+
+How this maps to PhotoDrop:
+
+| Action | Sensible level | Why |
+| --- | --- | --- |
+| Browse your own albums | AAL1 or AAL2 | Private, but low harm if exposed briefly |
+| Share an album publicly, change the account email, turn off MFA | AAL2, recently confirmed | These hand control or data to someone else |
+| An administrator viewing any user's photos | AAL3 | One compromised admin account exposes every user |
+
+The AALs are written for US government services, but the structure is useful everywhere: decide which actions matter, and require proportionate proof for each.
+
+## Step-up authentication
+
+**Step-up authentication** means asking for stronger or fresher proof **at the moment of a sensitive action**, rather than at sign-in. Asha signs in once with her password in the morning; when she tries to change her account email in the afternoon, PhotoDrop asks for her password and an authenticator code again.
+
+Why not just require everything at sign-in? Two reasons:
+
+- **Sessions outlive their proof.** Part 1 showed session cookies being stolen by malware or relayed by a fake page. A stolen cookie carries whatever the sign-in proved, hours later. Asking again before a dangerous action means the cookie alone cannot change the email address, turn off MFA or delete the account.
+- **Friction should match risk.** Asking for a second factor on every page view would be unbearable. Asking only when the stakes are high keeps the common path easy.
+
+OWASP's Authentication Cheat Sheet lists the classic candidates: changing the password or email, changing or removing MFA methods, viewing or changing payment details, and acting as an administrator. It also recommends issuing a fresh session after re-authentication.
+
+### Step-up in ASP.NET Core Identity
+
+Identity records **how** the current session was established in a claim named `amr` (**authentication methods references**, a name borrowed from OpenID Connect). After a password-only sign-in, `SignInManager` adds `amr` = `pwd`; after a successful second factor, it adds `amr` = `mfa`. That is enough to require MFA for an endpoint. "Recently" needs one more piece: a timestamp of the last confirmation.
+
+The lab app from Part 4 gets a re-authentication endpoint and an authorization policy. A **policy** in ASP.NET Core is a named set of requirements that a signed-in user must meet before an endpoint runs:
+
+```csharp
+builder.Services.AddAuthorization(options =>
+{
+    options.AddPolicy("RecentMfa", policy => policy
+        .RequireAuthenticatedUser()
+        .RequireClaim("amr", "mfa")
+        .RequireAssertion(context =>
+            long.TryParse(context.User.FindFirstValue("reauth_at"), out long at)
+            && DateTimeOffset.UtcNow.ToUnixTimeSeconds() - at < 600));   // 10 minutes
+});
+```
+
+`RequireClaim("amr", "mfa")` demands the MFA marker. `RequireAssertion` runs a custom check: there must be a `reauth_at` claim holding a Unix time (seconds since 1 January 1970) less than 600 seconds old. The endpoint that sets it checks the password and an authenticator code, then re-issues the cookie with both claims:
+
+```csharp
+app.MapPost("/account/reauthenticate", async (ReauthenticateRequest request, ClaimsPrincipal principal,
+    UserManager<IdentityUser> users, SignInManager<IdentityUser> signIn) =>
+{
+    var user = await users.GetUserAsync(principal);
+    if (user is null) return Results.Unauthorized();
+
+    var password = await signIn.CheckPasswordSignInAsync(user, request.Password, lockoutOnFailure: true);
+    bool confirmed = password.Succeeded && await users.VerifyTwoFactorTokenAsync(
+        user, users.Options.Tokens.AuthenticatorTokenProvider, request.Code);
+    if (!confirmed) return Results.Problem("Those details are not correct.", statusCode: 400);
+
+    string now = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+    await signIn.SignInWithClaimsAsync(user, isPersistent: false,
+        [new Claim("amr", "mfa"), new Claim("reauth_at", now)]);
+    return Results.Ok(new { message = "Confirmed." });
+}).RequireAuthorization().RequireRateLimiting("signin");
+
+app.MapPost("/account/email", (ChangeEmailRequest request) => Results.Ok(new { message = "Check your new inbox." }))
+    .RequireAuthorization("RecentMfa");
+
+record ReauthenticateRequest(string Password, string Code);
+record ChangeEmailRequest(string NewEmail);
+```
+
+`CheckPasswordSignInAsync` checks the password with lockout counting (Part 3) but, unlike `PasswordSignInAsync`, does not sign anyone in. `VerifyTwoFactorTokenAsync` checks the authenticator code (Part 6 builds that check by hand). `SignInWithClaimsAsync` issues a new cookie with the extra claims. Running it against the lab app, with a password-only session first:
+
+```text
+change email with a password-only session:
+403
+reauthenticate:
+{"message":"Confirmed."}
+change email again:
+{"message":"Check your new inbox."} 200
+```
+
+The first attempt is refused with `403 Forbidden`: Asha is signed in, but not in the way this endpoint requires. After confirming her password and a code, the same cookie jar holds a re-issued cookie that passes the policy for the next ten minutes.
+
+Two details to be aware of:
+
+- **The `reauth_at` claim does not survive a security stamp refresh.** When the security stamp validator from Part 4 re-issues the cookie, Identity keeps the `amr` claim but not custom ones. The effect is that step-up can expire earlier than ten minutes, never later. That is the safe direction.
+- **A user without an authenticator** has nothing to step up with. PhotoDrop either asks for the password alone (weaker, but still stops a stolen cookie) or requires setting up a second factor before the sensitive action is allowed.
+
+<Callout label="Tip">In an app that signs users in through OpenID Connect (the OAuth topic's Part 9), the same idea uses standard parameters: the app asks the sign-in server for a fresh sign-in with `max_age` or `prompt=login`, and checks the `auth_time` and `amr` claims of the returned ID token.</Callout>
+
+## Remembered devices
+
+Asking for a code at every sign-in is tiresome on a laptop Asha uses every day. Most services offer a checkbox: **"Don't ask again on this device"**. After one successful two-factor sign-in, the browser keeps a long-lived cookie that says "this browser already did MFA for this user", and later sign-ins on it skip the second step.
+
+In Identity, that is the `rememberClient` argument of `TwoFactorAuthenticatorSignInAsync`. When it is `true`, `SignInManager` sets a separate persistent cookie (scheme `Identity.TwoFactorRememberMe`) containing the user id and the user's current **security stamp**. On the next password sign-in, if that cookie is present and its stamp still matches, Identity skips the second factor. The cookie lasts 14 days by default (the cookie handler's default lifetime), and `SignInManager.ForgetTwoFactorClientAsync` removes it.
+
+The risks are worth stating clearly:
+
+| Risk | What happens | Mitigation |
+| --- | --- | --- |
+| Infostealer malware (Part 1) | It copies the remember cookie along with saved passwords; the attacker now has password plus "already did MFA" | Keep remember periods short; tie them to device signals; still require step-up for sensitive actions |
+| Shared or public computers | The next person who knows or guesses the password skips MFA | Default the box to unchecked; explain it |
+| Lost or sold device | Anyone with the device and the password gets in | A "forget all remembered devices" button; a password reset that clears them |
+| Forgetting it exists | Months later, MFA is effectively off on many devices | Expiry, and a list of remembered devices in account settings |
+
+Identity's design handles the last two well through the security stamp: a password reset, turning 2FA off and on, or resetting the authenticator key all change the stamp, and every remembered device becomes unremembered at once.
+
+NIST's position is strict: a "remember my browser" cookie shall not be used **instead of** authentication. Its one allowed use is at AAL2, to re-authenticate after the one-hour inactivity limit but before the 24-hour overall limit. In other words, the cookie may stand in for the *second* factor during a day, but the password is still asked, and the remembered state should not last for weeks at higher assurance levels. For PhotoDrop, a reasonable compromise is to remember for a limited period, never for administrators, and to require step-up for the sensitive actions in any case.
+
+## Putting it together for PhotoDrop
+
+<Diagram title="PhotoDrop's MFA decisions">
+  <DiagramRow>
+    <DiagramNode title="Sign-in" sub="every user" items="password, then authenticator code unless remembered" />
+    <DiagramArrow label="later" />
+    <DiagramNode title="Sensitive action" sub="change email, turn off MFA" items="step-up: password and code within 10 minutes" />
+    <DiagramArrow label="for admins" />
+    <DiagramNode title="Admin area" sub="highest risk" items="phishing-resistant key, never remembered" />
+  </DiagramRow>
+</Diagram>
+
+The next part opens the authenticator code itself: what the six digits are, computed by hand, and why Identity's default check accepts a code more than once.
+
+## Common questions
+
+**Is a password plus a code sent by email real MFA?**
+It is two factors only if the mailbox is protected separately from the password. If the person uses the same password for the mailbox, one leak opens both. NIST goes further and says email shall not be used for out-of-band authentication at all. Part 7 covers email codes.
+
+**Is a passkey alone MFA?**
+Usually yes. A passkey used with the device's PIN, fingerprint or face check combines possession of the device with knowledge or a biometric in one step, so it is a multi-factor authenticator. Part 9 explains the "user verification" flag that tells the server this happened.
+
+**Why not ask for MFA on every request instead of step-up?**
+Because people would stop using the service, and because a stolen session would still carry whatever was proved last. Step-up puts fresh proof exactly where the damage would be greatest.
+
+**What is the difference between 2FA and two-step verification?**
+2FA is two different factors. "Two-step verification" is a marketing term some services use; it may or may not involve two different factors. Judge by the factors, not the name.
+
+**Does "remember this device" defeat the purpose of MFA?**
+It weakens it on that device, for that period, mainly against malware that copies cookies. It does not help an attacker on a different device, which is the common case after phishing or credential stuffing. Keep it limited and pair it with step-up.
+
+**Is following the NIST levels mandatory?**
+Only if a contract or regulation says so. But the levels give a clear vocabulary for deciding what each action needs, and the reasoning behind them applies to any service.
+
+**Why does Identity use the claim name `amr`?**
+It comes from OpenID Connect, where an ID token's `amr` claim lists the methods used to sign in. Identity reuses the name inside its own cookie, so the same check works whether the user signed in locally or through an external provider that reports `amr`.
+
+## Further reading
+
+- [NIST SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b.html): section 2 for the assurance levels, section 5 for sessions and "remember my browser"
+- [OWASP Multifactor Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Multifactor_Authentication_Cheat_Sheet.html): factor types, independence, when to require MFA
+- [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html): re-authentication for sensitive features
+- [Multi-factor authentication in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/mfa): Identity's MFA support and requiring MFA for pages
+- [SignInManager source code](https://github.com/dotnet/aspnetcore/blob/main/src/Identity/Core/src/SignInManager.cs): the `amr` claims and the remember-client cookie

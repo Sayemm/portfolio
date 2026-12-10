@@ -1,0 +1,701 @@
+---
+title: "TOTP by hand: the six digits in an authenticator app"
+date: 2026-12-10
+status: written
+minutes: 23
+order: 6
+lead: "An authenticator app shows a new six-digit code every 30 seconds, without a network connection, and the server knows which code to expect. This part computes those codes by hand in PowerShell and C#, from the Base32 secret through HMAC-SHA1 and dynamic truncation, checks them against the official RFC test vectors, explains the otpauth URI behind the QR code, builds a verifier with a drift window and replay protection, and opens ASP.NET Core Identity's authenticator support, including the replay check it leaves out."
+---
+
+Part 5 explained why a second factor of a different kind matters, and the most common "something you have" is an authenticator app on a phone: Microsoft Authenticator, Google Authenticator, a password manager's built-in code generator. Every 30 seconds it shows a new six-digit number. The phone may be in flight mode; it never talks to PhotoDrop. Yet when Asha types the number, PhotoDrop knows whether it is right.
+
+There is no magic, and no black box once it is opened: a shared secret, the current time, and the HMAC from [Cryptography Part 7](/notes/cryptography/hmac). This part builds it from the specification, by hand, until your code produces exactly the digits the official test vectors say it should, and then the same digits your phone shows.
+
+## The idea in one diagram
+
+When Asha turns on two-factor sign-in, PhotoDrop generates a random **shared secret** and gives a copy to her app, once, usually through a QR code. From then on, both sides hold the same secret, and both can compute:
+
+```text
+code = Truncate( HMAC-SHA1( secret, counter ) )
+```
+
+where the **counter** is a number both sides agree on without talking. In the time-based version, the counter is "how many 30-second periods have passed since 1970", which both sides can read from their clocks.
+
+<Diagram title="Two sides, one secret, one clock">
+  <DiagramRow>
+    <DiagramNode title="Asha's phone" sub="authenticator app" items="secret + current time, HMAC, 6 digits" />
+    <DiagramArrow label="Asha types the digits" />
+    <DiagramNode title="PhotoDrop" sub="sign-in server" items="secret + current time, HMAC, 6 digits, compare" />
+  </DiagramRow>
+</Diagram>
+
+Because HMAC needs the secret, nobody who lacks it can produce the right code, and because the counter keeps changing, a code seen today is useless tomorrow. That is the whole design. Two RFCs define the details.
+
+## HOTP: RFC 4226
+
+**HOTP** (HMAC-based One-Time Password, RFC 4226, 2005) defines the calculation with a **counter** that simply goes up by one each time a code is used. Its inputs:
+
+- **K**, the shared secret: RFC 4226 requires at least 128 bits and recommends 160 bits (20 bytes), the size of an HMAC-SHA1 output.
+- **C**, the counter: an 8-byte number.
+- **Digit**, how many digits to output: 6 is the norm, 8 is allowed.
+
+And four steps.
+
+### Step 1: the counter as 8 bytes, big-endian
+
+The counter is written as exactly 8 bytes, most significant byte first (**big-endian**, as in Part 2's hash format). Counter 1 becomes:
+
+```text
+00 00 00 00 00 00 00 01
+```
+
+### Step 2: HMAC-SHA1 of the counter
+
+Compute HMAC-SHA1 with the secret as the key and those 8 bytes as the message. The output is 20 bytes. HOTP uses SHA-1 inside HMAC, which is still considered safe for HMAC even though SHA-1 is broken for collisions: HMAC's security does not depend on collision resistance (Cryptography Part 7 explained HMAC's construction).
+
+### Step 3: dynamic truncation
+
+Twenty bytes are far too many to type. The RFC reduces them to a 31-bit number with a trick called **dynamic truncation**:
+
+1. Take the **last byte** of the HMAC and keep only its **low 4 bits** (`byte & 0x0F`). That gives a number from 0 to 15, called the **offset**.
+2. Read the **4 bytes** starting at that offset as one big-endian 32-bit number.
+3. Clear the top bit (`& 0x7F` on the first of the four bytes), leaving a 31-bit number.
+
+Why read from a position chosen by the hash itself? It spreads the selection across the whole output, so the code depends on every part of the HMAC, not just a fixed slice. Offset 15 plus 4 bytes ends at byte 18, so the read always fits inside the 20 bytes. And clearing the top bit avoids any confusion between signed and unsigned arithmetic across platforms, as the RFC explains.
+
+### Step 4: keep the last digits
+
+Take that number modulo 10 to the power of `Digit` (1,000,000 for six digits) and pad with leading zeros to the full length. The result is the code.
+
+### A worked example
+
+RFC 4226 comes with **test vectors**: a fixed secret and the outputs any correct implementation must produce. The secret is the 20 ASCII bytes of the text `12345678901234567890`. For counter 0, the HMAC-SHA1 is:
+
+```text
+cc 93 cf 18 50 8d 94 93 4c 64 b6 5d 8b a7 66 7f b7 cd e4 b0
+```
+
+Walking through the steps:
+
+| Step | Value |
+| --- | --- |
+| Last byte | `b0` |
+| Offset = `0xb0 & 0x0F` | `0` |
+| 4 bytes at offset 0 | `cc 93 cf 18` |
+| Clear the top bit: `0xcc & 0x7F` = `0x4c` | `4c 93 cf 18` = `0x4C93CF18` |
+| As a decimal number | 1,284,755,224 |
+| Modulo 1,000,000 | **755224** |
+
+The RFC's Appendix D lists `755224` for counter 0. The full table for counters 0 to 9:
+
+| Counter | HMAC-SHA1 (hex) | HOTP |
+| --- | --- | --- |
+| 0 | `cc93cf18508d94934c64b65d8ba7667fb7cde4b0` | 755224 |
+| 1 | `75a48a19d4cbe100644e8ac1397eea747a2d33ab` | 287082 |
+| 2 | `0bacb7fa082fef30782211938bc1c5e70416ff44` | 359152 |
+| 3 | `66c28227d03a2d5529262ff016a1e6ef76557ece` | 969429 |
+| 4 | `a904c900a64b35909874b33e61c5938a8e15ed1c` | 338314 |
+| 5 | `a37e783d7b7233c083d4f62926c7a25f238d0316` | 254676 |
+| 6 | `bc9cd28561042c83f219324d3c607256c03272ae` | 287922 |
+| 7 | `a4fb960c0bc06e1eabb804e5b397cdc4b45596fa` | 162583 |
+| 8 | `1b3c89f65e6c9e883012052823443f048b4332db` | 399871 |
+| 9 | `1637409809a679dc698207310c8c7fc07290d9e5` | 520489 |
+
+Every row of that table was produced by the code below, and matches the RFC.
+
+### The trouble with a counter
+
+HOTP works well for a hardware token with a button: each press shows the next code and adds one to the token's counter. But the server's counter only moves when a code is *used*. Press the button five times without signing in and the two counters disagree. RFC 4226 handles this with a **look-ahead window** (the server also tries the next few counters) and resynchronisation. It works, but it is fiddly, and the counter has to be stored and updated for every user. Using time as the counter removes the problem.
+
+## TOTP: RFC 6238
+
+**TOTP** (Time-based One-Time Password, RFC 6238, 2011) is HOTP with the counter replaced by time:
+
+```text
+T    = floor( (current Unix time - T0) / X )
+TOTP = HOTP( K, T )
+```
+
+- **Unix time** is the number of seconds since 1 January 1970, 00:00:00 UTC.
+- **T0** is the start of counting, 0 by default (so the counting starts in 1970).
+- **X** is the **time step**: 30 seconds by default, and the RFC recommends 30.
+- **floor** means rounding down to a whole number.
+
+So `T` changes once every 30 seconds, and both sides compute the same `T` as long as their clocks roughly agree. Nothing needs storing except the secret.
+
+RFC 6238 also allows HMAC-SHA-256 and HMAC-SHA-512 instead of SHA-1. Its Appendix B gives test vectors for all three, with 8-digit codes:
+
+| Unix time | UTC | T (hex) | SHA-1 | SHA-256 | SHA-512 |
+| --- | --- | --- | --- | --- | --- |
+| 59 | 1970-01-01 00:00:59 | `0000000000000001` | 94287082 | 46119246 | 90693936 |
+| 1111111109 | 2005-03-18 01:58:29 | `00000000023523EC` | 07081804 | 68084774 | 25091201 |
+| 1111111111 | 2005-03-18 01:58:31 | `00000000023523ED` | 14050471 | 67062674 | 99943326 |
+| 1234567890 | 2009-02-13 23:31:30 | `000000000273EF07` | 89005924 | 91819424 | 93441116 |
+| 2000000000 | 2033-05-18 03:33:20 | `0000000003F940AA` | 69279037 | 90698825 | 38618901 |
+| 20000000000 | 2603-10-11 11:33:20 | `0000000027BC86AA` | 65353130 | 77737706 | 47863826 |
+
+Look at the first row: 59 seconds divided by 30, rounded down, is 1, so TOTP at time 59 is HOTP with counter 1. And the six-digit HOTP for counter 1 in the earlier table is `287082`; the eight-digit TOTP is `94287082`. Same calculation, two more digits kept.
+
+<Callout label="Watch out">The SHA-256 and SHA-512 columns do not use the 20-byte secret. The RFC's text mentions only `12345678901234567890`, but its reference code uses a 32-byte seed for SHA-256 (the digits repeated to 32 characters) and a 64-byte seed for SHA-512. Implementations that use the 20-byte secret for all three get the SHA-256 and SHA-512 rows wrong and conclude their code is broken. The code below uses the longer seeds.</Callout>
+
+## Base32: how the secret travels
+
+The secret is 20 random bytes. To put it in a QR code, or let Asha type it if the camera fails, it has to become text. Authenticator apps use **Base32** (RFC 4648), not Base64:
+
+- The alphabet is `A` to `Z` and `2` to `7`: 32 characters, so each character carries 5 bits.
+- It is **case-insensitive**: `gezdgnbv` and `GEZDGNBV` are the same.
+- It avoids `0`, `1` and `8`, which are easily confused with `O`, `I` and `B` when read off a screen.
+
+Every 5 bytes (40 bits) become 8 characters. A 20-byte secret becomes exactly 32 characters. The RFC test secret, `12345678901234567890`, in Base32:
+
+```text
+GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ
+```
+
+To check the first character by hand: the first byte is the character `1`, which is `0x31`, or `00110001` in binary. The first 5 bits are `00110`, which is 6, and character number 6 in the alphabet (counting from 0) is `G`. The next 5 bits continue from there: `001` from the first byte and `00` from the second byte (`2` is `0x32`, `00110010`) give `00100`, which is 4, the letter `E`. Base64 in [Cryptography Part 2](/notes/cryptography/base64-and-base64url) worked the same way with 6-bit groups.
+
+.NET has no public Base32 class, so the code below includes a small one.
+
+## Computing it in PowerShell
+
+This runs in Windows PowerShell 5.1. First, Base32 decoding:
+
+```powershell
+function ConvertFrom-Base32([string]$text) {
+    $alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+    $clean = $text.ToUpperInvariant().TrimEnd('=').Replace(' ', '')
+    $bits = 0; $value = 0
+    $bytes = New-Object System.Collections.Generic.List[byte]
+    foreach ($ch in $clean.ToCharArray()) {
+        $index = $alphabet.IndexOf($ch)
+        if ($index -lt 0) { throw "Not a Base32 character: $ch" }
+        $value = ($value -shl 5) -bor $index
+        $bits += 5
+        if ($bits -ge 8) {
+            $bits -= 8
+            $bytes.Add([byte](($value -shr $bits) -band 0xFF))
+        }
+    }
+    return ,$bytes.ToArray()
+}
+```
+
+Each character adds 5 bits to a running value; whenever 8 or more bits are waiting, the top 8 come out as a byte. The comma in `return ,$bytes.ToArray()` stops PowerShell from unrolling the array into separate values.
+
+Then HOTP and TOTP, following the four steps:
+
+```powershell
+function Get-Hotp([byte[]]$key, [long]$counter, [int]$digits = 6, [string]$algorithm = 'SHA1') {
+    # 1. The counter as 8 bytes, big-endian
+    $counterBytes = [BitConverter]::GetBytes($counter)
+    if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($counterBytes) }
+
+    # 2. HMAC of the counter, keyed with the shared secret
+    $hmac = switch ($algorithm) {
+        'SHA1'   { New-Object System.Security.Cryptography.HMACSHA1 (,$key) }
+        'SHA256' { New-Object System.Security.Cryptography.HMACSHA256 (,$key) }
+        'SHA512' { New-Object System.Security.Cryptography.HMACSHA512 (,$key) }
+    }
+    $hash = $hmac.ComputeHash($counterBytes)
+
+    # 3. Dynamic truncation: the low 4 bits of the last byte pick an offset
+    $offset = $hash[$hash.Length - 1] -band 0x0F
+    $binary = (($hash[$offset] -band 0x7F) -shl 24) -bor
+              (($hash[$offset + 1] -band 0xFF) -shl 16) -bor
+              (($hash[$offset + 2] -band 0xFF) -shl 8) -bor
+              ($hash[$offset + 3] -band 0xFF)
+
+    # 4. Keep the last N decimal digits
+    $code = $binary % [int][Math]::Pow(10, $digits)
+    return $code.ToString().PadLeft($digits, '0')
+}
+
+function Get-Totp([byte[]]$key, [long]$unixTime, [int]$digits = 6, [string]$algorithm = 'SHA1', [int]$step = 30) {
+    $counter = [Math]::Floor($unixTime / $step)
+    return Get-Hotp $key ([long]$counter) $digits $algorithm
+}
+```
+
+`BitConverter.GetBytes` writes a number in the computer's own byte order, which on Windows PCs is **little-endian** (least significant byte first), so the bytes are reversed to get big-endian. `(,$key)` passes the byte array as one argument to the HMAC constructor rather than letting PowerShell spread it out.
+
+Now the test vectors:
+
+```powershell
+$ascii = [System.Text.Encoding]::ASCII
+$seed20 = $ascii.GetBytes('12345678901234567890')
+$seed32 = $ascii.GetBytes('12345678901234567890123456789012')
+$seed64 = $ascii.GetBytes('1234567890123456789012345678901234567890123456789012345678901234')
+
+0..9 | ForEach-Object { '{0}  {1}' -f $_, (Get-Hotp $seed20 $_) }
+
+foreach ($t in 59, 1111111109, 1111111111, 1234567890, 2000000000, 20000000000) {
+    '{0,12}  {1:X16}  {2}  {3}  {4}' -f $t, [long][Math]::Floor($t / 30),
+        (Get-Totp $seed20 $t 8 'SHA1'), (Get-Totp $seed32 $t 8 'SHA256'), (Get-Totp $seed64 $t 8 'SHA512')
+}
+```
+
+```text
+0  755224
+1  287082
+2  359152
+3  969429
+4  338314
+5  254676
+6  287922
+7  162583
+8  399871
+9  520489
+          59  0000000000000001  94287082  46119246  90693936
+  1111111109  00000000023523EC  07081804  68084774  25091201
+  1111111111  00000000023523ED  14050471  67062674  99943326
+  1234567890  000000000273EF07  89005924  91819424  93441116
+  2000000000  0000000003F940AA  69279037  90698825  38618901
+ 20000000000  0000000027BC86AA  65353130  77737706  47863826
+```
+
+Every value matches RFC 4226 Appendix D and RFC 6238 Appendix B. And for the code right now:
+
+```powershell
+$key = ConvertFrom-Base32 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
+$now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+'counter {0}  code {1}  seconds left {2}' -f [Math]::Floor($now / 30), (Get-Totp $key $now), (30 - $now % 30)
+```
+
+```text
+counter 59897631  code 524029  seconds left 15
+```
+
+## The same in C#
+
+Create the lab app (`dotnet new console -n TotpLab`) and put this in `Program.cs`. The `Otp` class mirrors the PowerShell functions:
+
+```csharp
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text;
+
+static class Otp
+{
+    public static string Hotp(byte[] key, long counter, int digits = 6, HashAlgorithmName? algorithm = null)
+    {
+        // 1. The counter as 8 bytes, most significant byte first
+        Span<byte> counterBytes = stackalloc byte[8];
+        BinaryPrimitives.WriteInt64BigEndian(counterBytes, counter);
+
+        // 2. HMAC of the counter, keyed with the shared secret
+        byte[] hash = (algorithm ?? HashAlgorithmName.SHA1).Name switch
+        {
+            "SHA1" => HMACSHA1.HashData(key, counterBytes),
+            "SHA256" => HMACSHA256.HashData(key, counterBytes),
+            "SHA512" => HMACSHA512.HashData(key, counterBytes),
+            var other => throw new NotSupportedException(other),
+        };
+
+        // 3. Dynamic truncation: the low 4 bits of the last byte choose where to read
+        int offset = hash[^1] & 0x0F;
+        int binary = (hash[offset] & 0x7F) << 24
+                   | hash[offset + 1] << 16
+                   | hash[offset + 2] << 8
+                   | hash[offset + 3];
+
+        // 4. Keep the last N decimal digits, padded with leading zeros
+        int code = binary % (int)Math.Pow(10, digits);
+        return code.ToString().PadLeft(digits, '0');
+    }
+
+    public static long TimeStep(long unixSeconds, int period = 30) => unixSeconds / period;
+
+    public static string Totp(byte[] key, long unixSeconds, int digits = 6,
+        HashAlgorithmName? algorithm = null, int period = 30)
+        => Hotp(key, TimeStep(unixSeconds, period), digits, algorithm);
+}
+```
+
+`BinaryPrimitives.WriteInt64BigEndian` writes the counter in big-endian order regardless of the machine, which removes the reverse step. `stackalloc` puts the 8 bytes on the stack instead of allocating an array. `hash[^1]` is the **index from end** operator: the last element. Integer division of two `long` values already rounds down for positive numbers, so `unixSeconds / period` is the floor.
+
+And Base32, in both directions:
+
+```csharp
+static class Base32
+{
+    private const string Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+    public static string Encode(byte[] data)
+    {
+        var output = new StringBuilder();
+        int buffer = 0, bits = 0;
+        foreach (byte b in data)
+        {
+            buffer = (buffer << 8) | b;
+            bits += 8;
+            while (bits >= 5)
+            {
+                bits -= 5;
+                output.Append(Alphabet[(buffer >> bits) & 0x1F]);
+            }
+        }
+        if (bits > 0)
+            output.Append(Alphabet[(buffer << (5 - bits)) & 0x1F]);
+        return output.ToString();   // no '=' padding: authenticator apps do not need it
+    }
+
+    public static byte[] Decode(string text)
+    {
+        var output = new List<byte>();
+        int buffer = 0, bits = 0;
+        foreach (char c in text.TrimEnd('=').Replace(" ", "").ToUpperInvariant())
+        {
+            int value = Alphabet.IndexOf(c);
+            if (value < 0) throw new FormatException($"Not a Base32 character: {c}");
+            buffer = (buffer << 5) | value;
+            bits += 5;
+            if (bits >= 8)
+            {
+                bits -= 8;
+                output.Add((byte)((buffer >> bits) & 0xFF));
+            }
+        }
+        return output.ToArray();
+    }
+}
+```
+
+The top of `Program.cs` runs the same test vectors:
+
+```csharp
+byte[] seed20 = Encoding.ASCII.GetBytes("12345678901234567890");
+byte[] seed32 = Encoding.ASCII.GetBytes("12345678901234567890123456789012");
+byte[] seed64 = Encoding.ASCII.GetBytes("1234567890123456789012345678901234567890123456789012345678901234");
+
+for (long c = 0; c <= 9; c++)
+{
+    byte[] counterBytes = new byte[8];
+    BinaryPrimitives.WriteInt64BigEndian(counterBytes, c);
+    Console.WriteLine($"{c}  {Convert.ToHexStringLower(HMACSHA1.HashData(seed20, counterBytes))}  {Otp.Hotp(seed20, c)}");
+}
+
+foreach (long t in new long[] { 59, 1111111109, 1111111111, 1234567890, 2000000000, 20000000000 })
+{
+    Console.WriteLine($"{t,12}  {t / 30:X16}  " +
+        $"{Otp.Totp(seed20, t, 8, HashAlgorithmName.SHA1)}  " +
+        $"{Otp.Totp(seed32, t, 8, HashAlgorithmName.SHA256)}  " +
+        $"{Otp.Totp(seed64, t, 8, HashAlgorithmName.SHA512)}");
+}
+
+Console.WriteLine(Base32.Encode(seed20));
+```
+
+The output is the HMAC table and the RFC 6238 table shown earlier, line for line, followed by `GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ`. (The HMAC column of the HOTP table above came from this program.)
+
+<NoteToSelf>"The authenticator app knows the code" sounds like the app and the server communicate. They never do after setup. Each computes the same function of the same secret and the same clock. That is also why the server must keep the secret: it has to compute the code too.</NoteToSelf>
+
+## Enrolling: the otpauth URI and the QR code
+
+How does the secret get into the app? Through a URI with the `otpauth` scheme, a format first documented by Google Authenticator and followed by practically every authenticator app:
+
+```text
+otpauth://totp/PhotoDrop:asha@photodrop.example?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=PhotoDrop&algorithm=SHA1&digits=6&period=30
+```
+
+| Part | Meaning |
+| --- | --- |
+| `otpauth://totp/` | A time-based code (`hotp` for counter-based) |
+| `PhotoDrop:asha@photodrop.example` | The **label**: an issuer prefix, a colon, the account name, all URL-encoded. The app shows it so Asha knows which code is which |
+| `secret` | The shared secret in Base32, padding omitted. Required |
+| `issuer` | The service name; strongly recommended, and should match the label prefix |
+| `algorithm`, `digits`, `period` | Optional; defaults SHA1, 6 and 30 |
+
+The format's own documentation warns that some apps **ignore** `algorithm`, `digits` and `period`. That is why almost every service uses the defaults: HMAC-SHA1, six digits, 30 seconds. A service that chooses SHA-256 will find that some users' apps silently compute SHA-1 codes instead, and nothing matches.
+
+Generating one in `TotpLab`, with a real random secret ([Cryptography Part 4](/notes/cryptography/randomness)):
+
+```csharp
+byte[] secret = RandomNumberGenerator.GetBytes(20);
+string base32Secret = Base32.Encode(secret);
+string label = Uri.EscapeDataString("PhotoDrop:asha@photodrop.example");
+string uri = $"otpauth://totp/{label}?secret={base32Secret}&issuer=PhotoDrop&algorithm=SHA1&digits=6&period=30";
+Console.WriteLine(uri);
+```
+
+```text
+otpauth://totp/PhotoDrop%3Aasha%40photodrop.example?secret=WKQD7LDE7CYXVCDTKHO6C7BONLTDZIAN&issuer=PhotoDrop&algorithm=SHA1&digits=6&period=30
+```
+
+The colon in the label may be literal or encoded as `%3A`; the format allows both.
+
+A **QR code** is simply that URI drawn as a two-dimensional barcode, so the phone's camera can read it instead of Asha typing 32 characters. There is nothing secret about the barcode format; any QR library turns text into an image. ASP.NET Core's documentation for Identity uses a small JavaScript library in the browser to draw it. Every authenticator app also offers "enter a setup key" for typing the Base32 secret by hand.
+
+Try it: in your authenticator app, add an account by setup key, enter `GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ` (the RFC test secret, never a real one), and compare the app's code with the PowerShell "code right now" output. They match, to the second.
+
+<Callout label="Watch out">The QR code **is** the secret. Anyone who photographs it, or finds a screenshot of it, can generate Asha's codes forever. Show it once, only to the signed-in user, never log the URI, never email it, and do not show it again after enrolment. To move to a new phone, the user enrols again and the old secret is replaced.</Callout>
+
+Enrolment ends with a check: PhotoDrop asks Asha to type the current code from her app before turning two-factor sign-in on. That proves the app received the secret correctly and that her phone's clock is roughly right, before she depends on it.
+
+## Verifying a code properly
+
+Producing codes is the easy half. Checking them safely needs three more decisions.
+
+### A window for clock drift
+
+The phone's clock and the server's clock never agree exactly, and Asha may type a code a few seconds before it changes, with the request arriving after. A server that accepted only the current time step would reject correct codes regularly.
+
+So verifiers accept a small **window** of steps around the current one. RFC 6238 recommends allowing at most one step for network delay, and describes handling larger drift by remembering, per user, how far their device's clock is off. OWASP's MFA Cheat Sheet gives the same advice: the current step and at most one previous step, with per-token drift tracking rather than a wider window for everyone.
+
+Each extra step accepted is one more valid code at any moment, and one more chance for a guess to hit. With a window of one step either side, three codes are valid at once, so a random guess succeeds with probability 3 in 1,000,000. That is why attempt limits matter as much as the window (Part 3's lockout applies here too).
+
+### Replay protection
+
+A code is a **one-time** password. RFC 6238 states that the verifier must not accept the second attempt of the same code after a successful validation. Without that rule, a code that someone sees over Asha's shoulder, or that a phishing page captures, works again for as long as it stays inside the window.
+
+The fix is to remember, per user, the **last time step accepted**, and refuse any code whose step is not later than it. OWASP adds that the update must be atomic, so that two simultaneous requests carrying the same code cannot both succeed.
+
+<Callout label="Why it matters">Replay protection does not stop an adversary-in-the-middle page from Part 1, which uses the code once, immediately, before Asha does. It stops the slower thefts: shoulder-surfing, a code read from a log, a captured request replayed later. Part 8 covers the relay.</Callout>
+
+### A verifier for TotpLab
+
+Both rules together:
+
+```csharp
+class TotpVerifier
+{
+    // In a real app this lives in the user's database row, not in memory.
+    private long _lastAcceptedStep = -1;
+
+    public bool Verify(byte[] key, string code, long unixSeconds)
+    {
+        long current = Otp.TimeStep(unixSeconds);
+        byte[] submitted = Encoding.ASCII.GetBytes(code);
+
+        foreach (long step in new[] { current - 1, current, current + 1 })   // one step either side
+        {
+            byte[] expected = Encoding.ASCII.GetBytes(Otp.Hotp(key, step));
+            if (CryptographicOperations.FixedTimeEquals(expected, submitted))
+            {
+                if (step <= _lastAcceptedStep) return false;   // already used, or older
+                _lastAcceptedStep = step;
+                return true;
+            }
+        }
+        return false;
+    }
+}
+```
+
+The comparison uses `CryptographicOperations.FixedTimeEquals` from Cryptography Part 7, so the time taken does not reveal how many leading digits were right. Testing it with codes for now, 30 seconds ago and two minutes ago:
+
+```csharp
+var verifier = new TotpVerifier();
+long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+string current = Otp.Totp(secret, now);
+string previous = Otp.Totp(secret, now - 30);
+string old = Otp.Totp(secret, now - 120);
+
+Console.WriteLine($"current  {current}: {verifier.Verify(secret, current, now)}");
+Console.WriteLine($"replayed {current}: {verifier.Verify(secret, current, now)}");
+Console.WriteLine($"old      {old}: {verifier.Verify(secret, old, now)}");
+Console.WriteLine($"previous {previous}: {verifier.Verify(secret, previous, now)} (older than an accepted step)");
+```
+
+```text
+current  202120: True
+replayed 202120: False
+old      840823: False
+previous 204170: False (older than an accepted step)
+```
+
+The current code works once. The same code again is refused. A two-minute-old code is outside the window. And the previous step's code, though inside the window, is refused because a later step has already been accepted: once Asha has used the current code, nothing older can be used either.
+
+## How ASP.NET Core Identity does it
+
+Identity has authenticator support built in. With this part's calculation in hand, every piece of it can be read directly.
+
+### The secret
+
+`UserManager.ResetAuthenticatorKeyAsync(user)` generates a new secret: 20 bytes from `RandomNumberGenerator`, encoded as Base32, 32 characters. The Entity Framework store saves it in the `AspNetUserTokens` table, under the login provider `[AspNetUserStore]` and the name `AuthenticatorKey`. `GetAuthenticatorKeyAsync` reads it back. Resetting the key also changes the security stamp (Part 4), so remembered devices are forgotten.
+
+By default the key is stored **as plain text** in that table. OWASP recommends encrypting TOTP secrets at rest, ideally with keys held in a key management service. Identity can encrypt token values when `options.Stores.ProtectPersonalData` is turned on, but that requires supplying your own key-management classes; at a minimum, treat the table as being as sensitive as the password hashes, because a leaked key generates valid codes forever, and a password reset does not change it.
+
+### Enrolment
+
+The lab app from Part 4 gets two endpoints. The first creates the key if needed and returns it with an `otpauth` URI (Identity's templates use the same format):
+
+```csharp
+app.MapGet("/account/2fa/setup", async (ClaimsPrincipal principal, UserManager<IdentityUser> users) =>
+{
+    var user = await users.GetUserAsync(principal);
+    if (user is null) return Results.Unauthorized();
+
+    string? key = await users.GetAuthenticatorKeyAsync(user);
+    if (string.IsNullOrEmpty(key))
+    {
+        await users.ResetAuthenticatorKeyAsync(user);   // 20 random bytes, stored as Base32
+        key = await users.GetAuthenticatorKeyAsync(user);
+    }
+
+    string label = Uri.EscapeDataString($"PhotoDrop:{user.Email}");
+    string uri = $"otpauth://totp/{label}?secret={key}&issuer=PhotoDrop&digits=6";
+    return Results.Ok(new { sharedKey = key, authenticatorUri = uri });
+}).RequireAuthorization();
+```
+
+The second checks a code from the app and only then turns two-factor sign-in on, returning recovery codes (Part 7 covers those properly):
+
+```csharp
+app.MapPost("/account/2fa/enable", async (EnableTwoFactorRequest request, ClaimsPrincipal principal,
+    UserManager<IdentityUser> users) =>
+{
+    var user = await users.GetUserAsync(principal);
+    if (user is null) return Results.Unauthorized();
+
+    string code = request.Code.Replace(" ", "").Replace("-", "");
+    bool valid = await users.VerifyTwoFactorTokenAsync(
+        user, users.Options.Tokens.AuthenticatorTokenProvider, code);
+    if (!valid) return Results.Problem("That code is not valid. Check the time on your phone and try again.", statusCode: 400);
+
+    await users.SetTwoFactorEnabledAsync(user, true);
+    var recoveryCodes = await users.GenerateNewTwoFactorRecoveryCodesAsync(user, 10);
+    return Results.Ok(new { recoveryCodes });
+}).RequireAuthorization();
+
+record EnableTwoFactorRequest(string Code);
+```
+
+Against the running lab app, the setup endpoint returned:
+
+```text
+{"sharedKey":"JZ5GXOSE2XH6NGS7GSHUD4IEFUZ6RIHN","authenticatorUri":"otpauth://totp/PhotoDrop%3Aasha%40photodrop.example?secret=JZ5GXOSE2XH6NGS7GSHUD4IEFUZ6RIHN&issuer=PhotoDrop&digits=6"}
+```
+
+Feeding that key to the PowerShell `Get-Totp` gave `991970`, which Identity accepted to turn two-factor sign-in on: the hand-written code and Identity agree.
+
+### Signing in with a code
+
+Once two-factor sign-in is on, `PasswordSignInAsync` returns `RequiresTwoFactor` after a correct password (the sign-in endpoint in Part 4 already handles that case). It also sets a short-lived cookie that remembers "this browser has passed the password step for this user". The second step then calls:
+
+```csharp
+app.MapPost("/signin/2fa", async (TwoFactorRequest request, SignInManager<IdentityUser> signIn) =>
+{
+    string code = request.Code.Replace(" ", "").Replace("-", "");
+    var result = await signIn.TwoFactorAuthenticatorSignInAsync(code, isPersistent: false, rememberClient: false);
+    if (result.Succeeded) return Results.Ok(new { message = "Signed in." });
+    if (result.IsLockedOut) return Results.Problem("Too many attempts. Try again later.", statusCode: 400);
+    return Results.Problem("That code is not valid.", statusCode: 400);
+}).RequireRateLimiting("signin");
+
+record TwoFactorRequest(string Code);
+```
+
+A wrong code counts towards lockout, like a wrong password. A right one signs the user in with the `amr` = `mfa` claim from Part 5.
+
+### What Identity's check does, and does not do
+
+The check itself lives in `AuthenticatorTokenProvider.ValidateAsync`, and the HMAC in an internal class called `Rfc6238AuthenticationService`. Reading the source with this part's vocabulary:
+
+- It decodes the Base32 key, computes `T` as Unix time divided by 30, and runs HMAC-SHA1 with dynamic truncation and modulo 1,000,000: exactly `Otp.Hotp` above.
+- It accepts any code from **`T - 2` to `T + 2`**: five steps, so a code keeps working for up to two and a half minutes. That is wider than the RFC's one step, and means five codes are valid at any moment.
+- It keeps **no record of used codes**.
+
+The last point has a visible consequence, and Microsoft's own documentation states it in a warning on the page about QR codes: the user can enter the code multiple times and authenticate successfully before it expires. Testing the lab app confirmed it. The same code, `991970`, turned two-factor on, then completed a two-factor sign-in, then completed a second, separate two-factor sign-in:
+
+```text
+{"message":"Enter the code from your authenticator app."}
+{"message":"Signed in."}
+{"message":"Enter the code from your authenticator app."}
+{"message":"Signed in."}
+```
+
+### Adding replay protection to Identity
+
+Identity's extension points make the fix small. `AuthenticatorTokenProvider<TUser>.ValidateAsync` is `virtual`, and `UserManager` can store small per-user values with `SetAuthenticationTokenAsync`, in the same tokens table. A provider that remembers the last accepted step:
+
+```csharp
+public class ReplaySafeAuthenticatorTokenProvider : AuthenticatorTokenProvider<IdentityUser>
+{
+    private const string Store = "[PhotoDrop]";
+    private const string LastStepName = "LastTotpStep";
+
+    public override async Task<bool> ValidateAsync(string purpose, string token,
+        UserManager<IdentityUser> manager, IdentityUser user)
+    {
+        string? base32Key = await manager.GetAuthenticatorKeyAsync(user);
+        if (base32Key is null || token.Length != 6 || !token.All(char.IsAsciiDigit)) return false;
+
+        byte[] key = Base32.Decode(base32Key);
+        long current = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30;
+        string? lastText = await manager.GetAuthenticationTokenAsync(user, Store, LastStepName);
+        long lastAccepted = long.TryParse(lastText, out long parsed) ? parsed : -1;
+
+        foreach (long step in new[] { current - 1, current, current + 1 })
+        {
+            byte[] expected = Encoding.ASCII.GetBytes(Otp.Hotp(key, step));
+            if (!CryptographicOperations.FixedTimeEquals(expected, Encoding.ASCII.GetBytes(token))) continue;
+
+            if (step <= lastAccepted) return false;   // this code, or a later one, was already used
+            await manager.SetAuthenticationTokenAsync(user, Store, LastStepName, step.ToString());
+            return true;
+        }
+        return false;
+    }
+}
+```
+
+It reuses `Otp.Hotp` and `Base32.Decode` from `TotpLab`, narrows the window to one step either side, and refuses any step not later than the last one accepted. Register it under a new name and tell Identity to use it for authenticator codes:
+
+```csharp
+builder.Services.AddIdentity<IdentityUser, IdentityRole>(options =>
+    {
+        // ... the options from Parts 3 and 4 ...
+        options.Tokens.AuthenticatorTokenProvider = "ReplaySafeAuthenticator";
+    })
+    .AddEntityFrameworkStores<PhotoDropDb>()
+    .AddDefaultTokenProviders()
+    .AddTokenProvider<ReplaySafeAuthenticatorTokenProvider>("ReplaySafeAuthenticator");
+```
+
+Every caller (`VerifyTwoFactorTokenAsync`, `TwoFactorAuthenticatorSignInAsync`, the step-up endpoint from Part 5) now goes through it. The same test against the lab app, with a new key: the code that turned two-factor on was then refused for sign-in, and a code from the next 30-second step, computed by PowerShell, was accepted:
+
+```text
+{"message":"Enter the code from your authenticator app."}
+{"title":"Bad Request","status":400,"detail":"That code is not valid."}
+...30 seconds later, with the next code:
+{"message":"Signed in."}
+```
+
+Two caveats keep this honest. The read of the last step and the write of the new one are separate database operations, so two requests arriving in the same instant with the same code could both pass; a production version would use an atomic conditional update (OWASP's advice) or a database constraint. And a stricter window means users with badly wrong phone clocks fail more often; Microsoft's documentation on QR codes makes the same point from the other side, telling you to keep the server clock synchronised to an accurate time source.
+
+## Common questions
+
+**Why does the authenticator app work without a network connection?**
+Because the only inputs are the secret, stored in the app at enrolment, and the current time, read from the phone's clock. Nothing is sent or received when a code is generated.
+
+**Is HMAC-SHA1 not broken?**
+SHA-1 is broken for collision resistance, which matters for signatures and certificates. HMAC does not rely on collision resistance, and HMAC-SHA1 is still considered secure for this purpose. RFC 6238 allows SHA-256 and SHA-512, but many apps ignore the `algorithm` parameter, so SHA-1 remains the practical default.
+
+**What happens if the phone's clock is wrong?**
+If it is off by more than the server's window, every code fails. Phones normally set their clocks from the network, so this is rare. The enrolment check (typing a code before turning 2FA on) catches it early, and a server can record each user's typical drift, as RFC 6238 describes.
+
+**Why six digits? Is that enough?**
+A six-digit code has a one-in-a-million chance per guess, which is weak on its own and fine with a short lifetime and an attempt limit. Ten guesses against a window of three valid codes succeed with a probability of about 3 in 100,000. Without a limit, the same code space falls quickly, which is why TOTP checks must count towards lockout.
+
+**Does a password reset change the authenticator secret?**
+No. The secret is separate from the password. If the database may have leaked, users must enrol a new secret; OWASP makes this point explicitly. Identity's `ResetAuthenticatorKeyAsync` does that per user.
+
+**Can the server avoid storing the secret?**
+No. To check a code, the server must compute it, and that needs the secret. This is the fundamental weakness that passkeys remove: the server stores only a public key (Part 9).
+
+**Why does Identity accept a code for so long?**
+Its window is two steps either side of the current one, which tolerates phones with clocks up to about a minute off. It trades a little security for fewer failed sign-ins. You can narrow it, and add replay protection, with a custom token provider like the one above.
+
+**Is TOTP phishing-resistant?**
+No. A fake sign-in page can ask for the code and use it at the real site within seconds, inside the window and before replay protection matters. Part 8 explains what is phishing-resistant and why.
+
+## Further reading
+
+- [RFC 4226: HOTP](https://datatracker.ietf.org/doc/html/rfc4226): the algorithm, dynamic truncation, Appendix D test values
+- [RFC 6238: TOTP](https://datatracker.ietf.org/doc/html/rfc6238): time steps, validation, drift, Appendix B test vectors
+- [RFC 4648: Base16, Base32 and Base64](https://datatracker.ietf.org/doc/html/rfc4648): the Base32 alphabet
+- [Key Uri Format](https://github.com/google/google-authenticator/wiki/Key-Uri-Format): the `otpauth` URI and which parameters apps ignore
+- [Enable QR code generation for TOTP authenticator apps in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/identity-enable-qrcodes): Identity's QR guidance, the code-reuse warning, clock synchronisation
+- [AuthenticatorTokenProvider source code](https://github.com/dotnet/aspnetcore/blob/main/src/Identity/Extensions.Core/src/AuthenticatorTokenProvider.cs): the five-step window
+- [Rfc6238AuthenticationService source code](https://github.com/dotnet/aspnetcore/blob/main/src/Identity/Extensions.Core/src/Rfc6238AuthenticationService.cs): Identity's HMAC and truncation
+- [OWASP Multifactor Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Multifactor_Authentication_Cheat_Sheet.html): TOTP storage, windows and replay advice
