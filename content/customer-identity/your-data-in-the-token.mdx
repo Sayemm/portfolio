@@ -1,0 +1,547 @@
+---
+title: "Putting your own data in the token: custom claims from your own endpoint"
+date: 2026-11-30
+status: written
+minutes: 27
+order: 9
+lead: "Part 8 resolved every token to a PhotoDrop user with a database lookup. This part makes Entra do that work while it issues the token: a custom authentication extension on the OnTokenIssuanceStart event calls PhotoDrop's own endpoint, which returns photodrop_uid, and a claims mapping puts it into the access token. It walks through the request Entra sends and the response it expects, how Entra proves to your endpoint that the call is genuine, a working ASP.NET Core endpoint, the mapping step that is easy to miss, the two-second budget and what happens when your endpoint is slow or down, how big a token may grow, and what should never be put in a token at all."
+---
+
+[Part 8](/notes/customer-identity/your-customers-are-not-entra-tenants) left PhotoDrop's API with a dependable routine. Every request arrives with a token, the API reads the `oid` claim, looks up the matching row in `Users` by `EntraObjectId`, and from then on works with PhotoDrop's own user id. It is correct, but it means every request starts with the same question to the database: *which PhotoDrop user is this?*
+
+There is another place that question could be answered: once, at sign-in, by the identity provider. If the access token itself said `"photodrop_uid": "18342"`, the API would know Ana's PhotoDrop id the moment it validated the token. Entra cannot know that number on its own; it lives in PhotoDrop's database. But Entra can be told to **ask PhotoDrop** while it builds the token. That is what this part builds, and it is also the right moment to be precise about what belongs in a token and what does not.
+
+## Two ways to get your data into a token
+
+Entra offers two different mechanisms for adding data of your own to tokens, and they suit different data.
+
+| | Directory attributes | Custom claims provider |
+|---|---|---|
+| Where the data lives | Inside the external tenant, on the user object (built-in or custom user attributes) | In your own system: PhotoDrop's database |
+| How it gets there | Collected at sign-up by the user flow, or written by your code through Microsoft Graph | Fetched at the moment the token is issued, by calling your endpoint |
+| Freshness | As fresh as the last write to the directory | As fresh as your database at sign-in time |
+| What can go wrong at sign-in | Nothing extra: no call leaves Entra | Your endpoint is slow or down, and sign-in fails |
+| Microsoft's how-to | [Add attributes to token claims](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-add-attributes-to-token) | [Custom claims provider overview](https://learn.microsoft.com/en-us/entra/identity-platform/custom-claims-provider-overview) |
+
+**Directory attributes** suit data that belongs to the person and rarely changes, such as a preferred language collected at sign-up. Microsoft's external tenant guide shows how to select a built-in or custom attribute and add it as a claim.
+
+A **custom claims provider** suits data that lives in a system outside the directory and should not be copied into it, which Microsoft describes as its main use: data that cannot practically be synced to the directory, or legacy apps that depend on particular claims.
+
+`photodrop_uid` could, in fact, be handled either way. Since PhotoDrop creates many accounts itself through Graph (Part 8), it could write the PhotoDrop id into a custom attribute at the same time, and map that attribute into tokens with no call on the sign-in path. The catch is the people who sign themselves up: their PhotoDrop row only appears after their first API call, so their attribute would be empty until something wrote it back. The custom claims provider answers from PhotoDrop's database directly, which is why this part builds it. It also teaches the general mechanism, which Part 10 reuses for passwords.
+
+## Custom authentication extensions
+
+A **custom authentication extension** is Entra's word for a webhook into its sign-in pipeline: at a defined moment during sign-up or sign-in, Entra makes an HTTP call to a REST endpoint you own, and uses your answer to continue. Microsoft's [overview](https://learn.microsoft.com/en-us/entra/identity-platform/custom-extension-overview) calls it an event listener that, when triggered, calls your API.
+
+Each extension listens for one **event**. As of November 2026, Microsoft's [feature comparison for external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-supported-features-customers) lists five:
+
+| Event | When it fires | What your endpoint can do | Used in |
+|---|---|---|---|
+| `OnTokenIssuanceStart` | Just before a token is issued, after the person has passed every sign-in step | Return extra claims | **This part** |
+| `OnAttributeCollectionStart` | During sign-up, before the attribute form is shown | Prefill fields, or block sign-up | Not used here |
+| `OnAttributeCollectionSubmit` | During sign-up, after the person submits the form | Validate, modify, or block | Not used here |
+| `OnOtpSend` | When an email one-time passcode is to be sent | Send it through your own email provider | Not used here |
+| `OnPasswordSubmit` | When a person flagged for migration submits a password | Check it against your old system | Part 10 |
+
+The same comparison notes that the two attribute collection events only work with Microsoft-hosted sign-in pages, not with native authentication (sign-in screens built into the app itself, talking to Entra through an API) or a self-hosted sign-in page, while `OnTokenIssuanceStart` is listed as supported for all three. PhotoDrop uses the Microsoft-hosted pages from Part 7, so this does not constrain it.
+
+A custom authentication extension configured for `OnTokenIssuanceStart` is called a **custom claims provider**.
+
+### The whole flow
+
+<Diagram title="A token with PhotoDrop's data in it">
+  <DiagramNode title="1. Ana signs in through the user flow" sub="photodropcustomers.ciamlogin.com" items="password or one-time code, MFA if configured" />
+  <DiagramArrow down label="every step passed" />
+  <DiagramNode title="2. Entra is about to issue a token for PhotoDrop API" sub="event: OnTokenIssuanceStart" items="this API has a custom claims provider assigned" />
+  <DiagramArrow down label="HTTPS POST with a bearer token, 2 second limit" />
+  <DiagramNode title="3. PhotoDrop's claims endpoint" sub="your code" items="checks the caller, looks up Ana by object ID, returns photodrop_uid" />
+  <DiagramArrow down label="JSON response" />
+  <DiagramNode title="4. Entra applies the claims mapping" sub="Attributes and Claims on the PhotoDrop API" items="customClaimsProvider.photodrop_uid becomes claim photodrop_uid" />
+  <DiagramArrow down label="signed token" />
+  <DiagramNode title="5. The client receives the access token" sub="and sends it to PhotoDrop API" items="the API reads photodrop_uid like any other claim" />
+</Diagram>
+
+Step 4 is the one beginners miss. Microsoft's reference states plainly that the attributes your API returns are **not** automatically added to the token; a claims mapping must select them. An endpoint that works perfectly and a token without the claim usually means step 4 was skipped.
+
+### The pieces to configure
+
+| Piece | What it is | PhotoDrop's value |
+|---|---|---|
+| REST endpoint | Your HTTPS endpoint, publicly reachable | `https://claims.photodrop.example/entra/token-issuance-start` |
+| An app registration for the endpoint | Represents the endpoint as a resource, so Entra can get a token *for* it | "PhotoDrop claims provider", Application ID URI `api://claims.photodrop.example/CLAIMS_PROVIDER_APP_ID` |
+| Custom authentication extension | Ties together the event, the target URL, how to authenticate, and the claim names to expect | Event `TokenIssuanceStart`, claims `photodrop_uid` and `photodrop_orgs` |
+| Admin consent | Lets the registration receive the event calls | The Microsoft Graph application permission `CustomAuthenticationExtension.Receive.Payload` |
+| Assignment and claims mapping | Which app's tokens get which returned attributes | On the **PhotoDrop API**: `photodrop_uid` from `customClaimsProvider.photodrop_uid` |
+| Accept mapped claims | Permits claims mapping for that app | `acceptMappedClaims: true` in the PhotoDrop API's manifest |
+
+The portal steps, as Microsoft's [configuration guide](https://learn.microsoft.com/en-us/entra/identity-platform/custom-extension-tokenissuancestart-configuration) describes them for both workforce and external tenants:
+
+1. In the external tenant, go to **Enterprise applications** > **Custom authentication extensions** > **Create a custom extension**.
+2. Under **Basics**, choose the **TokenIssuanceStart** event type.
+3. Under **Endpoint Configuration**, enter a name and the **Target Url** of your endpoint.
+4. Under **API Authentication**, choose **Create new app registration**. The portal creates the registration that represents your endpoint.
+5. Under **Claims**, list the attribute names your endpoint will return: `photodrop_uid`, `photodrop_orgs`.
+6. Create it, then open its **Overview** and, under **API Authentication**, select **Grant permission** and accept. This is the admin consent for receiving the calls.
+
+Mapping the claims onto the PhotoDrop API comes after the endpoint is built, in its own section below. These steps were not executed against a tenant for this part; the endpoint itself was built and called locally.
+
+## The request Entra sends
+
+When the event fires, Entra sends an HTTP `POST` with a JSON body to the target URL. Microsoft's [OnTokenIssuanceStart reference](https://learn.microsoft.com/en-us/entra/identity-platform/custom-claims-provider-reference) documents the contract. For Ana signing in to PhotoDrop Web, which asks for a token for PhotoDrop API, the body looks like this (the tenant is PhotoDrop's external tenant from Part 7, the client and API IDs are the ones Part 7 registered there, and the IDs of the listener and extension are made-up example values):
+
+```json
+{
+  "type": "microsoft.graph.authenticationEvent.tokenIssuanceStart",
+  "source": "/tenants/bbbbcccc-1111-dddd-2222-eeee3333ffff/applications/EXTERNAL_WEB_CLIENT_ID",
+  "data": {
+    "@odata.type": "microsoft.graph.onTokenIssuanceStartCalloutData",
+    "tenantId": "bbbbcccc-1111-dddd-2222-eeee3333ffff",
+    "authenticationEventListenerId": "eeee0000-1111-2222-3333-444455556666",
+    "customAuthenticationExtensionId": "88889999-2222-3333-4444-555566667777",
+    "authenticationContext": {
+      "correlationId": "cccc1111-0000-0000-0000-000000000001",
+      "client": { "ip": "203.0.113.24", "locale": "en-us", "market": "en-us" },
+      "protocol": "OAUTH2.0",
+      "clientServicePrincipal": {
+        "id": "aaaa0000-1111-2222-3333-444455556666",
+        "appId": "EXTERNAL_WEB_CLIENT_ID",
+        "appDisplayName": "PhotoDrop Web",
+        "displayName": "PhotoDrop Web"
+      },
+      "resourceServicePrincipal": {
+        "id": "bbbb0000-1111-2222-3333-444455556666",
+        "appId": "77778888-cccc-9999-dddd-0000eeee1111",
+        "appDisplayName": "PhotoDrop API",
+        "displayName": "PhotoDrop API"
+      },
+      "user": {
+        "createdDateTime": "2026-11-02T09:14:00Z",
+        "displayName": "Ana Example",
+        "givenName": "Ana",
+        "id": "55556666-ffff-7777-aaaa-8888bbbb9999",
+        "mail": "ana@example.com",
+        "userPrincipalName": "55556666-ffff-7777-aaaa-8888bbbb9999@photodropcustomers.onmicrosoft.com",
+        "userType": "Member"
+      }
+    }
+  }
+}
+```
+
+| Field | Meaning | What PhotoDrop does with it |
+|---|---|---|
+| `type` | Which event this is | Rejects anything other than `tokenIssuanceStart` |
+| `data.tenantId` | The tenant issuing the token | Could be checked against the expected tenant; the bearer token already proves it |
+| `authenticationContext.correlationId` | An id for this sign-in, also shown in Entra's sign-in logs | Logged, so a failure can be traced from both sides |
+| `clientServicePrincipal` | The **client app** asking for the token | Could vary claims per client; PhotoDrop does not |
+| `resourceServicePrincipal` | The **API** the token is for | Shows which audience is being served |
+| `user.id` | The user's **object ID**: the value that appears as `oid` | The lookup key: `Users.EntraObjectId` |
+| `user.mail`, `displayName` | Profile values | Ignored for lookup, for every reason in Part 8 |
+
+The `user.id` field is the payoff of Part 8's decision. Entra identifies the person by object ID, PhotoDrop stored the object ID, and the lookup is a single indexed query.
+
+## The response Entra expects
+
+The endpoint must answer `200 OK`, with `Content-Type: application/json`, and a body in exactly this shape:
+
+```json
+{
+  "data": {
+    "@odata.type": "microsoft.graph.onTokenIssuanceStartResponseData",
+    "actions": [
+      {
+        "@odata.type": "microsoft.graph.tokenIssuanceStart.provideClaimsForToken",
+        "claims": {
+          "photodrop_uid": "18342",
+          "photodrop_orgs": [ "1:Editor", "2:Viewer" ]
+        }
+      }
+    ]
+  }
+}
+```
+
+The rules from Microsoft's reference, as of November 2026:
+
+- **Exactly one action**, of type `provideClaimsForToken`, carrying a `claims` object.
+- **Claim values may be strings or arrays of strings.** Booleans and nested JSON objects are not supported. That is why `photodrop_uid` is the string `"18342"`, not the number `18342`, and why the organization list is flattened into strings.
+- **The returned claims may total at most 3 KB**, counting every key and value.
+- **If there is nothing to add, return an empty `claims` object.** Microsoft's troubleshooting table has a separate error for a null claims bag, so "nothing to add" means an empty JSON object, never a missing or null one.
+
+`photodrop_orgs` is in this example to show what an array claim looks like. It is also a good example of something that probably should *not* be in a token, which the end of this part explains.
+
+## How Entra proves the call is genuine
+
+PhotoDrop's claims endpoint is on the public internet. Anyone who finds its URL can `POST` a body claiming to be Entra and asking for Ana's PhotoDrop id. So the endpoint must check that the caller really is Entra, and it does so with the same tool this whole topic is about: a **bearer token**.
+
+When Entra calls the endpoint, it first obtains an access token for the endpoint's own app registration, using the client credentials flow, and sends it in the `Authorization` header. The configuration guide says the extension uses client credentials and the consented "receive custom authentication extension HTTP requests" permission to do this. Microsoft's overview lists what the endpoint must validate:
+
+| Claim | Must equal | Why |
+|---|---|---|
+| `aud` | The client ID of the endpoint's app registration ("PhotoDrop claims provider") | The token was minted for *this* endpoint, not replayed from somewhere else (Part 2's audience check) |
+| `azp` (v2.0 tokens) or `appid` (v1.0 tokens) | `99045fe1-7639-4a75-9d4a-577b6ca3810f` | The caller is Microsoft Entra's authentication events service, not some other app in the tenant |
+| `iss` | The external tenant's issuer, on `ciamlogin.com` | Issued by PhotoDrop's own tenant |
+| signature, lifetime | As always (Part 6) | Genuine and current |
+
+The `azp` check is the one specific to this feature. Any app in the tenant that can get a token for the PhotoDrop claims provider registration would pass the audience check; only Entra's own service appears as the authorized party `99045fe1-7639-4a75-9d4a-577b6ca3810f`. Microsoft's overview says that checking for this value ensures it is Microsoft Entra that is calling.
+
+For the issuer, the overview writes the external tenant form with the tenant's domain name on `ciamlogin.com`, followed by the tenant ID and `/v2.0`. Part 7 showed that the discovery document of an external tenant actually returns the tenant **ID** in the host as well as in the path, which for PhotoDrop is `https://bbbbcccc-1111-dddd-2222-eeee3333ffff.ciamlogin.com/bbbbcccc-1111-dddd-2222-eeee3333ffff/v2.0`. Rather than type it from either source, copy the exact `issuer` value from the tenant's discovery document (Part 5 showed how to fetch it), because a single character of difference fails every call.
+
+Two configuration rules surface as errors if they are broken, according to the troubleshooting guide: the Application ID URI of the endpoint's registration must have the form `api://` + the endpoint's fully qualified domain name + `/` + the registration's app ID, and that domain must match the target URL's domain.
+
+If the endpoint is hosted on Azure App Service or Azure Functions, the platform's built-in authentication can do these checks instead of code; Microsoft's configuration guide shows both a Microsoft-provider setup (with an **External configuration** option for external tenants) and a generic OpenID Connect setup. PhotoDrop's endpoint does them in code, so they are visible and testable.
+
+## Building the endpoint
+
+The endpoint is a .NET 10 minimal API with the same JWT bearer authentication as PhotoDrop's API in Part 6, pointed at a different audience, plus one authorization policy for the authorized-party check. It reuses Part 8's `PhotoDropDb`. Its configuration, where EXTERNAL_TENANT_ID stands for the external tenant's own ID (`bbbbcccc-1111-dddd-2222-eeee3333ffff` in this topic's examples, not the workforce TENANT_ID of Parts 2 to 6): `Entra:Authority` is `https://photodropcustomers.ciamlogin.com/EXTERNAL_TENANT_ID/v2.0`, `Entra:ClaimsProviderAppId` is the client ID of the PhotoDrop claims provider registration, and `Entra:Issuer` is copied from the discovery document.
+
+First, the contract, as C# records. Only the fields the endpoint reads are modelled; System.Text.Json ignores the rest.
+
+```csharp
+// ---- What Entra sends (only the fields this endpoint reads) ----
+
+public record TokenIssuanceStartRequest(
+    string Type,                         // "microsoft.graph.authenticationEvent.tokenIssuanceStart"
+    TokenIssuanceStartData Data);
+
+public record TokenIssuanceStartData(
+    [property: JsonPropertyName("@odata.type")] string ODataType,
+    Guid TenantId,
+    AuthenticationContext AuthenticationContext);
+
+public record AuthenticationContext(
+    Guid CorrelationId,
+    ServicePrincipalInfo ClientServicePrincipal,     // the app asking for the token
+    ServicePrincipalInfo? ResourceServicePrincipal,  // the API the token is for
+    EventUser User);
+
+public record ServicePrincipalInfo(Guid Id, Guid AppId, string? DisplayName);
+
+public record EventUser(Guid Id, string? DisplayName, string? Mail);   // Id is the user's object ID: the oid
+
+// ---- What Entra expects back ----
+
+public record TokenIssuanceStartResponse(TokenIssuanceStartResponseData Data)
+{
+    public static TokenIssuanceStartResponse WithClaims(Dictionary<string, object> claims) =>
+        new(new TokenIssuanceStartResponseData([new ProvideClaimsForToken(claims)]));
+}
+
+public record TokenIssuanceStartResponseData(IReadOnlyList<ProvideClaimsForToken> Actions)
+{
+    [JsonPropertyName("@odata.type"), JsonPropertyOrder(-1)]
+    public string ODataType => "microsoft.graph.onTokenIssuanceStartResponseData";
+}
+
+public record ProvideClaimsForToken(Dictionary<string, object> Claims)   // values: string or string[] only
+{
+    [JsonPropertyName("@odata.type"), JsonPropertyOrder(-1)]
+    public string ODataType => "microsoft.graph.tokenIssuanceStart.provideClaimsForToken";
+}
+```
+
+Then the program itself:
+
+```csharp
+var builder = WebApplication.CreateBuilder(args);
+var entra = builder.Configuration.GetSection("Entra");
+
+// The one app that may call this endpoint: Microsoft Entra's authentication events service.
+const string EntraAuthEventsAppId = "99045fe1-7639-4a75-9d4a-577b6ca3810f";
+
+builder.Services
+    .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        options.MapInboundClaims = false;
+        options.Authority = entra["Authority"];
+        // The token's aud is the client ID of the app registration that represents THIS endpoint.
+        options.TokenValidationParameters.ValidAudience = entra["ClaimsProviderAppId"];
+        // Copy the exact value of "issuer" from the tenant's discovery document.
+        options.TokenValidationParameters.ValidIssuer = entra["Issuer"];
+    });
+
+builder.Services.AddAuthorization(options =>
+    options.AddPolicy("EntraAuthenticationEvents", policy =>
+        policy.RequireAssertion(ctx =>
+            ctx.User.HasClaim("azp", EntraAuthEventsAppId) ||     // v2.0 tokens
+            ctx.User.HasClaim("appid", EntraAuthEventsAppId))));  // v1.0 tokens
+
+builder.Services.AddDbContext<PhotoDropDb>(o => o.UseSqlite(builder.Configuration.GetConnectionString("PhotoDrop")));
+
+var app = builder.Build();
+app.UseAuthentication();
+app.UseAuthorization();
+
+app.MapPost("/entra/token-issuance-start", async (
+    TokenIssuanceStartRequest request, PhotoDropDb db, ILogger<Program> log, CancellationToken requestAborted) =>
+{
+    if (request.Type != "microsoft.graph.authenticationEvent.tokenIssuanceStart")
+        return Results.BadRequest();
+
+    var oid = request.Data.AuthenticationContext.User.Id;
+
+    // Entra waits at most 2 seconds. Give the database well under that, and if it is slow,
+    // answer with no claims instead of failing the person's sign-in.
+    using var budget = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
+    budget.CancelAfter(TimeSpan.FromMilliseconds(1200));
+
+    var claims = new Dictionary<string, object>();
+    try
+    {
+        var user = await db.Users.AsNoTracking()
+            .Where(u => u.EntraObjectId == oid)
+            .Select(u => new { u.Id })
+            .SingleOrDefaultAsync(budget.Token);
+
+        if (user is not null)
+        {
+            claims["photodrop_uid"] = user.Id.ToString();
+
+            // Example only: Part 11 explains why memberships usually do NOT belong in the token.
+            claims["photodrop_orgs"] = await db.Memberships.AsNoTracking()
+                .Where(m => m.UserId == user.Id)
+                .OrderBy(m => m.OrganizationId)
+                .Select(m => m.OrganizationId + ":" + m.Role.ToString())
+                .ToArrayAsync(budget.Token);
+        }
+        // No user yet (a brand-new sign-up): return no claims. The API links on first call (Part 8).
+    }
+    catch (OperationCanceledException) when (!requestAborted.IsCancellationRequested)
+    {
+        log.LogWarning("Claims lookup timed out for correlation {CorrelationId}",
+            request.Data.AuthenticationContext.CorrelationId);
+    }
+
+    return Results.Ok(TokenIssuanceStartResponse.WithClaims(claims));
+})
+.RequireAuthorization("EntraAuthenticationEvents");
+
+app.Run();
+```
+
+The build used SQLite so it runs anywhere; a production deployment on SQL Server changes only the `UseSqlite` line to `UseSqlServer`. Reading the program top to bottom:
+
+- **Authentication** is Part 6's JWT bearer setup with a different audience. `MapInboundClaims = false` keeps `azp` named `azp`.
+- **The authorization policy** accepts the token only if the authorized party is Entra's authentication events service. A valid token from any other app gets a 403.
+- **The handler** reads the object ID from the request body, queries PhotoDrop's tables with `AsNoTracking()` because nothing is written, and builds the claims.
+- **A brand-new person** has no row yet (Part 8 creates it on their first API call), so they get an empty claims object. Sign-in succeeds; their first token simply lacks `photodrop_uid`.
+- **The time budget** is the subject of a section below.
+
+### Hands-on: calling it locally
+
+The project was built on .NET 10 and run on a laptop. Because no Entra tenant was calling it, a small test harness (not shown, and never deployed) replaced Entra's signing keys with a locally generated key, so that test tokens could be minted with any `azp`. The request body was the example above.
+
+```text
+POST without a token                                  401
+POST with a valid token whose azp is another app      403
+POST with a valid token whose azp is 99045fe1-...     200
+  {"data":{"@odata.type":"microsoft.graph.onTokenIssuanceStartResponseData",
+   "actions":[{"@odata.type":"microsoft.graph.tokenIssuanceStart.provideClaimsForToken",
+   "claims":{"photodrop_uid":"18342","photodrop_orgs":["1:Editor","2:Viewer"]}}]}}
+POST for an object ID with no PhotoDrop user          200
+  ... "claims":   (an empty object)
+```
+
+The three status codes are the three layers working: no token is a 401 (not authenticated), a genuine token from the wrong caller is a 403 (authenticated, not allowed), and only Entra's service gets an answer. To test the same endpoint end to end, Microsoft's guide registers a test client with `https://jwt.ms` as its redirect URI and signs in through the user flow; that step was not executed here.
+
+## From returned attributes to token claims
+
+Entra now has `photodrop_uid` from PhotoDrop's endpoint. Whether it ends up in a token depends on two settings on the app the token is **for**.
+
+### Which app gets the mapping
+
+Microsoft's configuration guide states the rule: the custom claims provider is assigned based on the token's audience. Assign it to the **client** app to get the claims in its **ID token**; assign it to the **resource** app to get them in **access tokens** for that resource.
+
+| Token | Audience | Where to configure the mapping |
+|---|---|---|
+| Access token for PhotoDrop's API | PhotoDrop API | The **PhotoDrop API** enterprise application |
+| ID token for PhotoDrop Web | PhotoDrop Web | The **PhotoDrop Web** enterprise application, only if the web app wants the claim too |
+
+PhotoDrop's API is what needs `photodrop_uid`, so the mapping goes on the PhotoDrop API. An AI assistant calling the API (Part 4) then receives the same claim in its access token without any configuration on the assistant's side, because the audience is the same API.
+
+### Mapping in the portal
+
+1. **Enterprise applications** > **PhotoDrop API** > **Single sign-on**, and under **Attributes & Claims** select **Edit**.
+2. Expand **Advanced settings**. Next to **Custom claims provider**, select **Configure**, pick the extension created earlier, and save.
+3. Select **Add new claim**. Name: `photodrop_uid`. Source: **Attribute**. Source attribute: `customClaimsProvider.photodrop_uid`. Save.
+
+The source attribute names are case-sensitive and must match exactly what the endpoint returns.
+
+### Allowing mapped claims
+
+Claims mapping changes what a token says about a person, so Entra does not apply it to just any app. The PhotoDrop API's manifest needs `acceptMappedClaims` set to `true` (Microsoft's guide also sets `requestedAccessTokenVersion` to `2`, which Part 2 already did). The guide warns not to set `acceptMappedClaims` on a **multitenant** app, because anyone controlling another tenant could then write mapping policies that change what your app receives; the alternative is a custom signing key. PhotoDrop's API is single-tenant, so the flag is appropriate. Microsoft's external tenant page on adding attributes to tokens also tells you to set `isFallbackPublicClient` to `true`; that property concerns public client flows, and the custom claims provider guide does not ask for it, so PhotoDrop leaves it unset unless testing shows otherwise.
+
+### The same mapping through Microsoft Graph
+
+The portal writes a **claims mapping policy** behind the scenes. It can also be created directly with Microsoft Graph and assigned to the PhotoDrop API's service principal. The policy's definition, before it is escaped into the single string Graph expects:
+
+```json
+{
+  "ClaimsMappingPolicy": {
+    "Version": 1,
+    "IncludeBasicClaimSet": "true",
+    "ClaimsSchema": [
+      { "Source": "CustomClaimsProvider", "ID": "photodrop_uid", "JwtClaimType": "photodrop_uid" }
+    ]
+  }
+}
+```
+
+`Source` says where the value comes from, `ID` is the attribute name your endpoint returned, and `JwtClaimType` is the claim name in the token. Microsoft's [claims customization reference](https://learn.microsoft.com/en-us/entra/identity-platform/reference-claims-customization) adds a warning: a claims mapping policy assigned to an app supersedes anything configured for that app on the **Attributes & Claims** page. Choose one place to manage the mapping and stay with it.
+
+### Names you cannot use
+
+The same reference lists a **restricted claim set**: claims that no policy may create or overwrite. It includes `oid`, `sub`, `aud`, `iss`, `tid`, `scp`, `roles`, `email`, `upn`, `preferred_username`, `groups` and many more, and any claim whose name starts with `xms_`. So a custom claims provider cannot change who the token is about, which API it is for, or which permissions it grants. That is a security boundary: your endpoint can *add* to a token, never *rewrite* its identity or its scopes. Prefixing your claims, as in `photodrop_uid`, keeps them clearly yours and far from reserved names.
+
+### The result
+
+Ana's access token for PhotoDrop's API, decoded, now contains a line it never had before:
+
+```json
+{
+  "aud": "77778888-cccc-9999-dddd-0000eeee1111",
+  "iss": "https://bbbbcccc-1111-dddd-2222-eeee3333ffff.ciamlogin.com/bbbbcccc-1111-dddd-2222-eeee3333ffff/v2.0",
+  "oid": "55556666-ffff-7777-aaaa-8888bbbb9999",
+  "azp": "EXTERNAL_WEB_CLIENT_ID",
+  "scp": "Photos.Read Photos.Write",
+  "photodrop_uid": "18342",
+  "ver": "2.0"
+}
+```
+
+(Other claims are omitted; the audience is PhotoDrop API's client ID in the external tenant, the issuer has the tenant ID in the host as Part 7 showed, and the exact issuer value always comes from the discovery document.)
+
+### Using it in the API, with a fallback
+
+```csharp
+// photodrop_uid is a convenience, not a requirement: a token issued while the
+// claims endpoint was slow, or before the person had a PhotoDrop row, will not have it.
+var uidClaim = User.FindFirst("photodrop_uid")?.Value;
+var userId = uidClaim is not null
+    ? int.Parse(uidClaim)
+    : (await linker.FindOrCreateAsync(User, ct)).Id;   // Part 8's lookup by oid
+```
+
+The fallback is not optional. Some tokens will lack the claim (a first sign-up, a timed-out lookup), and the API must still work. Trusting `photodrop_uid` is safe because only Entra can sign the token and the claims mapping is only applied to tokens for PhotoDrop's API; the claim came from PhotoDrop's own endpoint, through Entra, into a signed token.
+
+## Latency and failure
+
+The claims endpoint now sits **on the path of every sign-in**. Its speed is part of sign-in speed, and its outages are sign-in outages. Microsoft documents the boundaries, and they are tight.
+
+### The numbers
+
+Microsoft's [External ID service limits](https://learn.microsoft.com/en-us/entra/external-id/customers/reference-service-limits), as of November 2026:
+
+| Limit | Value |
+|---|---|
+| Maximum custom authentication extension timeout | 2,000 ms |
+| Maximum custom authentication extension retries | 1 |
+| Maximum extension requests per second, combined across all extensions in the tenant | 50 |
+| Number of custom authentication extensions per tenant | 100 |
+
+Two seconds is the whole budget for Entra's call to reach PhotoDrop, PhotoDrop's work, and the answer coming back. The limit of 50 calls per second is shared by every extension in the tenant, including Part 10's password migration endpoint if both run at once.
+
+### What happens when the endpoint fails
+
+Microsoft's [troubleshooting guide](https://learn.microsoft.com/en-us/entra/identity-platform/custom-extension-troubleshoot) describes the behaviour: if the call fails, an OpenID Connect app is sent back an error and **no token is issued**. The error the app receives is generic; the details are in Entra's sign-in logs, under the **Authentication Events** tab of a sign-in entry, which records the HTTP status, error code, duration and retries.
+
+The error codes in that guide read like a checklist of ways to get this wrong:
+
+| Code | Name | Typical cause |
+|---|---|---|
+| 1003002 | CustomExtensionInvalidHTTPStatus | The endpoint returned something other than an accepted status |
+| 1003003 | CustomExtensionInvalidResponseBody | The JSON did not match the schema |
+| 1003004 | CustomExtensionThrottlingError | Too many extension calls in the tenant |
+| 1003005 | CustomExtensionTimedOut | No answer within the timeout; can also indicate an invalid access token |
+| 1003006 | CustomExtensionInvalidResponseContentType | The response was not `application/json` |
+| 1003007 | CustomExtensionNullClaimsResponse | The claims bag was null instead of an empty object |
+| 1003014 | CustomExtensionIncorrectResourceIdFormat | The Application ID URI is not `api://` + domain + `/` + app ID |
+| 1003021 | CustomExtensionPermissionNotGrantedToServicePrincipal | Admin consent for receiving the calls was never granted |
+| 1003025 | CustomExtensionResponseClaimsSizeExceeded | The returned claims are over the size limit |
+
+Put that together with the flow diagram earlier in this part: if PhotoDrop's claims endpoint is down, **nobody can sign in to PhotoDrop at all**, even though PhotoDrop's API could have worked perfectly well without `photodrop_uid`. A convenience has become a single point of failure.
+
+### Designing for it
+
+PhotoDrop's endpoint takes three defensive decisions, and they generalize.
+
+**Fail open, but only with less.** When the database is slow, the handler stops waiting at 1.2 seconds and returns an empty claims object, which Entra accepts. Sign-in succeeds; the token lacks `photodrop_uid`; the API falls back to Part 8's lookup. This is safe *because the missing claim means less, never more*. If a claim granted access, such as a hypothetical `photodrop_admin`, then "missing" must mean "not an admin", and the API must never treat absence as permission.
+
+**Leave room for the retry.** With one retry allowed inside Entra's limits, an endpoint that answers in 1.9 seconds on a bad day leaves nothing for a second attempt. A budget well under the limit, and an index on `EntraObjectId` so the query takes milliseconds, keep the common case far from the edge.
+
+**Keep it warm and local.** Microsoft's performance advice in the troubleshooting guide: cache tokens for any downstream APIs instead of fetching them per call, log the time spent in downstream services, and choose hosting that does not go cold (for Azure Functions, a Premium or Dedicated plan rather than consumption). A serverless function that takes four seconds to start after a quiet night fails the first sign-ins of the morning.
+
+The documentation describes the event as firing whenever a token is about to be issued to an application. At the time of writing, it does not spell out which token requests that includes beyond interactive sign-in, such as a client silently redeeming a refresh token. Measure it in your own sign-in logs before sizing the endpoint, and assume it is called more often, not less.
+
+## How big may a token get?
+
+A token is not stored on a server and fetched by id. The entire JWT travels in the `Authorization` header of every API request. So every claim added is paid for on every call, and headers have size limits in web servers, proxies and gateways. Microsoft's own claims are designed around this: the `groups` claim stops listing groups after 200 for JWTs and switches to an "overage" pointer, explicitly to stay within HTTP header size limits, according to the access token reference.
+
+For custom claims, Entra adds its own ceiling: **3 KB in total** for everything a custom claims provider returns. `photodrop_uid` costs about 25 bytes. `photodrop_orgs` is the danger: an agency freelancer in 40 studios produces a 40-element array, and a platform that once allowed only a handful of memberships per person can quietly grow until one heavy user's sign-in fails with `CustomExtensionResponseClaimsSizeExceeded`. A claim whose size depends on how much data a customer has is a claim with a hidden limit.
+
+## What not to put in a token
+
+Being able to put PhotoDrop's data into tokens raises the real question: what *should* go there? Three properties of tokens settle it.
+
+1. **Anyone holding a token can read it.** A JWT is signed, not encrypted ([Inside a token](/notes/mcp/inside-a-token)). The client app holding Ana's access token, including an AI assistant built by another company, can decode every claim.
+2. **A token cannot be changed after it is issued.** Whatever it says stays true, as far as the API can tell, until it expires, 60 to 90 minutes by default.
+3. **A token travels everywhere.** Headers are logged by proxies, captured in traces, pasted into support tickets.
+
+| Candidate claim | Verdict | Reason |
+|---|---|---|
+| `photodrop_uid` | **Good** | Stable for the life of the account, small, not secret, saves a lookup |
+| A stable attribute such as a customer tier that changes rarely | Acceptable | Small and slow-changing; staleness for an hour is tolerable |
+| `photodrop_orgs` with roles | **Usually not** | Changes when an Owner adds or removes someone; a removed Editor keeps the claim until the token expires; size grows with memberships |
+| A flag that grants access, such as "is PhotoDrop staff" | Only with care | Revoking it takes up to a token lifetime; absence must mean no access |
+| Email, phone, address, date of birth | No | Personal data readable by every client and every log that captures the header |
+| Secrets, API keys, internal URLs | Never | The client can read them |
+| Anything large or unbounded | No | Size limits and per-request cost |
+
+The `photodrop_orgs` row is the important one. If the API trusted it, Ravi removing Ana from Lumen Studio would not take effect until Ana's token expired, up to an hour and a half later. With the live membership check from Part 8, it takes effect on her next request. Part 11 builds on exactly this comparison and recommends keeping identity in the token (such as `photodrop_uid`) while checking membership live, with a short cache.
+
+## Common questions
+
+**Is a custom claims provider the same thing as optional claims?**
+No. Optional claims are extra claims Microsoft already knows how to produce from the directory, such as a family name, which you switch on per app. A custom claims provider produces claims from *your* system by calling your endpoint at issuance.
+
+**Why does the endpoint need its own app registration?**
+Because Entra authenticates to it with an access token, and an access token needs an audience. The registration is that audience. It also carries the permission that lets it receive the calls, and its client ID is what the endpoint checks as `aud`.
+
+**Can the endpoint change `oid`, `scp` or `roles`?**
+No. Those are in the restricted claim set and no mapping can create or overwrite them. A custom claims provider adds new claims; it cannot change who the token is about or which permissions it holds.
+
+**The endpoint returns `photodrop_uid`, but the token does not contain it. Why?**
+In order of likelihood: the custom claims provider is assigned to the client app instead of the resource (or the reverse), the claim was never mapped from `customClaimsProvider.photodrop_uid`, the attribute name differs in case, or `acceptMappedClaims` is not set on the app that owns the mapping. Check the sign-in log's Authentication Events tab first, to confirm the endpoint was called at all.
+
+**What if the custom claims provider is called but PhotoDrop has never heard of the person?**
+Return an empty claims object. The sign-in succeeds, and the token simply lacks the claim. Returning an error would block the person from ever signing in to create their PhotoDrop record.
+
+**Does every client app get the claim?**
+Every client that gets an access token *for PhotoDrop's API* gets it, because the mapping is on the API. That includes third-party clients such as an AI assistant, which can read it. That is one more reason `photodrop_uid` is fine (it is not secret) and personal data is not.
+
+**Could the endpoint use the client app's identity to return different claims to different apps?**
+Yes: the request includes `clientServicePrincipal`, so the endpoint knows which app is asking. It is rarely worth it. Claims meant for the API should not depend on which client asked, or the API's behaviour starts depending on the client in ways that are hard to see.
+
+**Why not skip the custom claims provider and just cache the oid-to-user lookup in the API?**
+That is a perfectly good design, and often the better one: an in-memory cache keyed by `oid` makes the lookup almost free and adds nothing to the sign-in path. The custom claims provider earns its place when several services all need the same derived identifier, or when an app cannot easily do the lookup itself. PhotoDrop's API keeps the fallback either way.
+
+## Sources
+
+- [Custom authentication extensions overview](https://learn.microsoft.com/en-us/entra/identity-platform/custom-extension-overview): the sign-in flow, and how to protect your REST API (bearer token, `azp` or `appid` value, audience, external tenant issuer)
+- [Custom authentication extensions in External ID](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-custom-extensions): the events in external tenants and the token issuance start event
+- [Supported features in external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-supported-features-customers): which extension events apply to which authentication approach
+- [Custom claims provider overview](https://learn.microsoft.com/en-us/entra/identity-platform/custom-claims-provider-overview): what a custom claims provider is for
+- [OnTokenIssuanceStart event reference](https://learn.microsoft.com/en-us/entra/identity-platform/custom-claims-provider-reference): the request and response contract, supported data types, the 3 KB claim size limit, and the claims mapping policy
+- [Configure a custom claims provider for the OnTokenIssuanceStart event](https://learn.microsoft.com/en-us/entra/identity-platform/custom-extension-tokenissuancestart-configuration): portal and Graph steps, `acceptMappedClaims`, assignment by audience, and protecting the endpoint in external tenants
+- [Create a REST API for the OnTokenIssuanceStart event](https://learn.microsoft.com/en-us/entra/identity-platform/custom-extension-tokenissuancestart-setup): the Azure Functions route, and the authority format for external tenants
+- [Troubleshoot a custom authentication extension](https://learn.microsoft.com/en-us/entra/identity-platform/custom-extension-troubleshoot): error behaviour, sign-in logs, the error code table and performance advice
+- [External ID service limits](https://learn.microsoft.com/en-us/entra/external-id/customers/reference-service-limits): timeout, retries and the requests-per-second cap for extensions
+- [Claims customization reference](https://learn.microsoft.com/en-us/entra/identity-platform/reference-claims-customization): claims mapping policy structure, precedence, and the restricted claim set
+- [Add attributes to token claims (external tenants)](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-add-attributes-to-token): the directory attribute alternative
+- [Access token claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference): the groups overage limit and why header size matters
+- [Configurable token lifetimes](https://learn.microsoft.com/en-us/entra/identity-platform/configurable-token-lifetimes): how long a claim stays in circulation
+
+## What comes next
+
+PhotoDrop can now issue tokens that carry its own data, and it has met custom authentication extensions for the first time. **Part 10** uses a second one, `OnPasswordSubmit`, for a harder problem: PhotoDrop for individuals already has thousands of people with bcrypt password hashes in its own database, and they should be able to keep their passwords when they move to Entra.

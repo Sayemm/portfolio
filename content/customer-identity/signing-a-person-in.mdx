@@ -1,0 +1,806 @@
+---
+title: "Signing a person in, request by request"
+date: 2026-11-30
+status: written
+minutes: 30
+order: 5
+lead: "Every sign-in button hides the same short conversation between a browser, a client app and an identity provider. This part has that conversation by hand, against Entra's v2.0 endpoints, with PowerShell and a browser: reading the discovery document, creating a PKCE verifier and challenge, building the authorize URL, signing in and copying the code out of a page that fails to load, redeeming the code, decoding the ID token and the access token claim by claim, and using the refresh token. Along the way it explains state and nonce, the OpenID Connect scopes, and exactly how Entra decides which API a token is for: from the scope, one resource per token, and not from the resource parameter of RFC 8707, which the v2.0 endpoint does not support."
+---
+
+Part 4 registered **PhotoDrop Desktop Test**, a public client with the redirect URI `http://localhost`, and gave it the delegated scopes `Photos.Read` and `Photos.Write` on the **PhotoDrop API**. That registration exists so that this part can do something libraries normally hide: sign a person in, one HTTP request at a time, and look at every value that moves.
+
+The flow is the **authorization code flow with PKCE**. The [Azure Identity series, Part 7](/notes/azure-identity/oauth-2.0-and-tokens) sketched it in six lines, and the [MCP series](/notes/mcp/oauth-from-the-beginning) explained why a code comes back instead of a token and what PKCE protects. Here it runs for real, against the workforce developer tenant used since Part 2, and the result is a pair of genuine tokens that Part 6 will teach the API to check.
+
+Nothing below needs a library, an SDK or a web server. It needs Windows PowerShell 5.1 or PowerShell 7, a browser, and three values from Parts 2 and 4.
+
+## What you need
+
+| Placeholder | Value | Where it comes from | Example value in this topic |
+|---|---|---|---|
+| TENANT_ID | The Directory (tenant) ID of the workforce developer tenant | Any registration's **Overview** page | `aaaabbbb-0000-cccc-1111-dddd2222eeee` |
+| DESKTOP_CLIENT_ID | The Application (client) ID of **PhotoDrop Desktop Test** | Part 4 | `dddd1111-2222-4333-8444-555566667777` |
+| API_CLIENT_ID | The Application (client) ID of **PhotoDrop API**; its Application ID URI is `api://` followed by this value | Part 2 | `11112222-bbbb-3333-cccc-4444dddd5555` |
+| A user to sign in as | Any user in that tenant; a test user is better than an administrator, because it shows what an ordinary member sees | The tenant's **Users** page | Ana, `ana@photodropdev.onmicrosoft.com` |
+
+The code uses the placeholder names; the decoded tokens later in the part show the example values, so that they line up with the tokens Part 2 described. Part 2 also set the PhotoDrop API's `requestedAccessTokenVersion` to `2`, so the access token you receive is a v2.0 token.
+
+If Part 4's admin consent was granted, the sign-in goes straight through. If not, a consent screen appears, which is worth seeing once.
+
+## The whole conversation
+
+<Diagram title="Authorization code with PKCE, by hand">
+  <DiagramRow>
+    <DiagramNode title="0. Discovery" sub="PowerShell to Entra" items="GET the openid-configuration document" />
+    <DiagramArrow />
+    <DiagramNode title="1. Secrets for this sign-in" sub="PowerShell only" items="code verifier, code challenge, state, nonce" />
+    <DiagramArrow />
+    <DiagramNode title="2. Authorize URL" sub="PowerShell only" items="client_id, redirect_uri, scope, state, nonce, code_challenge" />
+  </DiagramRow>
+  <DiagramArrow down label="front channel: the browser" align="start" />
+  <DiagramRow>
+    <DiagramNode title="3. Sign in" sub="browser and Entra" items="sign-in page, maybe consent, redirect to localhost with a code" />
+    <DiagramArrow />
+    <DiagramNode title="4. Redeem the code" sub="PowerShell to Entra" items="POST code and code_verifier to /token" />
+    <DiagramArrow />
+    <DiagramNode title="5 and 6. Use the result" sub="PowerShell only, then to Entra" items="decode ID and access tokens, refresh" />
+  </DiagramRow>
+</Diagram>
+
+Steps 0, 4 and 6 are direct calls from PowerShell to Entra: the **back channel**. Step 3 happens in the browser, the **front channel**, and the only thing that crosses from the browser back to PowerShell is a short-lived code that is useless without the verifier from step 1.
+
+Every snippet below runs in one PowerShell window, in order, and builds on the variables of the previous ones. The complete script is at the end of the part.
+
+## Step 0: the discovery document
+
+An OpenID Connect provider publishes a **discovery document** (its formal name is the OpenID Provider Configuration Document) at a well-known address: the **authority** followed by `/.well-known/openid-configuration`. For a workforce tenant on the v2.0 endpoints, the authority is `https://login.microsoftonline.com/TENANT_ID/v2.0`.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12   # harmless on PowerShell 7
+
+$tenantId    = 'TENANT_ID'
+$clientId    = 'DESKTOP_CLIENT_ID'
+$apiClientId = 'API_CLIENT_ID'
+$redirectUri = 'http://localhost'
+
+$authority = "https://login.microsoftonline.com/$tenantId/v2.0"
+$metadata  = Invoke-RestMethod -Uri "$authority/.well-known/openid-configuration"
+$metadata | Select-Object issuer, authorization_endpoint, token_endpoint, jwks_uri, scopes_supported
+```
+
+The answer is a JSON object. These are the fields that matter for this part, as returned on 2026-11-30 (the tenant-independent `organizations` variant of the document shows the issuer as a template, with a literal placeholder for the tenant ID in braces; a tenant-specific document shows the real ID):
+
+```json
+{
+  "issuer": "https://login.microsoftonline.com/TENANT_ID/v2.0",
+  "authorization_endpoint": "https://login.microsoftonline.com/TENANT_ID/oauth2/v2.0/authorize",
+  "token_endpoint": "https://login.microsoftonline.com/TENANT_ID/oauth2/v2.0/token",
+  "jwks_uri": "https://login.microsoftonline.com/TENANT_ID/discovery/v2.0/keys",
+  "end_session_endpoint": "https://login.microsoftonline.com/TENANT_ID/oauth2/v2.0/logout",
+  "userinfo_endpoint": "https://graph.microsoft.com/oidc/userinfo",
+  "response_types_supported": ["code", "id_token", "code id_token", "id_token token"],
+  "response_modes_supported": ["query", "fragment", "form_post"],
+  "scopes_supported": ["openid", "profile", "email", "offline_access"],
+  "subject_types_supported": ["pairwise"],
+  "id_token_signing_alg_values_supported": ["RS256"],
+  "token_endpoint_auth_methods_supported": ["client_secret_post", "private_key_jwt", "client_secret_basic", "self_signed_tls_client_auth"]
+}
+```
+
+| Field | What it tells a client |
+|---|---|
+| `issuer` | The exact value every token from this tenant carries in `iss`. Part 6 tells the API to expect it |
+| `authorization_endpoint` | Where to send the browser (step 2) |
+| `token_endpoint` | Where to redeem codes and refresh tokens (steps 4 and 6) |
+| `jwks_uri` | The public keys that check token signatures, as the [MCP series](/notes/mcp/inside-a-token) explained |
+| `scopes_supported` | Only the OpenID Connect scopes; an API's own scopes are not listed here |
+| `subject_types_supported: pairwise` | The `sub` claim is different for each app the same person signs in to (step 5 shows it) |
+| `token_endpoint_auth_methods_supported` | How a **confidential** client may authenticate; a public client uses none of them |
+
+Two fields are notable by their absence. There is no `registration_endpoint`, which matches Part 4: Entra does not offer Dynamic Client Registration. And there is no `code_challenge_methods_supported`, even though Microsoft's protocol reference states that the platform supports both `plain` and `S256`. The absence is a gap in the document, not in the feature; a client that insisted on seeing the field before using PKCE would never use it against Entra's v2.0 endpoints.
+
+## Step 1: a verifier, a challenge, a state and a nonce
+
+Four random values are created fresh for every sign-in. Two belong to PKCE, two to protecting the response.
+
+### The PKCE pair
+
+[RFC 7636](https://www.rfc-editor.org/rfc/rfc7636) defines them precisely:
+
+- The **code verifier** is a high-entropy random string of 43 to 128 characters, using only letters, digits and the four characters hyphen, period, underscore and tilde.
+- The **code challenge**, for the `S256` method, is `BASE64URL(SHA256(ASCII(code_verifier)))`: take the verifier's characters as ASCII bytes, hash them with SHA-256, and encode the 32-byte hash in base64url.
+
+**Base64url** is ordinary Base64 with two changes so that the result is safe in a URL: `+` becomes `-`, `/` becomes `_`, and the trailing `=` padding is removed. Thirty-two random bytes become exactly 43 base64url characters, which is the smallest verifier the RFC allows and plenty of entropy.
+
+```powershell
+function ConvertTo-Base64Url([byte[]] $Bytes) {
+    [Convert]::ToBase64String($Bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+function New-RandomBase64Url([int] $ByteCount) {
+    $bytes = New-Object byte[] $ByteCount
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    $rng.GetBytes($bytes)
+    $rng.Dispose()
+    ConvertTo-Base64Url $bytes
+}
+
+function Get-CodeChallenge([string] $CodeVerifier) {
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    $hash = $sha256.ComputeHash([Text.Encoding]::ASCII.GetBytes($CodeVerifier))
+    $sha256.Dispose()
+    ConvertTo-Base64Url $hash
+}
+
+$codeVerifier  = New-RandomBase64Url 32
+$codeChallenge = Get-CodeChallenge $codeVerifier
+$state         = New-RandomBase64Url 16
+$nonce         = New-RandomBase64Url 16
+
+"verifier : $codeVerifier ($($codeVerifier.Length) characters)"
+"challenge: $codeChallenge"
+```
+
+A few details are deliberate. The random bytes come from `RandomNumberGenerator`, a cryptographic generator, not from `Get-Random`, which is not meant for secrets. The hash is computed over the verifier's **ASCII text**, not over the original random bytes; hashing the bytes is a common mistake that produces a challenge Entra will never match. And the verifier is itself base64url text, so it already uses only the characters RFC 7636 allows.
+
+It is worth proving the functions against the RFC rather than trusting them. Appendix B of RFC 7636 gives a worked example, and the functions reproduce it exactly:
+
+```powershell
+Get-CodeChallenge 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk'
+# E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM   (the value printed in RFC 7636, Appendix B)
+```
+
+Running the whole step produced, for one sign-in:
+
+```text
+verifier : Mb0PcpVGZTONFfyL9pqpU9x52LJrEF8vMijmALOpOF4 (43 characters)
+challenge: xlVJwj7oPVH2IkK_su3zPzczCHOeB3IGB46CBmJ7yAY
+```
+
+Only the challenge leaves the machine in step 2. The verifier stays in the PowerShell session until step 4.
+
+### State and nonce
+
+PKCE proves that the app **redeeming** the code is the app that **started** the sign-in. Two more values protect the other direction.
+
+| Value | Sent in | Comes back in | Protects against |
+|---|---|---|---|
+| `state` | The authorize URL | The redirect, next to the code | **Cross-site request forgery**: an attacker tricking the app into accepting a code from a sign-in the app never started, such as the attacker's own account. The app checks that the returned `state` is the one it sent |
+| `nonce` | The authorize URL | The **ID token**, as the `nonce` claim | **Replay of ID tokens**: an ID token captured from some other sign-in being presented as the result of this one. The app checks that the claim equals the value it sent |
+
+Both are random, single-use, and kept by the app between the request and the response. Microsoft's reference marks `state` as recommended and describes the ID token's `nonce` claim as matching the value in the original authorize request; the app should reject the token if it does not.
+
+## Step 2: the authorize URL
+
+The authorize request is a plain `GET` in the browser, with every parameter in the query string.
+
+```powershell
+$apiScope = "api://$apiClientId/Photos.Read"
+$scope    = "openid profile offline_access $apiScope"
+
+$query = [ordered]@{
+    client_id             = $clientId
+    response_type         = 'code'
+    redirect_uri          = $redirectUri
+    response_mode         = 'query'
+    scope                 = $scope
+    state                 = $state
+    nonce                 = $nonce
+    code_challenge        = $codeChallenge
+    code_challenge_method = 'S256'
+}
+$authorizeUrl = $metadata.authorization_endpoint + '?' +
+    (($query.GetEnumerator() | ForEach-Object { $_.Key + '=' + [uri]::EscapeDataString($_.Value) }) -join '&')
+$authorizeUrl
+```
+
+`[uri]::EscapeDataString` percent-encodes each value, so the spaces between scopes become `%20` and the slashes and colons of `api://` and `http://localhost` are encoded too. The result, with placeholders:
+
+```text
+https://login.microsoftonline.com/TENANT_ID/oauth2/v2.0/authorize?client_id=DESKTOP_CLIENT_ID&response_type=code&redirect_uri=http%3A%2F%2Flocalhost&response_mode=query&scope=openid%20profile%20offline_access%20api%3A%2F%2FAPI_CLIENT_ID%2FPhotos.Read&state=Q60DPCMT-CuwOY4JzV2DDQ&nonce=qH03IIhRtiUzR3PfLkNEUg&code_challenge=xlVJwj7oPVH2IkK_su3zPzczCHOeB3IGB46CBmJ7yAY&code_challenge_method=S256
+```
+
+| Parameter | Value here | Why |
+|---|---|---|
+| `client_id` | PhotoDrop Desktop Test's client ID | Which registration is asking. Entra looks up its redirect URIs and its kind (public) |
+| `response_type` | `code` | Ask for an authorization code, not a token, on the front channel |
+| `redirect_uri` | `http://localhost` | Must exactly match a registered redirect URI, apart from the localhost port (Part 4) |
+| `response_mode` | `query` | Put the code in the redirect's query string, where it shows in the address bar. It is the default for a code; it is written out here for clarity |
+| `scope` | `openid profile offline_access api://API_CLIENT_ID/Photos.Read` | What the client wants: three OpenID Connect scopes and one API scope (next section) |
+| `state` | random | Checked when the code comes back |
+| `nonce` | random | Checked inside the ID token |
+| `code_challenge` | the SHA-256 fingerprint of the verifier | Entra stores it with the code |
+| `code_challenge_method` | `S256` | The fingerprint method. `plain` (sending the verifier itself) is supported by Entra but defeats the purpose |
+
+Optional parameters worth knowing: `prompt=login` forces the password page even when the browser already has a session, `prompt=consent` forces the consent screen, `prompt=select_account` shows the account picker, and `login_hint` pre-fills the user name.
+
+### The four kinds of scope in one request
+
+The `scope` parameter is doing two different jobs at once, which is the source of much confusion:
+
+| Scope | Belongs to | Effect |
+|---|---|---|
+| `openid` | OpenID Connect | Makes this a **sign-in**: Entra returns an **ID token** with a `sub` claim. Shown on consent screens as "Sign you in" |
+| `profile` | OpenID Connect | Adds profile claims such as `name`, `preferred_username` and `oid` to the ID token. Microsoft's claims reference also lists it as the scope that brings `oid` and `tid` into access tokens for users |
+| `offline_access` | OpenID Connect | Asks for a **refresh token**. On the v2.0 endpoint it must be requested explicitly, or no refresh token is returned |
+| `api://API_CLIENT_ID/Photos.Read` | PhotoDrop API | The **delegated permission** from Part 3. This is what makes the access token a token for PhotoDrop |
+
+The first three describe the person and the session; they belong to no API. Only the last one names a resource, and that turns out to decide almost everything about the access token, as the section after step 5 shows.
+
+## Step 3: sign in, and copy the code
+
+Open the URL in the default browser, sign in, and paste back where the browser ended up:
+
+```powershell
+function Get-QueryParameters([string] $Url) {
+    $result = @{}
+    $query = ([uri] $Url).Query.TrimStart('?')
+    foreach ($pair in ($query -split '&' | Where-Object { $_ })) {
+        $name, $value = $pair -split '=', 2
+        $result[[uri]::UnescapeDataString($name)] = [uri]::UnescapeDataString(($value -replace '\+', ' '))
+    }
+    $result
+}
+
+Start-Process $authorizeUrl
+$redirected = Read-Host 'Paste the full address from the browser'
+
+$response = Get-QueryParameters $redirected
+if ($response['error']) { throw "Sign-in failed: $($response['error']): $($response['error_description'])" }
+if ($response['state'] -cne $state) { throw 'The state does not match. Do not use this code.' }
+$code = $response['code']
+```
+
+In the browser, this is what happens:
+
+1. Entra's sign-in page appears and asks for the user name and password (and multifactor authentication if the tenant requires it). PowerShell never sees any of this.
+2. If consent has not been granted, a **consent screen** lists what PhotoDrop Desktop Test is asking for: "Sign you in", "View your basic profile", "Maintain access to data you have given it access to" (that is `offline_access`), and the user consent display name Part 3 gave `Photos.Read`, "Read your PhotoDrop photos".
+3. Entra redirects the browser to the registered redirect URI with the code attached. Because the registered URI has no path, Entra adds a trailing slash.
+4. The page **fails to load**. The browser shows something like "This site can't be reached" or "connection refused", because nothing on the laptop is listening on port 80. That is expected: a real native app would have started a small listener to catch this request. Here, the address bar is the listener.
+
+The address bar now holds something like this (shortened):
+
+```text
+http://localhost/?code=1.AXEA9VhK...long...&state=Q60DPCMT-CuwOY4JzV2DDQ&session_state=...
+```
+
+Copy the **whole** address and paste it at the prompt. The helper splits the query string, decodes each value, and the script checks two things before going further: that there is no `error` parameter, and that `state` is exactly the value from step 1. A mismatched state means this code did not come from the sign-in this session started, and it must be thrown away.
+
+If something went wrong, the error arrives at the same address instead of a code, for example `error=access_denied` when the user declined consent. Microsoft's authorize-endpoint errors include `invalid_request`, `unauthorized_client`, `access_denied`, `invalid_resource` and `interaction_required`. A redirect URI mismatch is different: Entra does not redirect at all (sending an error to an unregistered address would defeat the point), and shows `AADSTS50011` on its own page.
+
+Be quick. Microsoft's reference says authorization codes are short-lived and typically expire after about one minute, which is why the script redeems the code immediately after the paste rather than leaving it for a separate step.
+
+## Step 4: redeem the code
+
+The code goes to the token endpoint as a form-encoded `POST`, together with the verifier:
+
+```powershell
+$tokenUri = $metadata.token_endpoint
+
+function Invoke-TokenRequest([hashtable] $Body) {
+    try {
+        Invoke-RestMethod -Method Post -Uri $tokenUri -Body $Body -ContentType 'application/x-www-form-urlencoded'
+    } catch {
+        $details = $_.ErrorDetails.Message
+        if ($details) {
+            $err = $details | ConvertFrom-Json
+            throw "Token request failed: $($err.error): $(($err.error_description -split "`r?`n")[0])"
+        }
+        throw
+    }
+}
+
+$tokens = Invoke-TokenRequest @{
+    client_id     = $clientId
+    grant_type    = 'authorization_code'
+    code          = $code
+    redirect_uri  = $redirectUri
+    code_verifier = $codeVerifier
+    scope         = $scope
+}
+"token_type: $($tokens.token_type)  expires_in: $($tokens.expires_in)  scope: $($tokens.scope)"
+```
+
+`Invoke-RestMethod` turns the hashtable into an `application/x-www-form-urlencoded` body and encodes each value. On the wire, the request is:
+
+```http
+POST /TENANT_ID/oauth2/v2.0/token HTTP/1.1
+Host: login.microsoftonline.com
+Content-Type: application/x-www-form-urlencoded
+
+client_id=DESKTOP_CLIENT_ID
+&grant_type=authorization_code
+&code=1.AXEA9VhK...
+&redirect_uri=http%3A%2F%2Flocalhost
+&code_verifier=Mb0PcpVGZTONFfyL9pqpU9x52LJrEF8vMijmALOpOF4
+&scope=openid%20profile%20offline_access%20api%3A%2F%2FAPI_CLIENT_ID%2FPhotos.Read
+```
+
+| Parameter | Why it is there |
+|---|---|
+| `client_id` | The same client that started the sign-in |
+| `grant_type=authorization_code` | Which grant this is |
+| `code` | The code from step 3 |
+| `redirect_uri` | Must be the same value as in step 2, so a code cannot be moved to a different redirect |
+| `code_verifier` | Entra hashes it and compares the result with the challenge it stored in step 2 |
+| `scope` | Optional. Microsoft describes it as an extension that lets the client declare which resource it wants the token for; the scopes must all belong to **one** resource, plus the OpenID Connect scopes |
+
+There is **no client secret**. PhotoDrop Desktop Test is a public client, and Microsoft's reference is explicit that public clients must not use secrets or certificates when redeeming a code. The verifier is what proves this request comes from the same place as step 2.
+
+A successful response is JSON with six fields:
+
+```json
+{
+  "token_type": "Bearer",
+  "scope": "api://API_CLIENT_ID/Photos.Read",
+  "expires_in": 4413,
+  "ext_expires_in": 4413,
+  "access_token": "eyJ0eXAiOiJKV1Qi...",
+  "refresh_token": "1.AXEA9VhK...",
+  "id_token": "eyJ0eXAiOiJKV1Qi..."
+}
+```
+
+`expires_in` is the access token's lifetime in seconds; Microsoft assigns a random default between 60 and 90 minutes so that renewals do not all arrive at once. `scope` lists the scopes the **access token** is valid for, which is the authoritative answer for the client: clients are told to read this field rather than open the access token. The `id_token` is there because `openid` was requested, and the `refresh_token` because `offline_access` was.
+
+When redemption fails, the response is HTTP 400 with an `error`, an `error_description` that starts with an `AADSTS` code, and trace and correlation IDs. A deliberately broken request (a made-up client ID and code, sent to the real endpoint while preparing this part) came back like this:
+
+```text
+Token request failed: invalid_grant: AADSTS9002313: Invalid request. Request is malformed or invalid. Trace ID: ... Correlation ID: ... Timestamp: 2026-11-30 19:05:05Z
+```
+
+The failures most likely in this exercise, with their codes from Microsoft's error reference (Part 15 covers them all in context):
+
+| Symptom | Likely code | Cause |
+|---|---|---|
+| `invalid_grant` mentioning the code verifier | `AADSTS50148` or `AADSTS501481` | The verifier does not hash to the challenge: a new verifier was generated between steps 2 and 4, or the hash was computed over the wrong bytes |
+| `invalid_grant`, code already redeemed | `AADSTS54005` | The same code was sent twice. Codes are single-use |
+| `invalid_grant`, expired | various | More than about a minute passed between the redirect and the redemption |
+| Body must contain `client_assertion` or `client_secret` | `AADSTS7000218` | The redirect URI is registered under **Web**, so Entra treats the app as confidential (Part 4) |
+| Scope contains more than one resource | `AADSTS700022` | The `scope` at the token endpoint names two APIs |
+| Consent missing | `AADSTS65001` | Nobody consented to the scope for this user and client |
+
+Two experiments make PKCE tangible. Repeat steps 1 to 3, then before step 4 replace `$codeVerifier` with a fresh `New-RandomBase64Url 32`: redemption fails with `invalid_grant`, because the new verifier does not hash to the stored challenge. Then redeem a good code twice: the second attempt fails, because codes are single-use. A thief who intercepted a code in the browser is in the position of the first experiment, without the verifier.
+
+## Step 5: decode both tokens
+
+Both tokens are JSON Web Tokens: three base64url parts separated by dots, as [Inside a token](/notes/mcp/inside-a-token) explained. Reading them needs no key:
+
+```powershell
+function ConvertFrom-Base64Url([string] $Text) {
+    $base64 = $Text.Replace('-', '+').Replace('_', '/')
+    switch ($base64.Length % 4) {
+        2 { $base64 += '==' }
+        3 { $base64 += '=' }
+        1 { throw 'Not valid base64url text.' }
+    }
+    [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($base64))
+}
+
+function Show-Jwt([string] $Token) {
+    $parts = $Token.Split('.')
+    if ($parts.Count -ne 3) { throw "A JWT has 3 parts; this has $($parts.Count)." }
+    $header  = ConvertFrom-Base64Url $parts[0] | ConvertFrom-Json
+    $payload = ConvertFrom-Base64Url $parts[1] | ConvertFrom-Json
+    '--- header ---'
+    ($header | Format-List | Out-String).Trim()
+    '--- payload ---'
+    ($payload | Format-List | Out-String).Trim()
+    '--- times (local) ---'
+    foreach ($name in 'iat', 'nbf', 'exp') {
+        if ($payload.$name) {
+            $when = [DateTimeOffset]::FromUnixTimeSeconds([long] $payload.$name).ToLocalTime()
+            '{0,-4} : {1}' -f $name, $when.ToString('yyyy-MM-dd HH:mm:ss zzz')
+        }
+    }
+}
+
+Show-Jwt $tokens.id_token
+Show-Jwt $tokens.access_token
+
+$idClaims = ConvertFrom-Base64Url $tokens.id_token.Split('.')[1] | ConvertFrom-Json
+"nonce matches: $($idClaims.nonce -ceq $nonce)"
+```
+
+`ConvertFrom-Base64Url` undoes the three base64url changes: it swaps `-` and `_` back and restores the padding (a remainder of 1 can never occur in valid base64url, so it is rejected). `Show-Jwt` decodes the header and payload, prints every claim, and translates the Unix timestamps into local time. These helpers were run against a hand-made token while preparing this part; with a token whose payload holds `aud`, `iss`, `iat`, `nbf`, `exp`, `name`, `oid`, `scp` and `ver`, the output looks like this:
+
+```text
+--- header ---
+typ : JWT
+alg : RS256
+kid : test-key
+--- payload ---
+aud  : 11112222-bbbb-3333-cccc-4444dddd5555
+iss  : https://login.microsoftonline.com/TENANT_ID/v2.0
+iat  : 1796083200
+nbf  : 1796083200
+exp  : 1796087100
+name : Ana
+oid  : 00000000-0000-0000-0000-000000000001
+scp  : Photos.Read
+ver  : 2.0
+--- times (local) ---
+iat  : 2026-11-30 18:00:00 -06:00
+nbf  : 2026-11-30 18:00:00 -06:00
+exp  : 2026-11-30 19:05:00 -06:00
+```
+
+### The ID token
+
+Signed in as Ana, the ID token's payload looks like this (the topic's example values; internal claims such as `aio`, `rh` and `uti` left out):
+
+```text
+aud                : dddd1111-2222-4333-8444-555566667777
+iss                : https://login.microsoftonline.com/aaaabbbb-0000-cccc-1111-dddd2222eeee/v2.0
+iat                : 1796083200
+nbf                : 1796083200
+exp                : 1796087100
+name               : Ana
+nonce              : qH03IIhRtiUzR3PfLkNEUg
+oid                : 55556666-ffff-7777-aaaa-8888bbbb9999
+preferred_username : ana@photodropdev.onmicrosoft.com
+sid                : 004d5e6f-0000-4000-8000-000000000001
+sub                : kD9_mX2pQ7tV4wYzA1bC3dE5fG7hJ9kL0nP2rS4uW6y
+tid                : aaaabbbb-0000-cccc-1111-dddd2222eeee
+ver                : 2.0
+```
+
+The ID token is a message **to the client app**: "this is who just signed in". Its `aud` is PhotoDrop Desktop Test's own client ID. Its version follows the endpoint used, so the v2.0 endpoint always gives a v2.0 ID token whose `iss` ends in `/v2.0`. The `nonce` is the value from step 1, and the script's last line checks it. `preferred_username` and `name` are for display only; both can change.
+
+### The access token
+
+The access token is a message **to the PhotoDrop API**: "this app may do this, for this person". Its format was decided in Part 2 by the PhotoDrop API's `requestedAccessTokenVersion`, not by the endpoint the client used; Microsoft's manifest reference says the setting "changes the version and format of the JWT produced independent of the endpoint or client used". With the value `2`, Ana's access token decodes to:
+
+```text
+aud                : 11112222-bbbb-3333-cccc-4444dddd5555
+iss                : https://login.microsoftonline.com/aaaabbbb-0000-cccc-1111-dddd2222eeee/v2.0
+iat                : 1796083200
+nbf                : 1796083200
+exp                : 1796087700
+azp                : dddd1111-2222-4333-8444-555566667777
+azpacr             : 0
+name               : Ana
+oid                : 55556666-ffff-7777-aaaa-8888bbbb9999
+preferred_username : ana@photodropdev.onmicrosoft.com
+scp                : Photos.Read
+sub                : W3pXq9LmV0aT7bNcE2yR5uKdF8gHs1jZo4iPn6tC0e
+tid                : aaaabbbb-0000-cccc-1111-dddd2222eeee
+ver                : 2.0
+```
+
+It has the same shape as the token Part 2 showed for PhotoDrop Web, with two differences that come straight from Part 4: `azp` is PhotoDrop Desktop Test's client ID, and `azpacr` is `0` instead of `1`. Had the API kept `requestedAccessTokenVersion` at `null`, the same request would give a v1.0 token instead, with `ver` `1.0`, an issuer of the form `https://sts.windows.net/TENANT_ID/`, `appid` and `appidacr` in place of `azp` and `azpacr`, and an `aud` that Microsoft describes as "the client ID or the resource URI used in the request" (typically `api://11112222-bbbb-3333-cccc-4444dddd5555` here). Part 2 covers that difference.
+
+Three claims deserve a closer look:
+
+- **`azpacr` is `0`.** Microsoft defines `0` as "a public client", `1` as a client secret and `2` as a certificate. The token itself records that the app which obtained it proved nothing about its own identity, which is exactly what Part 4 said about public clients. An API that wanted to accept only confidential clients for some operation could check this.
+- **`scp` holds the short scope name**, `Photos.Read`, not the full `api://...` string. The resource part was used to choose the token's audience and is not repeated.
+- **`sub` is different in the two tokens; `oid` is the same.** `sub` is *pairwise*: Microsoft's claims reference says it is unique to a particular application ID, so the same person has one `sub` in tokens for PhotoDrop Desktop Test (the ID token) and another in tokens for PhotoDrop API (the access token). `oid` is the person's object ID in the tenant, identical across every app. That difference is why Part 8 stores `oid` to link Entra identities to PhotoDrop's own users.
+
+| | ID token | Access token |
+|---|---|---|
+| Addressed to | The client app (`aud` = DESKTOP_CLIENT_ID) | The API (`aud` = the API's identifier) |
+| Says | Who signed in | What this app may do for this person |
+| Who should read it | The client | Only the API. Microsoft tells clients to treat access tokens as opaque strings |
+| Version decided by | The endpoint the client used | The API's `requestedAccessTokenVersion` |
+| Carries `nonce` | Yes | No |
+| Carries `scp` | No | Yes |
+| Send it to an API? | Never | Yes, as `Authorization: Bearer` |
+
+Decoding the access token here is a learning exercise, which Microsoft's documentation explicitly allows for debugging. A real client should not depend on its contents: the format belongs to the API, and tokens for Microsoft's own APIs may not even be readable JWTs.
+
+## How Entra decides which API a token is for
+
+The access token above is for PhotoDrop's API, and nothing in the request said "PhotoDrop API" in so many words. There was no parameter naming the audience. Entra worked it out from the `scope`. This is one of the Entra behaviours that most surprises people, so here it is step by step.
+
+**1. Every API scope is a resource identifier plus a permission name.** Microsoft's scopes reference describes each resource-based permission as the permission value appended to the resource's identifier or Application ID URI. `api://API_CLIENT_ID/Photos.Read` therefore splits into the resource `api://API_CLIENT_ID` and the permission `Photos.Read`; `https://graph.microsoft.com/User.Read` splits into Microsoft Graph and `User.Read`. Microsoft's own example also uses an API's bare client ID as the resource part, as in `API_CLIENT_ID/.default`.
+
+**2. OpenID Connect scopes do not name a resource.** `openid`, `profile`, `email` and `offline_access` are set aside when choosing the audience.
+
+**3. A scope with no resource part means Microsoft Graph.** Microsoft's reference is explicit: if the resource identifier is omitted, the resource is assumed to be Microsoft Graph, so `scope=User.Read` means `https://graph.microsoft.com/User.Read`. This is the trap that catches everyone once: a client that asks for `Photos.Read` on its own is asking Graph for a permission Graph does not have.
+
+**4. The authorize request may name several resources; a token is for one.** At `/authorize`, Microsoft says the scope "can cover multiple resources", which lets an app collect consent for several APIs in one sign-in. At `/token`, the scopes "must all be from a single resource", plus the OpenID Connect scopes; asking for two is rejected with `AADSTS700022`. If the code redemption carries no `scope`, Microsoft documents that the token is for the scopes requested in the first leg. For refresh requests whose scopes span several resources, it documents that the token is for the resource of the **first** scope. The safe habit is to always send a `scope` at the token endpoint that names exactly one API.
+
+**5. The resource's registration decides the format.** Having found the resource, Entra looks up its registration in the tenant, applies that API's `requestedAccessTokenVersion` to choose a v1.0 or v2.0 token, puts the matching identifier in `aud`, and signs the token.
+
+Put together for PhotoDrop:
+
+| `scope` sent | Resource Entra picks | What the access token is good for |
+|---|---|---|
+| `openid profile offline_access api://API_CLIENT_ID/Photos.Read` | PhotoDrop API | Calling PhotoDrop's API, with `scp` holding `Photos.Read` |
+| `api://API_CLIENT_ID/.default` | PhotoDrop API | Calling PhotoDrop's API, with every scope already granted to this client for this user |
+| `Photos.Read` | Microsoft Graph | Nothing: Graph has no such permission, so the request fails with an invalid-scope error |
+| `openid profile` only | Microsoft Graph (the UserInfo endpoint) | Calling Graph's UserInfo endpoint, **not** PhotoDrop. Sending it to PhotoDrop's API produces a 401 for the wrong audience |
+| `api://API_CLIENT_ID/Photos.Read https://graph.microsoft.com/User.Read` at `/token` | Two resources | Nothing: `AADSTS700022` |
+
+The fourth row is the classic first bug of a new client: the sign-in "works", an access token arrives, and the API rejects it. Decoding the token shows `aud` belongs to Graph, because no PhotoDrop scope was requested. Microsoft's OpenID Connect reference confirms that requesting only the OpenID Connect scopes yields a token for the UserInfo endpoint.
+
+To get tokens for two APIs, a client asks twice: one sign-in that collects consent for both, then one token request per API, usually using the refresh token for the second (step 6).
+
+### What about the `resource` parameter?
+
+OAuth has a standard way to say which API a token is for, separate from the scope: the `resource` parameter of [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707), Resource Indicators for OAuth 2.0. Its value must be an absolute URI identifying the target API, it may be sent at the authorization and token endpoints, several may be sent at once, and the authorization server should audience-restrict the token to what was named, returning `invalid_target` for a resource it rejects. The MCP specification relies on it, as the [MCP series](/notes/mcp/oauth-for-mcp-servers) showed.
+
+Entra's history explains its position. Its original **v1.0** endpoint took a `resource` parameter naming the API, and scopes were configured statically. The **v2.0** endpoint replaced that with scopes that carry the resource inside them. What Microsoft Learn says, checked on 2026-11-30:
+
+- The v2.0 authorization code reference documents no `resource` parameter at all. It describes the token request's `scope` as "a Microsoft extension to the authorization code flow, intended to allow apps to declare the resource they want the token for during token redemption".
+- The scopes reference states that requesting `RESOURCE/.default` on v2.0 "is functionally the same as" `resource=RESOURCE` on the v1.0 endpoint.
+- Microsoft's App Service documentation, describing the move of a sign-in configuration to v2.0, refers to "the `resource` parameter, which the `/v2.0` endpoint doesn't support", and says to remove it.
+- The error reference lists `AADSTS901002`, "The 'resource' request parameter isn't supported", without saying which endpoints return it.
+
+For the v2.0 endpoints used throughout Parts 2 to 6, then: **the scope decides the audience, and `resource` is not a supported way to choose it.** Leave it out.
+
+There is one newer exception, and it is in preview. Part 4 met Entra's **versioned authorization server** for Client ID Metadata Documents, `https://login.microsoftonline.com/TENANT_ID/oauth21/2026-08`. Microsoft's guidance for protecting an MCP server with Entra has clients send the API's Application ID URI as `resource` on that endpoint, together with a fully qualified scope exposed by the same API, and notes that the resulting v2.0 access token's `aud` is still the API's client ID, not the URI that was sent. Its troubleshooting table advises, for a token with the wrong audience, to send the canonical URI as `resource` and request a scope exposed by that resource. At the time of writing the documentation does not say what that endpoint does when `resource` and `scope` name different APIs, so the only safe rule there is to keep them in agreement.
+
+| Endpoint | Status | How the audience is chosen | `resource` parameter |
+|---|---|---|---|
+| `/oauth2/authorize` (v1.0) | Legacy | The `resource` parameter | Required; this is the original design |
+| `/oauth2/v2.0/authorize` and `/token` | Generally available; used in this part | The resource part of the `scope` | Not supported, per Microsoft Learn |
+| `/oauth21/2026-08/authorize` and `/token` | Public preview, for CIMD and MCP clients | The scope, with `resource` sent alongside naming the same API | Accepted and expected; behaviour on disagreement not documented |
+
+Whatever the endpoint, one thing does not change: an Entra access token is for **one** API. That is the same promise RFC 8707 makes possible, reached through the scope.
+
+## Step 6: use the refresh token
+
+The access token expires in about an hour. The refresh token gets a new one without a browser:
+
+```powershell
+$refreshed = Invoke-TokenRequest @{
+    client_id     = $clientId
+    grant_type    = 'refresh_token'
+    refresh_token = $tokens.refresh_token
+    scope         = $scope
+}
+"new access token differs: $($refreshed.access_token -ne $tokens.access_token)"
+"new refresh token issued: $([bool] $refreshed.refresh_token)"
+$refreshToken = $refreshed.refresh_token   # keep the newest one, discard the old
+```
+
+There is no code, no verifier and no redirect URI: the refresh token itself is the proof, which is why it must be protected like a credential. There is still no client secret, because the client is public.
+
+What Microsoft documents about Entra's refresh tokens:
+
+| Property | Behaviour |
+|---|---|
+| Format | Encrypted; only the Microsoft identity platform can read it. Do not try to decode it |
+| What it is bound to | A combination of **user and client**, not a resource or tenant. The client can use it to get access tokens for any resource it has permission for |
+| Rotation | Every use returns a new refresh token. The old one is not revoked, but the client is expected to discard it and keep the new one |
+| Default lifetime | 90 days in most cases; 24 hours for single-page apps and for email one-time passcode sign-ins |
+| Early revocation | Possible at any time: a password change, an administrator revoking the user's sessions, and other events listed in Microsoft's refresh token article. Inactivity expiry shows up as `AADSTS700082` |
+
+The second row is worth trying. Because PhotoDrop Desktop Test also holds Graph's `User.Read` (added automatically in Part 4, and covered by the admin consent if it was granted), the same refresh token can buy a token for a **different** API:
+
+```powershell
+$graph = Invoke-TokenRequest @{
+    client_id     = $clientId
+    grant_type    = 'refresh_token'
+    refresh_token = $refreshToken
+    scope         = 'https://graph.microsoft.com/User.Read'
+}
+$graph.scope
+```
+
+The `scope` in the response now lists Graph permissions, and the access token is for Graph, not PhotoDrop. It is the "one resource per token" rule from the previous section in action: one sign-in, one refresh token, a separate access token per API, each chosen by its scope. (Microsoft warns against reading tokens issued for its own APIs, so this check reads the response's `scope` rather than decoding the Graph token.)
+
+Refreshing can also fail with `interaction_required` (for example, a policy now demands multifactor authentication) or `invalid_grant` (the refresh token was revoked or expired). In both cases the client goes back to step 1 and signs the person in again.
+
+## The complete script
+
+All the snippets together, as one file. Save it as `sign-in-by-hand.ps1`, replace the three placeholders, and dot-source it (`. .\sign-in-by-hand.ps1`) so that `$tokens`, `$refreshed` and the helper functions stay available afterwards. Local scripts may first need `Set-ExecutionPolicy -Scope Process Bypass` in that window. The script was checked for syntax and its steps 0 to 2 and its error handling were run against Entra's live endpoints while preparing this part; steps 3 to 6 need a real sign-in in your own tenant.
+
+```powershell
+# sign-in-by-hand.ps1 : authorization code + PKCE against Entra, one request at a time.
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12   # harmless on PowerShell 7
+
+# ---- Settings (replace the placeholders) ----
+$tenantId    = 'TENANT_ID'         # Directory (tenant) ID
+$clientId    = 'DESKTOP_CLIENT_ID' # PhotoDrop Desktop Test, the public client from Part 4
+$apiClientId = 'API_CLIENT_ID'     # PhotoDrop API, the resource from Part 2
+$redirectUri = 'http://localhost'  # registered under Mobile and desktop applications
+$apiScope    = "api://$apiClientId/Photos.Read"
+$scope       = "openid profile offline_access $apiScope"
+$authority   = "https://login.microsoftonline.com/$tenantId/v2.0"
+
+# ---- Helpers ----
+function ConvertTo-Base64Url([byte[]] $Bytes) {
+    [Convert]::ToBase64String($Bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+function New-RandomBase64Url([int] $ByteCount) {
+    $bytes = New-Object byte[] $ByteCount
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    $rng.GetBytes($bytes)
+    $rng.Dispose()
+    ConvertTo-Base64Url $bytes
+}
+
+function Get-CodeChallenge([string] $CodeVerifier) {
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    $hash = $sha256.ComputeHash([Text.Encoding]::ASCII.GetBytes($CodeVerifier))
+    $sha256.Dispose()
+    ConvertTo-Base64Url $hash
+}
+
+function ConvertFrom-Base64Url([string] $Text) {
+    $base64 = $Text.Replace('-', '+').Replace('_', '/')
+    switch ($base64.Length % 4) {
+        2 { $base64 += '==' }
+        3 { $base64 += '=' }
+        1 { throw 'Not valid base64url text.' }
+    }
+    [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($base64))
+}
+
+function Show-Jwt([string] $Token) {
+    $parts = $Token.Split('.')
+    if ($parts.Count -ne 3) { throw "A JWT has 3 parts; this has $($parts.Count)." }
+    $header  = ConvertFrom-Base64Url $parts[0] | ConvertFrom-Json
+    $payload = ConvertFrom-Base64Url $parts[1] | ConvertFrom-Json
+    '--- header ---'
+    ($header | Format-List | Out-String).Trim()
+    '--- payload ---'
+    ($payload | Format-List | Out-String).Trim()
+    '--- times (local) ---'
+    foreach ($name in 'iat', 'nbf', 'exp') {
+        if ($payload.$name) {
+            $when = [DateTimeOffset]::FromUnixTimeSeconds([long] $payload.$name).ToLocalTime()
+            '{0,-4} : {1}' -f $name, $when.ToString('yyyy-MM-dd HH:mm:ss zzz')
+        }
+    }
+}
+
+function Get-QueryParameters([string] $Url) {
+    $result = @{}
+    $query = ([uri] $Url).Query.TrimStart('?')
+    foreach ($pair in ($query -split '&' | Where-Object { $_ })) {
+        $name, $value = $pair -split '=', 2
+        $result[[uri]::UnescapeDataString($name)] = [uri]::UnescapeDataString(($value -replace '\+', ' '))
+    }
+    $result
+}
+
+function Invoke-TokenRequest([hashtable] $Body) {
+    try {
+        Invoke-RestMethod -Method Post -Uri $tokenUri -Body $Body -ContentType 'application/x-www-form-urlencoded'
+    } catch {
+        $details = $_.ErrorDetails.Message
+        if ($details) {
+            $err = $details | ConvertFrom-Json
+            throw "Token request failed: $($err.error): $(($err.error_description -split "`r?`n")[0])"
+        }
+        throw
+    }
+}
+
+# ---- Step 0: discovery ----
+$metadata = Invoke-RestMethod -Uri "$authority/.well-known/openid-configuration"
+$tokenUri = $metadata.token_endpoint
+"issuer: $($metadata.issuer)"
+
+# ---- Step 1: PKCE verifier and challenge, plus state and nonce ----
+$codeVerifier  = New-RandomBase64Url 32
+$codeChallenge = Get-CodeChallenge $codeVerifier
+$state         = New-RandomBase64Url 16
+$nonce         = New-RandomBase64Url 16
+
+# ---- Step 2: the authorize URL ----
+$query = [ordered]@{
+    client_id             = $clientId
+    response_type         = 'code'
+    redirect_uri          = $redirectUri
+    response_mode         = 'query'
+    scope                 = $scope
+    state                 = $state
+    nonce                 = $nonce
+    code_challenge        = $codeChallenge
+    code_challenge_method = 'S256'
+}
+$authorizeUrl = $metadata.authorization_endpoint + '?' +
+    (($query.GetEnumerator() | ForEach-Object { $_.Key + '=' + [uri]::EscapeDataString($_.Value) }) -join '&')
+
+# ---- Step 3: sign in, then paste the address the browser ended on ----
+Start-Process $authorizeUrl
+$redirected = Read-Host 'Paste the full address from the browser'
+$response = Get-QueryParameters $redirected
+if ($response['error']) { throw "Sign-in failed: $($response['error']): $($response['error_description'])" }
+if ($response['state'] -cne $state) { throw 'The state does not match. Do not use this code.' }
+$code = $response['code']
+
+# ---- Step 4: redeem the code ----
+$tokens = Invoke-TokenRequest @{
+    client_id     = $clientId
+    grant_type    = 'authorization_code'
+    code          = $code
+    redirect_uri  = $redirectUri
+    code_verifier = $codeVerifier
+    scope         = $scope
+}
+"token_type: $($tokens.token_type)  expires_in: $($tokens.expires_in)  scope: $($tokens.scope)"
+
+# ---- Step 5: decode both tokens ----
+Show-Jwt $tokens.id_token
+Show-Jwt $tokens.access_token
+$idClaims = ConvertFrom-Base64Url $tokens.id_token.Split('.')[1] | ConvertFrom-Json
+"nonce matches: $($idClaims.nonce -ceq $nonce)"
+
+# ---- Step 6: use the refresh token ----
+$refreshed = Invoke-TokenRequest @{
+    client_id     = $clientId
+    grant_type    = 'refresh_token'
+    refresh_token = $tokens.refresh_token
+    scope         = $scope
+}
+"new access token differs: $($refreshed.access_token -ne $tokens.access_token)"
+$refreshToken = $refreshed.refresh_token   # keep the newest one, discard the old
+```
+
+## What a library does instead
+
+Every step above is what an authentication library such as MSAL does inside one call to acquire a token interactively. Seeing the steps makes the library's behaviour predictable:
+
+| Step by hand | What a library does |
+|---|---|
+| Read the discovery document | Reads and caches it from the configured authority |
+| Generate verifier, challenge, state, nonce | Generates them per sign-in and checks them on the way back |
+| Open the browser at the authorize URL | Opens the system browser, or a broker (an app on the device, such as an authenticator app, that handles sign-in for other apps) on platforms that have one |
+| Copy the code from a page that fails to load | Starts a temporary listener on `http://localhost` on a free port and catches the redirect itself; Entra's rule that localhost ports are ignored (Part 4) is what makes a random port acceptable |
+| Redeem the code | Same request |
+| Keep the refresh token | Stores it in a token cache, uses it silently when the access token nears expiry, and keeps the newest one |
+
+Microsoft's own protocol reference opens with the advice to use a library rather than raw HTTP in real apps, and that advice stands. Doing it by hand once is what makes a library's errors readable later.
+
+## Common questions
+
+**Why not just get the token straight from the browser, without a code?**
+That was the implicit flow, and it put tokens in the browser's address bar, history and logs. The code is short-lived, single-use and, with PKCE, useless without the verifier, which never travels through the browser. The token itself travels only on the direct back-channel request.
+
+**The page at localhost failed to load. Did the sign-in fail?**
+No. The sign-in succeeded the moment Entra redirected the browser to `http://localhost/?code=...`. Nothing was listening on that address, so the browser could not display a page, but the address bar already holds the code and the state. A real native app runs a small listener to receive that request.
+
+**Is it safe to paste the code into PowerShell?**
+Yes, on your own machine, for learning. The code can be redeemed only once, expires in about a minute, and is useless without the verifier, which exists only in the same PowerShell session. Pasting it into a chat, a ticket or a shared document would still be a bad habit.
+
+**Why are there two tokens? Can the API use the ID token?**
+The ID token tells the client who signed in; its audience is the client's own ID. The access token tells the API what the client may do for that person; its audience is the API. An API must accept only access tokens addressed to itself, and must reject ID tokens.
+
+**The access token's `aud` is `00000003-0000-0000-c000-000000000000` or a Graph URL. What happened?**
+The request asked for no PhotoDrop scope, so Entra chose Microsoft Graph. Usually the scope was only `openid profile`, or was written without its resource part (`Photos.Read` instead of `api://API_CLIENT_ID/Photos.Read`). Add the fully qualified scope and the audience changes.
+
+**Why is `aud` a GUID in one tutorial and an `api://` address in another?**
+Because of the API's `requestedAccessTokenVersion`. Version 2 tokens always carry the API's client ID; version 1 tokens can carry the client ID or the identifier used in the request. Which endpoint the client used does not matter for access tokens. Part 6 configures the API to accept the right value.
+
+**Can a client send `resource=api://API_CLIENT_ID`, as other OAuth servers expect?**
+Not on Entra's v2.0 endpoints: Microsoft Learn documents no `resource` parameter there, and its App Service guidance says the v2.0 endpoint doesn't support it. Put the API in the scope instead. Only the preview `oauth21/2026-08` endpoint, built for Client ID Metadata Documents, expects `resource`, and even there it must name the same API as the scope.
+
+**Why does `sub` differ between the ID token and the access token?**
+Entra's `sub` is pairwise: unique to each application the person signs in to. The ID token is for PhotoDrop Desktop Test and the access token for PhotoDrop API, so they carry different `sub` values for the same person. `oid` is the same in both, which is why it is the better key for linking a person to PhotoDrop's own records (Part 8).
+
+**Does the old refresh token need to be kept after a refresh?**
+No. Each refresh returns a new refresh token; keep the newest and discard the old one. Entra does not revoke the old one immediately, but relying on it only shortens the time before the client has to sign the person in again.
+
+**What does `offline_access` have to do with being offline?**
+Nothing about network connectivity. It means "keep access while the person is not present", which is what a refresh token provides. On Entra's v2.0 endpoint, a client that does not request `offline_access` gets no refresh token.
+
+## What comes next
+
+There is now a real access token in `$tokens.access_token`, addressed to the PhotoDrop API, carrying `Photos.Read` in `scp` and Ana's `oid`. **Part 6** builds `PhotoDrop.Api`, a small ASP.NET Core minimal API that accepts that token and refuses everything else: it reads the same discovery document, fetches the signing keys from `jwks_uri`, checks the issuer and audience that this part decoded by hand, and turns a missing scope into a 403.
+
+## Sources
+
+- [Microsoft identity platform and the OAuth 2.0 authorization code flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow): every authorize, token and refresh parameter, multiple resources at authorize, one resource at token, code lifetime, PKCE methods, and error codes
+- [OpenID Connect on the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc): the discovery document, `nonce`, and the UserInfo token
+- [Live discovery document for the `common` authority](https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration): the fields shown in step 0
+- [Scopes and permissions in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/scopes-oidc): how a scope is built from a resource identifier, Graph as the default resource, the OpenID Connect scopes, `offline_access`, and `.default` as the v2.0 equivalent of the v1.0 `resource` parameter
+- [Access tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens): token versions decided by the resource, ownership through `aud`, default lifetime, and clients treating access tokens as opaque
+- [Access token claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference): `aud`, `iss`, `azp`, `azpacr`, `appidacr`, `scp`, `sub`, `oid`, `tid`
+- [ID token claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference): ID token `aud`, `nonce`, pairwise `sub` and `oid`
+- [Refresh tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens): binding to user and client, rotation, lifetimes and revocation
+- [Understand the app manifest (Microsoft Graph format)](https://learn.microsoft.com/en-us/entra/identity-platform/reference-microsoft-graph-app-manifest): `requestedAccessTokenVersion` and its independence from the endpoint
+- [Microsoft Entra authentication and authorization error codes](https://learn.microsoft.com/en-us/entra/identity-platform/reference-error-codes): AADSTS50011, 50148, 501481, 54005, 65001, 700022, 700082, 7000218, 901002 and 9002313
+- [Configure Microsoft Entra authentication in Azure App Service](https://learn.microsoft.com/en-us/azure/app-service/configure-authentication-provider-aad): the statement that the `/v2.0` endpoint doesn't support the `resource` parameter
+- [Secure an MCP server with Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/agent-id/secure-mcp-server-with-entra-id): `resource` on the versioned endpoint and the v2.0 `aud`
+- [Configure a client to use a Client ID Metadata Document](https://learn.microsoft.com/en-us/entra/agent-id/configure-client-id-metadata-document): authorize and token requests with `resource` on the preview `oauth21/2026-08` endpoint
+- [RFC 7636: Proof Key for Code Exchange](https://www.rfc-editor.org/rfc/rfc7636): the verifier, the S256 challenge, and the Appendix B test vector
+- [RFC 8707: Resource Indicators for OAuth 2.0](https://www.rfc-editor.org/rfc/rfc8707): the `resource` parameter and `invalid_target`
+- [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html): ID tokens, `nonce` and `offline_access`
+- [OpenID Connect Discovery 1.0](https://openid.net/specs/openid-connect-discovery-1_0.html): the provider configuration document

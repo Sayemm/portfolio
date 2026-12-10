@@ -1,0 +1,516 @@
+---
+title: "Your API as a resource: a name, an audience and a duty to refuse"
+date: 2026-11-30
+status: written
+minutes: 26
+order: 2
+lead: "Before any app can ask for a token to call PhotoDrop's API, the identity provider has to know that the API exists. This part registers PhotoDrop's API as a resource from scratch: what the registration is for when the API never signs anyone in, the Application ID URI that names it, the audience claim that addresses a token to it, the two access token formats Entra can issue and the manifest setting that chooses between them, the issuer that says who signed it, and the rule every API must follow without exception: refuse any token that was meant for someone else."
+---
+
+[Part 1](/notes/customer-identity/two-kinds-of-sign-in) named the four parties in every sign-in: the person, the client app, the API and the identity provider. Every part of the [Azure Identity](/notes/azure-identity/why-software-need-identity) series was written from the client's seat: an app that asks for tokens and sends them to an API that someone else built, usually Microsoft Graph.
+
+This part moves to the other seat. PhotoDrop's API is the **resource server**: the party that holds the photos, receives tokens on every request and decides whether to honour them. Before any client can ask for a token for it, the identity provider must know that the API exists, what it is called, and what its tokens should look like. That knowledge lives in an app registration, configured from the **resource side**, the side [Azure Identity Part 3](/notes/azure-identity/app-registration-vs-service-principal) named and then left alone.
+
+By the end of this part, PhotoDrop's API has a registration in your workforce developer tenant, a name that tokens can be addressed to, and a fixed token format. It has no permissions yet; [Part 3](/notes/customer-identity/permissions-you-define) adds those. More importantly, the part explains the duty that comes with being a resource: checking every token, and refusing every token that was not addressed to you.
+
+## What "a resource" means
+
+OAuth calls the API a **resource server**: the server that hosts the protected resources (here, photos and albums) and accepts access tokens to reach them. In Entra's vocabulary the same thing is usually called a **resource** or a **web API**, and the documentation also uses **resource application** for its registration. All four names mean the same party.
+
+Microsoft Graph is the resource every reader of the Azure Identity series has already used. It is not magic. Microsoft registered it, gave it a name, defined its permissions and decided how its tokens look. PhotoDrop's API needs exactly the same four things, decided by PhotoDrop instead of by Microsoft:
+
+| | Microsoft Graph | PhotoDrop's API |
+|---|---|---|
+| Who registered it | Microsoft | PhotoDrop (you, in this part) |
+| Its name for token requests | `https://graph.microsoft.com` | `api://API_CLIENT_ID` (this part) |
+| Its permissions | `Mail.Read`, `User.Read` and hundreds more | `Photos.Read`, `Photos.Write`, `Photos.Export` (Part 3) |
+| Who checks its tokens | Graph's own servers | PhotoDrop's API code (Part 6) |
+| Who decides what a valid token may do | Graph, plus things like mailbox policies | PhotoDrop, plus its own data about organizations (Part 11) |
+
+### Why an API needs a registration at all
+
+The confusing thing about an API's registration is that the API never signs anyone in. It has no sign-in button and no redirect address, and in the simple case it never asks Entra for anything. So what is the registration for?
+
+It is for the **identity provider's** benefit. When a client app asks Entra for a token "for PhotoDrop's API", Entra has to answer four questions, and every answer comes from the API's registration:
+
+1. **Does this API exist, and in which tenant?** An unregistered API cannot be asked for.
+2. **What is it called?** The client has to name the API in its request, so the API needs a name Entra recognizes: the Application ID URI.
+3. **What permissions does it define, and who may grant them?** Part 3.
+4. **What should its tokens look like?** Which claims, which format, which audience value.
+
+The registration is a description of the API, written for the identity provider, so that it can mint tokens the API will accept. The API's own code never reads the registration; it only ever sees tokens.
+
+<Diagram title="Who uses the API's registration">
+  <DiagramRow>
+    <DiagramNode title="Client app" sub="asks for a token" items="names the API, lists permissions" />
+    <DiagramArrow label="request" />
+    <DiagramNode title="Entra" sub="reads the API's registration" items="exists?, name, permissions, token format" />
+    <DiagramArrow label="token addressed to the API" />
+    <DiagramNode title="PhotoDrop's API" sub="never reads the registration" items="checks every token it receives" />
+  </DiagramRow>
+</Diagram>
+
+### What a resource registration does not need
+
+Because the API only receives tokens, several things a client registration needs are irrelevant to it:
+
+| Setting | Client registration | Resource registration (PhotoDrop API) |
+|---|---|---|
+| Redirect URI | Yes, where sign-in replies go | No: nobody signs in to the API |
+| Client secret or certificate | Yes, for a confidential client | No, unless the API itself later calls another API |
+| API permissions (requests) | Yes, what it wants from others | Not needed for its own job |
+| Expose an API (scopes) | Not needed | Yes (Part 3) |
+| App roles | Rarely | Yes, for machine callers (Part 3) |
+| Token format | Not its decision | Yes, the API chooses (this part) |
+
+One registration can play both roles: an API that calls another API on the person's behalf is a resource on one side and a client on the other. PhotoDrop's API does not need that yet.
+
+## Hands-on: register PhotoDrop API
+
+The hands-on steps in Parts 2 to 6 use the **workforce developer tenant** from the Azure Identity series. Everything shown here works the same way in an external tenant, and Part 7 redoes the registrations there once the concepts are solid.
+
+Throughout the topic, examples use these placeholder values. Your own tenant and registrations will have different GUIDs:
+
+| Placeholder | Meaning | Example value used in tokens below |
+|---|---|---|
+| TENANT_ID | Your workforce tenant's Directory (tenant) ID | `aaaabbbb-0000-cccc-1111-dddd2222eeee` |
+| API_CLIENT_ID | The Application (client) ID of "PhotoDrop API" | `11112222-bbbb-3333-cccc-4444dddd5555` |
+| WEB_CLIENT_ID | "PhotoDrop Web", the web app (Part 4) | `22223333-cccc-4444-dddd-5555eeee6666` |
+| ASSISTANT_CLIENT_ID | The AI assistant, registered by another company (Part 4) | `33334444-dddd-5555-eeee-6666ffff7777` |
+
+### Step 1: create the registration
+
+1. Sign in to the Microsoft Entra admin center at `https://entra.microsoft.com`. Microsoft's guides ask for at least the **Application Developer** role to register an app, and at least **Cloud Application Administrator** for the steps that add scopes and app roles. In your own developer tenant you are a Global Administrator, which covers both.
+2. If you have access to more than one tenant, use the **Settings** icon in the top bar and switch to the developer tenant under **Directories + subscriptions**.
+3. Browse to **Entra ID** > **App registrations** and select **New registration**.
+4. **Name**: `PhotoDrop API`. People can see this name on consent screens, so it should be the name of the product.
+5. **Supported account types**: choose **Single tenant only** (the option names your tenant). PhotoDrop's members will live in one directory that PhotoDrop owns, so the API never needs to accept accounts from other tenants.
+6. **Redirect URI (optional)**: leave it empty. Nobody signs in to an API.
+7. Select **Register**.
+
+The **Overview** page opens. Copy two values somewhere safe: the **Application (client) ID** (your API_CLIENT_ID) and the **Directory (tenant) ID** (your TENANT_ID). The page also shows an **Object ID**; that one identifies the registration object in the directory and is not used in tokens or protocol requests.
+
+### Step 2: check the owner
+
+Under **Manage**, select **Owners**. If your account is not listed, select **Add owners** and add it. Microsoft's guide to exposing an API asks for this explicitly: when the API registration has no owner, it does not appear under **My APIs** when a client later tries to request its permissions, which is a confusing failure to meet in Part 4.
+
+### What the portal just created
+
+Recall the split from Azure Identity Part 3: one **registration** (the blueprint, under **App registrations**) and one **service principal** (the identity in this tenant, under **Enterprise apps**). For a resource, the service principal matters more than it did for the mail reader. Consent grants, app role assignments and the "who may get a token for this API" switch all hang off the API's service principal, as Part 3 shows.
+
+## The Application ID URI: the API's name
+
+The client ID is a GUID, which is a fine identifier for software but a poor name. Entra lets a resource have a second identifier, the **Application ID URI** (also called the **identifier URI**; the manifest property is `identifierUris`). It is the name clients use when they ask for a token "for this API", and it is the prefix of every permission the API defines.
+
+### Step 3: set the Application ID URI
+
+1. In the PhotoDrop API registration, under **Manage**, select **Expose an API**.
+2. At the top of the page, select **Add** next to **Application ID URI**.
+3. The portal proposes `api://` followed by your API_CLIENT_ID. Keep the proposal and select **Save**.
+
+The page now shows the URI, and Microsoft's recommendation is exactly this default form. Here is what it will be used for:
+
+```text
+Application ID URI         api://11112222-bbbb-3333-cccc-4444dddd5555
+
+A scope (Part 3)           api://11112222-bbbb-3333-cccc-4444dddd5555/Photos.Read
+"Everything consented"     api://11112222-bbbb-3333-cccc-4444dddd5555/.default
+```
+
+A client asking Entra for a token writes one of the bottom two lines in its request. Entra recognizes the prefix as PhotoDrop API's name, and that is how it knows which API the token is for. Part 5 traces that decision request by request.
+
+### It looks like an address, but it is a name
+
+The Application ID URI is not where the API lives. PhotoDrop's API answers at `https://api.photodrop.example`; its Application ID URI is `api://API_CLIENT_ID`. Nothing ever sends an HTTP request to the Application ID URI, and nothing checks that it resolves to anything. It is a **name**, written in URI syntax so that it can be globally unique, in the same way that a package name or a namespace can look like a web address without being one.
+
+### Which formats are allowed
+
+Entra does not accept just any string. The supported formats, from the manifest reference, are:
+
+```text
+api://<appId>                                    api://11112222-bbbb-3333-cccc-4444dddd5555   (recommended)
+api://<tenantId>/<appId>
+api://<tenantId>/<string>
+api://<string>/<appId>
+https://<tenantInitialDomain>.onmicrosoft.com/<string>
+https://<verifiedCustomDomain>/<string>
+https://<string>.<verifiedCustomDomain>
+https://<string>.<verifiedCustomDomain>/<string>
+api://<string>.<verifiedCustomDomainOrInitialDomain>/<string>
+```
+
+Three rules sit on top of that list. The URI must not end with a slash. It must be unique within the tenant. And any human-readable form has to be tied to something the tenant provably owns: its tenant ID, the API's own app ID, its `onmicrosoft.com` initial domain, or a custom domain it has **verified** (proved it controls, through a DNS record).
+
+That last rule is why `https://api.photodrop.example` cannot be PhotoDrop's Application ID URI: nobody can verify a domain ending in `.example`, which is reserved for documentation. A real product could use an address on a domain it owns and has verified, but there is little reason to. The default `api://` form is unique by construction, needs no domain at all, and is what Microsoft recommends.
+
+The rules exist because tokens are addressed to this name, and a name only protects anything if no other app can claim it. In the older token format described next, the audience of a token can be the Application ID URI itself, so a readable URI that any app could register would be an invitation to confusion. Microsoft's documentation describes its restrictions as protection against common audience validation mistakes.
+
+Microsoft has gone further with an **app management policy** that restricts which identifier URIs can be added to apps that still use the older token format (the next section explains the formats). When it is enabled, adding a URI outside the secure patterns fails with an error that begins "Failed to add identifier URI". Microsoft's documentation says the policy was enabled by default in some organizations during June and July 2025, that tenant administrators can turn it off or grant exemptions, and that apps configured for v2.0 tokens are exempt by default. With the recommended default URI, PhotoDrop is unaffected either way.
+
+## The audience: the address on the envelope
+
+A token says many things, but the first thing an API must read is who the token is **for**. That is the **audience** claim, `aud`, which the JWT standard (RFC 7519) defines as the recipients the token is intended for. Azure Identity Part 7 listed it among the claims; here it becomes the API's own concern.
+
+An envelope is the right picture. The identity provider seals a letter (the token's claims) with its signature and writes an address on the outside (`aud`). Anyone can carry the envelope, which is what "bearer" means. But only the addressee should open it and act on it. A sorting office that delivered every sealed envelope to whoever happened to be holding it would be useless, however genuine the seals were.
+
+In Entra, `aud` is a single value, and what it contains depends on the token format:
+
+| Token format | What `aud` contains for PhotoDrop API |
+|---|---|
+| v2.0 | **Always** the API's client ID: `11112222-bbbb-3333-cccc-4444dddd5555` |
+| v1.0 | The client ID **or** the Application ID URI, depending on how the client asked: `api://11112222-...` or `11112222-...` |
+
+That difference is the first practical reason to care about token formats.
+
+## Two access token formats: v1.0 and v2.0
+
+The Microsoft identity platform can issue access tokens in two formats, **v1.0** and **v2.0**. The numbers come from the history of Entra's endpoints: the older endpoints and the newer ones (whose addresses contain `/v2.0/`) arrived years apart, each with its own token format. Both formats are signed JWTs with the same structure; they differ in some claim names and values.
+
+### The setting that decides: the API's, not the client's
+
+The rule that surprises almost everyone is this: **the format of an access token is chosen by the API that will receive it, not by the client or by the endpoint the client called.** The API's registration has a property, `requestedAccessTokenVersion`, and Entra honours it. Microsoft's access token documentation gives the example directly: when the resource's value is `2`, a client calling the **v1.0** endpoint still receives a **v2.0** access token for it. The endpoint version only decides the version of **ID tokens**, the tokens that describe the person to the client.
+
+| Who decides | What they decide |
+|---|---|
+| The **API**, through `requestedAccessTokenVersion` in its registration | The format of every **access token** issued for it |
+| The **client**, through the endpoint it calls | The format of **ID tokens** it receives |
+
+This makes sense once the token's purpose is clear. An access token is written for the API to read, so the API chooses the format it knows how to read. A client should never look inside an access token at all; Microsoft's documentation is explicit that clients must treat access tokens as opaque strings, and that the token's contents are intended only for the API.
+
+### The values and the default
+
+`requestedAccessTokenVersion` can be `1`, `2` or `null`. Both `null` and `1` mean v1.0 tokens; `2` means v2.0 tokens. At the time of writing, Microsoft's access token documentation says registrations for Entra-only applications get v1.0 as their default during registration, and the manifest reference says a `null` value means v1.0. Apps that accept personal Microsoft accounts must use `2`. Rather than trust any default, look at the manifest of your own registration, as the next step does.
+
+The property has an older name. The portal used to show the manifest in an older format (called the Azure AD Graph format), where the same setting was a top-level property called `accessTokenAcceptedVersion`. Since 7 January 2025, the portal shows only the Microsoft Graph format, where the setting is `requestedAccessTokenVersion`, inside the `api` object. Older blog posts and even a few Microsoft pages still use the old name; it is the same setting.
+
+### What changes between the formats
+
+| | v1.0 access token | v2.0 access token |
+|---|---|---|
+| `ver` | `1.0` | `2.0` |
+| `iss` (issuer) | `https://sts.windows.net/TENANT_ID/` | `https://login.microsoftonline.com/TENANT_ID/v2.0` |
+| `aud` | Client ID or Application ID URI | Always the client ID |
+| The client app's ID | `appid` | `azp` |
+| How the client authenticated | `appidacr` | `azpacr` |
+| Username-like claim | `upn`, `unique_name` | `preferred_username` |
+| Key hint in the header | `kid` and `x5t` | `kid` only |
+| Metadata to validate against | the v1.0 discovery document | the v2.0 discovery document |
+
+None of the differences matter to the person signing in; all of them matter to the code that validates the token. An API that expects `iss` to end in `/v2.0` will reject every v1.0 token, and an API that reads `azp` to find the calling app will find nothing in a v1.0 token.
+
+### PhotoDrop's choice: v2.0
+
+PhotoDrop's API will accept only v2.0 tokens, for four reasons:
+
+- **One audience value.** In v2.0 tokens `aud` is always the API's client ID, so the API checks exactly one value. Microsoft's security guidance says that once an app is on v2.0 tokens, its audience check should accept **only** its app ID.
+- **The issuer matches the authority used everywhere else.** This topic's authority is `https://login.microsoftonline.com/TENANT_ID/v2.0`, and v2.0 tokens carry that same value as their issuer.
+- **It is the format the rest of the platform is moving towards.** Apps on v2.0 tokens are exempt by default from the identifier URI restrictions above, and Microsoft's guidance is that resource apps with custom identifier URIs should use v2.0.
+- **Nothing has to be unlearned later.** Part 7 repeats these registrations in an external tenant, and the claims described here carry over.
+
+### Step 4: set the token version in the manifest
+
+1. In the PhotoDrop API registration, under **Manage**, select **Manifest**. A JSON editor opens, showing the whole registration in Microsoft Graph format.
+2. Find the `api` object and, inside it, `requestedAccessTokenVersion`.
+3. If the value is `null` or `1`, change it to `2`. If it already shows `2`, leave it.
+4. Select **Save**.
+
+Before and after, the relevant part of the manifest looks like this:
+
+```json
+"api": {
+    "acceptMappedClaims": null,
+    "knownClientApplications": [],
+    "requestedAccessTokenVersion": null,
+    "oauth2PermissionScopes": [],
+    "preAuthorizedApplications": []
+}
+```
+
+```json
+"api": {
+    "acceptMappedClaims": null,
+    "knownClientApplications": [],
+    "requestedAccessTokenVersion": 2,
+    "oauth2PermissionScopes": [],
+    "preAuthorizedApplications": []
+}
+```
+
+The other properties in `api` are empty for now. `oauth2PermissionScopes` fills up in Part 3, and `preAuthorizedApplications` and `knownClientApplications` belong to Part 4.
+
+One caution from Microsoft's documentation applies to real APIs that already have callers: switching an existing API from v1.0 to v2.0 changes the claims its code receives, so the validation code has to be ready first. And once an app on v2.0 has an identifier URI that the restriction policy would not allow, it cannot switch back to v1.0 without an exemption. For a brand-new API like PhotoDrop's, neither concern applies.
+
+## The issuer: who made the token
+
+The audience says who the token is for. The **issuer**, `iss`, says who made it. For PhotoDrop's API in the developer tenant, every valid token carries exactly:
+
+```text
+https://login.microsoftonline.com/aaaabbbb-0000-cccc-1111-dddd2222eeee/v2.0
+```
+
+That value is not decoration. It is published by the identity provider in its **discovery document** (also called the OpenID Connect metadata document), a public JSON file at a well-known address:
+
+```text
+https://login.microsoftonline.com/TENANT_ID/v2.0/.well-known/openid-configuration
+```
+
+Opening that address in a browser (with your own TENANT_ID) shows, among many other entries, the `issuer` value that tokens will carry and the `jwks_uri`, the address of the public keys that signed them. An API that validates tokens downloads this document, takes the issuer and the keys from it, and compares. Part 5 reads the document in full, and Part 6 points ASP.NET Core at it.
+
+Two details are worth knowing now:
+
+- **The tenant is part of the issuer.** A token issued by another tenant has another issuer, so an exact issuer check also checks "is this token from PhotoDrop's directory?".
+- **The issuer changes with the tenant type.** In the external tenant of Part 7, tokens are issued from a `ciamlogin.com` address instead, and the API's expected issuer changes with it. The check does not change; only the value does.
+
+## A token for PhotoDrop API, decoded
+
+With a name, a format and an issuer, Entra can mint tokens for PhotoDrop's API. Ana's tokens are the examples: she is an Editor at Lumen Studio and a Viewer at Harbor & Pine Agency. Nothing below needs to be produced yet; Part 5 performs the sign-in that creates a real one, and you can compare it with these.
+
+### Ana, through PhotoDrop's web app
+
+Decoded (with the base64url decoding from [Inside a token](/notes/mcp/inside-a-token), or by pasting into jwt.ms), the payload of a v2.0 access token issued to PhotoDrop Web for Ana looks like this:
+
+```json
+{
+  "aud": "11112222-bbbb-3333-cccc-4444dddd5555",
+  "iss": "https://login.microsoftonline.com/aaaabbbb-0000-cccc-1111-dddd2222eeee/v2.0",
+  "iat": 1796029200,
+  "nbf": 1796029200,
+  "exp": 1796033700,
+  "aio": "AXQAi/8bAAAA...",
+  "azp": "22223333-cccc-4444-dddd-5555eeee6666",
+  "azpacr": "1",
+  "name": "Ana",
+  "oid": "55556666-ffff-7777-aaaa-8888bbbb9999",
+  "preferred_username": "ana@photodropdev.onmicrosoft.com",
+  "rh": "1.AXkA...",
+  "scp": "Photos.Read Photos.Write",
+  "sub": "q8xNcV2zLk0pXbWfE1yR7tGhJ3sAuD9mOiPnB4cT6e",
+  "tid": "aaaabbbb-0000-cccc-1111-dddd2222eeee",
+  "uti": "fqiBqXLPj0eQa82S-IYFAA",
+  "ver": "2.0"
+}
+```
+
+Claim by claim, from the API's point of view:
+
+| Claim | Value here | What PhotoDrop's API does with it |
+|---|---|---|
+| `aud` | PhotoDrop API's client ID | **Must** equal API_CLIENT_ID, or the token is refused |
+| `iss` | The developer tenant, v2.0 form | **Must** equal the issuer from the discovery document |
+| `iat`, `nbf`, `exp` | Issued 09:00 UTC, valid until 10:15 UTC | **Must** be inside the validity window (75 minutes here; Entra picks a random lifetime between 60 and 90 minutes) |
+| `ver` | `2.0` | Confirms the format the API asked for |
+| `azp` | PhotoDrop Web's client ID | Which **client app** is acting for Ana |
+| `azpacr` | `1` | The client proved itself with a secret (`0` public client, `2` certificate) |
+| `scp` | `Photos.Read Photos.Write` | The delegated permissions this app holds for Ana (Part 3) |
+| `oid` | Ana's object ID in the tenant | A stable, immutable identifier for Ana (Part 8 builds on it) |
+| `sub` | A pairwise identifier | Also stable, but different for every app that receives tokens about Ana |
+| `tid` | The tenant ID | Which directory Ana's account belongs to |
+| `name`, `preferred_username` | Display values | Display only: they can change, and must never drive an access decision |
+| `aio`, `rh` | Opaque values | Internal to Entra; an API ignores them |
+
+The `name`, `preferred_username` and `oid` claims are there because the client also asked for basic profile information when Ana signed in; Part 5 shows that request.
+
+Look at what is **not** in the token: anything about Lumen Studio or Harbor & Pine, or the fact that Ana is an Editor at one and a Viewer at the other. That is PhotoDrop's own data, the second layer of authorization from Part 1. Entra does not know it, so the token cannot say it.
+
+### The same token in v1.0 format
+
+Had the API kept `requestedAccessTokenVersion` at `null`, the same sign-in would produce a token like this (shortened to the claims that differ):
+
+```json
+{
+  "aud": "api://11112222-bbbb-3333-cccc-4444dddd5555",
+  "iss": "https://sts.windows.net/aaaabbbb-0000-cccc-1111-dddd2222eeee/",
+  "appid": "22223333-cccc-4444-dddd-5555eeee6666",
+  "appidacr": "1",
+  "unique_name": "ana@photodropdev.onmicrosoft.com",
+  "upn": "ana@photodropdev.onmicrosoft.com",
+  "scp": "Photos.Read Photos.Write",
+  "ver": "1.0"
+}
+```
+
+Same person, same app, same permissions; a different issuer, a different client claim, and an audience that may be either of two strings. Code written for one format rejects the other, which is why the API decides the format once, in its registration, and validates for exactly that format.
+
+### A studio's export script, with no person
+
+For contrast, here is a v2.0 token the Lumen export script would receive through the client-credentials flow (Part 13 builds this caller):
+
+```json
+{
+  "aud": "11112222-bbbb-3333-cccc-4444dddd5555",
+  "iss": "https://login.microsoftonline.com/aaaabbbb-0000-cccc-1111-dddd2222eeee/v2.0",
+  "iat": 1796004000,
+  "nbf": 1796004000,
+  "exp": 1796008500,
+  "azp": "44445555-eeee-6666-ffff-7777aaaa8888",
+  "azpacr": "2",
+  "oid": "99998888-eeee-7777-ffff-6666aaaa5555",
+  "roles": [ "Photos.Export" ],
+  "sub": "99998888-eeee-7777-ffff-6666aaaa5555",
+  "tid": "aaaabbbb-0000-cccc-1111-dddd2222eeee",
+  "ver": "2.0"
+}
+```
+
+Same audience and issuer, so the first checks are identical. But there is no `scp`, no `name`, and `oid` is the script's own service principal; `oid` and `sub` are equal, which is one documented way of recognizing a token with no person in it. The permission sits in `roles`, as Azure Identity Part 5 predicted for application permissions.
+
+## Why an API must refuse tokens meant for others
+
+Everything so far leads to one rule, and it is the rule this part exists for:
+
+> **PhotoDrop's API accepts a token only if its audience is PhotoDrop's API and its issuer is PhotoDrop's tenant. A genuine, unexpired token addressed to anyone else is refused, every time.**
+
+Microsoft's access token documentation states the audience half of it directly: web APIs must only accept tokens whose `aud` claim is one of their own identifiers, and validating and accepting tokens meant for another resource is an example of the **confused deputy** problem. The OAuth security best current practice (RFC 9700) says resource servers must check, on every request, that the token was meant for them, and refuse the request otherwise.
+
+### The confused deputy
+
+A **deputy** is a program that holds some authority and acts on requests from others. It is **confused** when someone tricks it into using its authority for a purpose it should not serve. The classic example is a program with permission to write billing files, which a user persuades to write its output over the billing file, something the user could never have done alone. The program did nothing it lacked permission for; it simply could not tell whose purpose it was serving. The CWE catalogue of software weaknesses lists this as CWE-441, "Unintended Proxy or Intermediary".
+
+For an API, the confusion takes a precise form. Suppose a second API also trusts tokens from PhotoDrop's tenant: a photo-printing partner, say, whose app asks members for permission to read their print orders. A member signs in to the printing app, and the printing service receives a token addressed to **its** API. That token is genuine: signed by Entra, issued by the right tenant, unexpired, carrying the member's identity.
+
+Now the printing service, or anyone who copies a token out of its logs, sends that token to PhotoDrop's API:
+
+```text
+GET https://api.photodrop.example/organizations
+Authorization: Bearer eyJ0eXAi...   (aud = the printing API, not PhotoDrop API)
+```
+
+| Check | Result for the replayed token |
+|---|---|
+| Signature | **Passes.** Entra really signed it |
+| Issuer | **Passes.** It really came from PhotoDrop's tenant |
+| Lifetime | **Passes.** It has not expired |
+| Audience | **Fails.** It names the printing API |
+
+If PhotoDrop's API skipped the audience check, it would serve the member's photos to the printing service, which the member never agreed to. PhotoDrop's API would become the confused deputy: using its authority (the right to read the member's photos) on behalf of a party the member never authorized. Only the audience check stands in the way.
+
+### A valid signature proves less than it seems
+
+It is tempting to think the signature check makes the audience check redundant: if Entra signed it, surely it is fine. But think about what Entra signs. Microsoft's documentation describes signing keys whose issuer is a template with the tenant ID left open, usable for tokens of **any** tenant. The same Entra keys sign tokens for countless APIs in countless tenants. So a valid Entra signature proves only that **Entra issued this token to someone, for something**:
+
+| Check | What it proves |
+|---|---|
+| Signature | Entra made this token, and nobody has altered it |
+| Issuer | It came from **this** tenant (PhotoDrop's directory) |
+| Audience | It was made **for this API** |
+| Lifetime | It is still current |
+
+Each check narrows the previous one. Only all four together mean "this token was made by PhotoDrop's identity provider, for PhotoDrop's API, and is still valid". Drop the audience check and any other API that trusts your tenant could replay its tokens at you. Drop the issuer check and you are betting that no other directory can ever obtain a token carrying your API's ID as its audience, with signing keys that are shared across tenants giving you no help in telling directories apart.
+
+### The other direction: do not pass tokens on
+
+The same rule has a mirror image. PhotoDrop's API should never take the token it received and forward it to some other API, for two reasons. The other API should refuse it (its audience is wrong), and if it does not, PhotoDrop has just turned that API into a confused deputy. When an API genuinely needs to call another API as the same person, Entra provides the **on-behalf-of** flow (mentioned in Azure Identity Part 7), which exchanges the incoming token for a new one addressed to the next API. PhotoDrop's API does not need it in this topic.
+
+## What a resource server is responsible for
+
+Being a resource brings a short list of duties. Some are checks on every request; some are habits. The list is the specification Part 6 implements in code:
+
+| # | Duty | Detail |
+|---|---|---|
+| 1 | Accept tokens only from the `Authorization: Bearer` header, over HTTPS | Never from a query string, where tokens leak into logs and browser history |
+| 2 | Check the **signature** | With the public keys from the discovery document's `jwks_uri`; follow the `kid` in the token header; accept only the expected algorithms (Entra uses RS256) |
+| 3 | Keep the keys fresh | Entra rotates its signing keys; Microsoft suggests checking for new keys about every 24 hours. Libraries do this automatically |
+| 4 | Check the **issuer** | Exact match with `https://login.microsoftonline.com/TENANT_ID/v2.0` |
+| 5 | Check the **audience** | Exactly API_CLIENT_ID, and nothing else |
+| 6 | Check the **lifetime** | `exp` and `nbf`, with a few minutes of clock skew allowed |
+| 7 | Check the **permission** | `scp` for a person through an app, `roles` for an app on its own (Part 3). Reject a token that carries neither |
+| 8 | Check the **person's access to the data** | Membership and role in the organization being touched: layer 2 from Part 1 (Parts 8 and 11) |
+| 9 | Identify callers by immutable IDs | `oid` with `tid`, or `sub`; never `preferred_username`, `email` or `name`, which can change and are not guaranteed unique |
+| 10 | Answer correctly | **401** with a `WWW-Authenticate: Bearer` header when the token is missing or invalid; **403** when the token is valid but not enough |
+| 11 | Treat tokens as secrets | Do not log them, do not forward them, do not store them |
+
+Duty 7 deserves an underlined warning. Microsoft's client-credentials documentation states that Entra does **not** require an application to be granted anything before it can get an app-only token for another application: any app in the tenant can obtain a token addressed to PhotoDrop's API, signed, with the right issuer and audience, but **with no `roles` claim at all**. Such a token passes checks 1 to 6. It is the API's own permission check that must reject it. Microsoft's guidance offers an extra lock as well: setting **Assignment required** on the API's enterprise application blocks users and apps without an assignment from getting tokens for it. Part 3 returns to that switch, but it is a second lock, not a replacement for duty 7.
+
+And just as important is the list of things the API is **not** responsible for: passwords, the sign-in page, multifactor authentication, account recovery, issuing tokens, showing consent screens. The identity provider does all of that. An API that never sees a password cannot leak one.
+
+## The registration so far
+
+After the four steps, the parts of PhotoDrop API's manifest that matter to this topic look like this (other properties omitted):
+
+```json
+{
+  "id": "77778888-bbbb-9999-cccc-0000dddd1111",
+  "appId": "11112222-bbbb-3333-cccc-4444dddd5555",
+  "displayName": "PhotoDrop API",
+  "signInAudience": "AzureADMyOrg",
+  "identifierUris": [
+    "api://11112222-bbbb-3333-cccc-4444dddd5555"
+  ],
+  "api": {
+    "acceptMappedClaims": null,
+    "knownClientApplications": [],
+    "requestedAccessTokenVersion": 2,
+    "oauth2PermissionScopes": [],
+    "preAuthorizedApplications": []
+  },
+  "appRoles": []
+}
+```
+
+| Property | Set by | Meaning |
+|---|---|---|
+| `id` | Entra | The registration's Object ID, for directory operations only |
+| `appId` | Entra | The Application (client) ID: API_CLIENT_ID, and the `aud` of every v2.0 token for this API |
+| `signInAudience` | Step 1 | `AzureADMyOrg`: single tenant |
+| `identifierUris` | Step 3 | The Application ID URI, the API's name in token requests |
+| `api.requestedAccessTokenVersion` | Step 4 | `2`: every access token for this API is v2.0 |
+| `api.oauth2PermissionScopes`, `appRoles` | Part 3 | Still empty: the API has a name, but no permissions yet |
+
+<Diagram title="What exists after this part">
+  <DiagramRow>
+    <DiagramNode title="PhotoDrop API registration" sub="App registrations" items="name: api://API_CLIENT_ID, tokens: v2.0, permissions: none yet" />
+    <DiagramArrow label="instantiated as" />
+    <DiagramNode title="PhotoDrop API service principal" sub="Enterprise apps" items="where grants and assignments will attach" />
+  </DiagramRow>
+</Diagram>
+
+## Common questions
+
+**Is the Application ID URI the address where the API runs?**
+No. It is a name in URI form. PhotoDrop's API runs at `https://api.photodrop.example`, and its Application ID URI is `api://API_CLIENT_ID`. Nothing ever connects to the Application ID URI; clients only write it into token requests so that Entra knows which API they mean.
+
+**Why can't the Application ID URI simply be the API's real address?**
+It can be, if the domain is verified in the tenant, but it does not have to be and usually should not be. A readable URI must be tied to a verified domain so that no other app can claim it, and it has to stay stable even if the API moves to another host. The default `api://` form is always unique, needs no domain, and is Microsoft's recommendation.
+
+**The client asked for a token for `api://...` but the token's `aud` is a GUID. Is something wrong?**
+No. In v2.0 tokens, `aud` is always the API's client ID, whatever form of the name the client used in its request. Your API checks for the client ID. (In v1.0 tokens, `aud` echoes whichever form was requested, which is one reason to prefer v2.0.)
+
+**The client called the `/v2.0/token` endpoint and still received a v1.0 access token. Why?**
+Because the endpoint does not decide the access token format; the API's `requestedAccessTokenVersion` does. A `null` or `1` there produces v1.0 tokens from either endpoint. Set it to `2` in the API's manifest. The endpoint version only decides the format of ID tokens.
+
+**Does the API need a client secret?**
+Not for receiving tokens. Checking a token needs only the identity provider's public keys, which anyone can download. An API needs a credential only when it calls another API itself, at which point it is also acting as a client.
+
+**If the signature is valid, why check the audience?**
+Because Entra signs tokens for every API in every tenant with the same keys. A valid signature proves Entra issued the token, not that it was issued for your API. Without the audience check, a token another API received could be replayed at yours: the confused deputy problem.
+
+**Can one access token be used for two APIs?**
+No. An Entra access token has a single audience. A client that calls two APIs holds two tokens, one addressed to each. Part 5 shows how a client asks for each one.
+
+**Should PhotoDrop's web app decode the access token to see what is in it?**
+No. Access tokens are written for the API, and Microsoft documents that clients should treat them as opaque strings: the format may change, and tokens for some Microsoft APIs are not even decodable. A client learns what it needs from the token response (such as the granted scopes and expiry) and from the ID token. Decoding tokens by hand is fine for learning and debugging, as in this part.
+
+**Why register the API in the workforce tenant if customers will live in an external tenant?**
+To learn the mechanics where they are easiest to experiment with. Registrations, Application ID URIs, token versions and audience checks work the same way in both kinds of tenant. Part 7 creates the external tenant and repeats these steps there; the main visible difference is the issuer.
+
+## Sources
+
+- [How to configure an application to expose a web API](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-configure-app-expose-web-apis): the Expose an API steps, the default Application ID URI and the owner note
+- [How to register an app in Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app): the New registration steps and supported account types
+- [Understand the app manifest (Microsoft Graph format)](https://learn.microsoft.com/en-us/entra/identity-platform/reference-microsoft-graph-app-manifest): `identifierUris`, the `api` object and `requestedAccessTokenVersion`
+- [App manifest (Azure AD Graph format) deprecation](https://learn.microsoft.com/en-us/entra/identity-platform/azure-active-directory-graph-app-manifest-deprecation): why older material says `accessTokenAcceptedVersion`
+- [Restrictions on identifier URIs of Microsoft Entra applications](https://learn.microsoft.com/en-us/entra/identity-platform/identifier-uri-restrictions): the allowed formats and the app management policy
+- [Security best practices for application properties](https://learn.microsoft.com/en-us/entra/identity-platform/security-best-practices-for-app-registration): Application ID URI and access token version guidance
+- [Access tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens): token formats, who chooses the version, validation, signing keys and the confused deputy warning
+- [Access token claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference): every claim, and which version carries it
+- [Secure applications and APIs by validating claims](https://learn.microsoft.com/en-us/entra/identity-platform/claims-validation): audience, tenant, subject and actor checks
+- [OAuth 2.0 client credentials flow on the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow): app-only tokens issued without a `roles` claim
+- [RFC 7519: JSON Web Token, section 4.1.3](https://datatracker.ietf.org/doc/html/rfc7519#section-4.1.3): the `aud` claim
+- [RFC 9068: JWT Profile for OAuth 2.0 Access Tokens](https://www.rfc-editor.org/rfc/rfc9068.html): resource servers must validate `iss` and `aud`
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security, section 2.3](https://www.rfc-editor.org/rfc/rfc9700.html#section-2.3): audience-restricted tokens and refusing the rest
+- [CWE-441: Unintended Proxy or Intermediary ('Confused Deputy')](https://cwe.mitre.org/data/definitions/441.html)
+- [RFC 6749, section 1.1: Roles](https://www.rfc-editor.org/rfc/rfc6749#section-1.1): the resource server
+
+## What comes next
+
+PhotoDrop's API now has a name and a fixed token format, and the rule for refusing tokens is clear. But a token addressed to it still says nothing about what the calling app may do. **Part 3** defines PhotoDrop's own permissions: the delegated scopes `Photos.Read` and `Photos.Write`, the app role `Photos.Export`, how consent works for permissions you invented, and why the roles that matter most to PhotoDrop, Owner, Editor and Viewer, are deliberately not among them.

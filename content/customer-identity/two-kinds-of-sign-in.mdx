@@ -1,0 +1,217 @@
+---
+title: "Two kinds of sign-in: a program as itself, and a person through an app"
+date: 2026-11-30
+status: written
+minutes: 22
+order: 1
+lead: "The Azure Identity series ended with a program proving who it is, in a company's own directory, to call APIs that someone else built. This part turns that around. It introduces the running example, names the four parties present in every sign-in, separates the three ways an API gets called, shows why an AI assistant is just another app acting for a person, explains how customer identity differs from workforce identity, and ends with the idea the rest of the topic is built on: every request passes two layers of authorization, and only one of them lives in the token."
+---
+
+The [Azure Identity](/notes/azure-identity/why-software-need-identity) series answered one question thoroughly: how does a **program** prove who it is, so that it can call an API with no person around? Its running project, the mail reader, was a background job with its own identity, its own credential and its own permissions.
+
+That is half of identity. The other half starts the moment a **person** is involved: someone signs in, and an app acts *for them*. And it changes again when the API being called is not Microsoft Graph or an Azure service, but **your own**. This part maps out that territory before any part builds in it.
+
+## Where the first series stopped
+
+It helps to state plainly what was true for the mail reader, because nearly every line changes in this topic.
+
+| Question | The mail reader's answer |
+|---|---|
+| Who proves their identity? | The **app**, with its own credential |
+| Is a person involved? | No. The mailbox address is a target, not a login |
+| Which directory? | The company's own **workforce tenant** |
+| Whose API is being called? | Someone else's (Microsoft Graph) |
+| Who defined the permissions? | Microsoft, the owner of Graph (`Mail.Read`) |
+| Which OAuth flow? | **Client credentials** |
+| What is in the token? | The app's identity and its `roles` |
+| What decides the final answer? | The permission, narrowed by a mailbox policy |
+
+The first series called this **workload identity**: a program acting as itself. The rest of this part explains what replaces each answer when a person signs in to an API you build.
+
+## The running example: PhotoDrop for Teams
+
+**PhotoDrop** is the photo-upload service from the Azure series. Until now, it has been a product for individuals. Each person has an account whose password is stored, hashed, in PhotoDrop's own database, and each account sees only its own photos.
+
+PhotoDrop is now adding a product for businesses, **PhotoDrop for Teams**:
+
+- Photography studios and agencies sign up as **organizations**.
+- Each organization has **members**, and each member has a **role** in that organization: **Owner** (manages members and billing), **Editor** (uploads and organizes photos) or **Viewer** (looks, downloads, comments).
+- One person can belong to more than one organization: a freelance photographer might be an Editor at two studios.
+- All of it is reached through **PhotoDrop's API**, at an address such as `https://api.photodrop.example`.
+
+Two new requests arrive almost immediately. Members want to ask an **AI assistant** questions such as "which albums came out of last week's wedding shoot, and how many photos are still unreviewed?". And several studios want a **nightly script** that exports the day's approved photos to their own storage.
+
+Those two requests, plus PhotoDrop's ordinary web app, are the three callers this whole topic is about.
+
+## The four parties in every sign-in
+
+Whenever a person is involved, four parties take part. The OAuth standard gives each one a formal name, and it is worth learning both names, because documentation uses them interchangeably:
+
+| Everyday name | OAuth name | Its job | In PhotoDrop |
+|---|---|---|---|
+| **The person** | Resource owner | Has the access, and decides whether to share it | A Viewer at a studio |
+| **The client app** | Client | The software that asks for access and makes the calls | PhotoDrop's web app, an AI assistant, a studio's script |
+| **The API** | Resource server | Holds the data, checks every token, decides every request | PhotoDrop's API |
+| **The identity provider** | Authorization server | Signs people in and issues tokens | Microsoft Entra (in an external tenant) |
+
+Two of those separations surprise people the first time.
+
+**The client app and the API are different parties, even when one company builds both.** PhotoDrop's web app is a client; PhotoDrop's API is a resource server. They have separate registrations, the web app *asks* for tokens and the API *checks* them, and the web app has no more right to the data than any other client. That separation is what lets a third-party app, such as an AI assistant, call the same API under exactly the same rules.
+
+**The identity provider is a separate party, even though the API trusts it completely.** PhotoDrop's API never sees a password. It trusts tokens because the identity provider signed them, exactly as Graph trusted the mail reader's tokens in the first series.
+
+A hotel makes the four roles concrete. A **guest** (the person) asks the **concierge** (the client app) to fetch their suitcase from the **luggage room** (the API). The concierge cannot just walk in. The **front desk** (the identity provider) checks the guest's identity, asks the guest whether they really want the concierge to do this, and then hands the concierge a key card that says "room 314's luggage only, until 6 pm". The luggage room checks the card, not the concierge's face. The concierge never learns the guest's passport number, and the card opens nothing else.
+
+## Three ways PhotoDrop's API gets called
+
+With the four parties named, the three callers from the running example sort themselves out:
+
+| | 1. A member in PhotoDrop's web app | 2. A member through an AI assistant | 3. A studio's nightly script |
+|---|---|---|---|
+| Is a person present? | Yes, signing in | Yes, signing in (once) | No |
+| Who is the client app? | PhotoDrop's own web app | An app PhotoDrop did not build | The studio's own program |
+| Whose identity does the token carry? | The member's, plus which app is acting | The member's, plus which app is acting | Only the app's |
+| OAuth flow (Azure Identity Part 7) | Authorization code | Authorization code | Client credentials |
+| Permission type (Azure Identity Part 5) | Delegated (`scp`) | Delegated (`scp`) | Application (`roles`) |
+| What limits its reach? | What the member may do | What the member may do, and what the app was allowed to do for the member | What the studio allowed the script to do |
+
+Callers 1 and 2 are the same shape: a person signs in, and an app acts on their behalf. The only difference is *who built the app*, and to the API that difference is small. Caller 3 is the mail reader's shape from the first series, pointed at an API you own instead of at Graph.
+
+So this topic is mostly about the **delegated** shape, with one part (Part 13) on the machine caller.
+
+## An AI assistant is just another client app
+
+There is a tempting misunderstanding about AI assistants: that they need a special kind of identity, or an account of their own in PhotoDrop. They need neither.
+
+From the identity provider's point of view, an AI assistant is **a client app like any other**. When a member connects it to PhotoDrop, this is what happens:
+
+1. The assistant opens a browser window at the identity provider's sign-in page.
+2. The **member** signs in there, with their own credentials, which the assistant never sees.
+3. The identity provider checks that this assistant has been allowed to read the member's PhotoDrop data. With many identity providers the member is asked on a consent screen; in PhotoDrop's external tenant, customers cannot consent for themselves, so an administrator approves the assistant once, in advance (Parts 3 and 7).
+4. The assistant receives an access token that says, in effect, "this assistant, acting for this member, may read photos".
+5. From then on, every request the assistant sends to PhotoDrop's API carries that token.
+
+The token carries **the member's** identity. So the API applies the member's own access: if the member is a Viewer at one studio, the assistant can see that studio's photos and nothing else. The assistant can never see more than the person it acts for. It can see *less*, if it was only allowed some of their access (the scopes of Part 3).
+
+Two consequences are worth stating now, because they shape later parts:
+
+- **The API must enforce everything.** An AI assistant decides for itself which calls to make, based on a conversation the API cannot see. It might be confused, or steered by text it has read. Nothing the assistant claims about who it is acting for can be trusted; only the token can.
+- **A shared "AI account" is the wrong design.** Giving the assistant one PhotoDrop account that can see everything means every member's assistant sees every studio's photos, and the audit trail says "the AI did it" instead of naming a person. Delegation exists so that this never has to happen.
+
+## Workforce identity and customer identity
+
+The first series lived in a **workforce tenant**, built for a company's own staff. [Part 2 of that series](/notes/azure-identity/tenants) introduced the other kind, the **external tenant**, built for a product's customers. The reason two kinds exist is that customers and employees need different things from sign-in:
+
+| Need | Workforce (employees) | Customer (PhotoDrop members) |
+|---|---|---|
+| Who creates accounts? | An administrator | People sign themselves up, or the product creates them |
+| What does sign-in look like? | The company's standard Microsoft page | PhotoDrop's own branding, with PhotoDrop's logo and colors |
+| How many people? | Tens to thousands | Thousands to millions |
+| Credentials | Work accounts with strong company policies | Email and password, one-time codes, Google or Apple accounts, a customer's own company sign-in |
+| Existing accounts | Usually synced from an older company directory | Often already in the product's own database, with passwords |
+| How it is priced | Per licensed employee | Per **monthly active user**, with a free allowance |
+
+Managing customers' identities is a field with its own name: **customer identity and access management**, usually shortened to **CIAM**. Microsoft's CIAM product is **Microsoft Entra External ID**, and its directory is the external tenant. Other companies sell CIAM products too, and Part 14 compares the approach of building one yourself with buying one.
+
+Everything the first series taught still applies inside an external tenant: app registrations, service principals, consent, tokens and claims all work the same way. Only the population changes, and with it the sign-in experience.
+
+## The word "tenant", twice
+
+One word causes more confusion in this topic than any other, so it is worth settling now.
+
+In **Entra**, a tenant is a **directory**: a container of identities, with its own `TenantId` (Azure Identity Part 2).
+
+In **software products**, "tenant" often means **a customer organization**. A product that serves many customer organizations from one system is called **multi-tenant**, and each customer is "a tenant" in the product's database.
+
+For PhotoDrop for Teams, those two meanings point at completely different things:
+
+<Diagram title="One Entra tenant, many customer organizations">
+  <DiagramRow>
+    <DiagramNode title="PhotoDrop's external tenant" sub="one Entra directory" items="every member's identity, from every studio" />
+    <DiagramArrow label="identities are linked to" />
+    <DiagramNode title="PhotoDrop's own database" sub="the product's data" items="organizations, memberships, roles" />
+  </DiagramRow>
+</Diagram>
+
+There is **one** external tenant, owned by PhotoDrop, holding every member's identity. There are **many** organizations, and they live in PhotoDrop's own database, together with who belongs to which and in which role. A studio does not get an Entra tenant of its own. The identity provider knows *who someone is*; PhotoDrop knows *which studios they belong to*.
+
+To keep the two apart, this topic uses **organization** for a PhotoDrop customer and keeps **tenant** for the Entra directory. Part 8 builds this arrangement properly.
+
+## Two layers of authorization
+
+The first series had one authorization question: does the app hold the permission? Once a person signs in to your own API, there are **two**, and they are answered in different places.
+
+**Layer 1: what may this app do for this person?** When the AI assistant was allowed to "read photos" for the member, that decision went into the token as a **scope**. The token says what the app was allowed to do on the person's behalf. This is the delegated permission from Azure Identity Part 5, except that PhotoDrop now defines the permissions itself (Part 3).
+
+**Layer 2: what may this person do here?** Being a Viewer at Studio A and not a member of Studio B is **PhotoDrop's own data**. The identity provider has no idea what a studio is. Only PhotoDrop can decide whether *this* member may see *this* album.
+
+The access that actually results is the overlap of the two, exactly as Azure Identity Part 5 described for delegated permissions:
+
+```text
+Layer 1 (in the token):  the assistant may READ photos for this member
+Layer 2 (PhotoDrop):     this member is a VIEWER at Studio A, and not a member of Studio B
+
+Effective access:        read Studio A's photos. Nothing at Studio B. No uploads anywhere.
+```
+
+So every request to PhotoDrop's API passes three checks, in order, before any data is touched:
+
+| Check | Question | If it fails |
+|---|---|---|
+| 1. Authentication | Is this token genuine, unexpired and meant for PhotoDrop's API? | **401** |
+| 2. Layer 1 authorization | Does the token hold the scope this operation needs? | **403** |
+| 3. Layer 2 authorization | Is this person a member of this organization, with a role that allows this? | **403** |
+
+The third check is the one people forget, because the token looks so complete. A perfectly valid token, from the right identity provider, with the right scope, still must not let a Studio A member read Studio B's albums. The token proves who the person is and what the app may do; it does not, on its own, prove what the person may do *here*.
+
+Where should the layer 2 information come from: from the token, or from PhotoDrop's database on every request? Both are possible and both have costs. Putting it in the token is fast, but a token can be out of date; looking it up is always current, but costs a query. Parts 9 and 11 take that question apart.
+
+## What changes from the first series
+
+Here is the table this part opened with, now with both halves:
+
+| Question | Workload identity (Azure Identity) | Customer identity (this topic) |
+|---|---|---|
+| Who proves their identity? | The app, with its credential | A person, on the identity provider's page |
+| Which directory? | A workforce tenant | An external tenant |
+| Whose API is being called? | Someone else's | Your own |
+| Who defines the permissions? | The API's owner (Microsoft) | You (Part 3) |
+| Which OAuth flow? | Client credentials | Authorization code with PKCE (Part 5), plus client credentials for machine callers (Part 13) |
+| What is in the token? | The app and its `roles` | The person, the app acting for them, their `scp`, and often your own data (Part 9) |
+| What decides the final answer? | The permission | The token, **and** your own data about the person (Part 11) |
+
+Every row on the right is a part of this topic.
+
+## Common questions
+
+**Is customer identity a different technology from the Entra ID of the first series?**
+No. It is the same identity platform: the same protocols, tokens, app registrations and consent. Entra External ID runs it in an external tenant, configured for customers: self-service sign-up, branded pages, consumer-style sign-in methods and pricing by active user. The concepts transfer completely.
+
+**Why not give the AI assistant its own PhotoDrop account?**
+Because one account means one set of access for everybody. A shared assistant account that can see every studio's photos would show them to every member who uses the assistant, and the activity log would name the assistant instead of the person. With delegation, the assistant acts with each member's own access, and every request is traceable to a person.
+
+**If a token is genuine and holds the right scope, why can a request still be refused?**
+Because the scope only says what the *app* may do for the person. Whether the *person* may do it, at *this* organization, is PhotoDrop's own data, which the token may not contain or may contain in an out-of-date form. A valid token for a Viewer still cannot delete photos, and a valid token for a Studio A member still cannot read Studio B.
+
+**Is PhotoDrop's own web app treated differently from a third-party app?**
+Not by the protocol. Both are client apps, both use the same flow and both get tokens limited by the person's access. The differences are practical: PhotoDrop may pre-approve its own app so that members never see a consent screen for it, and PhotoDrop trusts its own app's code more than it trusts an AI assistant's decisions. The API still checks every token the same way.
+
+**Why can't each studio have its own Entra tenant?**
+It could, in a different design: a product sold only to companies that already run Microsoft Entra can be a **multi-tenant app** in the sense of Azure Identity Part 3, and each customer's employees sign in with their existing work accounts. But many studios have no Entra tenant at all, freelancers belong to several studios, and some members are individuals. One external tenant owned by PhotoDrop serves all of them. Customers who *do* have their own sign-in system can still use it, through federation (Part 12).
+
+**Does the member's password ever reach the AI assistant or PhotoDrop's API?**
+No. The member types it only on the identity provider's own page. The assistant receives a token, and the API sees only that token. That is the whole point of the authorization code flow.
+
+**What is the difference between an identity provider and an authorization server?**
+They are two names for the same system, taken from two standards. OAuth calls it an authorization server, because it hands out access tokens. OpenID Connect, a standard built on top of OAuth for signing people in, calls it an identity provider, because it also issues ID tokens that describe who signed in. Entra is both. The MCP series covers the history in [Who is calling?](/notes/mcp/who-is-calling).
+
+## Sources
+
+- [What is Microsoft Entra ID?](https://learn.microsoft.com/en-us/entra/fundamentals/whatis)
+- [External ID overview](https://learn.microsoft.com/en-us/entra/external-id/external-identities-overview) and [workforce and external tenant configurations](https://learn.microsoft.com/en-us/entra/external-id/tenant-configurations)
+- [Microsoft Entra External ID in external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/overview-customers-ciam): what an external tenant is for
+- [What is B2B collaboration?](https://learn.microsoft.com/en-us/entra/external-id/what-is-b2b): guests, the arrangement this topic is not about
+- [Application model of the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/application-model): clients, resources and the identity platform between them
+- [OAuth 2.0 and OpenID Connect on the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols): the four roles, in Microsoft's terms
+- [Permissions and consent overview](https://learn.microsoft.com/en-us/entra/identity-platform/permissions-consent-overview): delegated access and why it is the overlap of the app's and the person's
+- [RFC 6749, The OAuth 2.0 Authorization Framework, section 1.1: Roles](https://www.rfc-editor.org/rfc/rfc6749#section-1.1)

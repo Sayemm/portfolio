@@ -1,0 +1,518 @@
+---
+title: "When sign-in fails: a field guide from /authorize to refresh"
+date: 2026-11-30
+status: written
+minutes: 30
+order: 15
+lead: "A failed sign-in rarely says what is wrong in words a beginner can act on. This last part sorts the failures of people signing in by where they appear: on the identity provider's page at /authorize, in the JSON from /token, as a 401 or 403 from your own API, and weeks later when a refresh token stops working. It shows how to read an Entra error, lists the AADSTS codes worth recognizing (each checked against Microsoft's reference), reproduces every API-side failure on purpose with a small test harness, and ends with a debugging checklist and the whole topic in one table."
+---
+
+Part 14 listed everything an identity provider does. This part is about the moments when one of those things does not happen: the sign-in page shows an error, a code will not turn into a token, PhotoDrop's API answers 401, or an AI assistant that worked yesterday says the connection has expired.
+
+The [last part of the Azure Identity series](/notes/azure-identity/failure-modes-and-debugging) taught one sorting question: **401 or 403?** A 401 means authentication failed, a 403 means authorization failed. That question still works, but only for the last step. When a **person** signs in through a client app, most failures happen before any API is called, in places where there is no status code to read at all. So this part asks an earlier question first: **where did it fail?**
+
+## Four places a sign-in can fail
+
+Part 5 walked through the authorization code flow with PKCE request by request. Every failure belongs to one of its steps:
+
+<Diagram title="Where a sign-in can fail">
+  <DiagramRow>
+    <DiagramNode title="1. /authorize" sub="front channel, in the browser" items="the person sees an error page, or the app gets error= on its redirect" />
+    <DiagramArrow />
+    <DiagramNode title="2. /token" sub="back channel, server to server" items="JSON with error and an AADSTS code" />
+    <DiagramArrow />
+    <DiagramNode title="3. Your API" sub="every request" items="401 with WWW-Authenticate, or 403" />
+  </DiagramRow>
+  <DiagramArrow down label="hours, days or weeks later" align="start" />
+  <DiagramRow>
+    <DiagramNode title="4. Refresh" sub="back channel, often unattended" items="invalid_grant or interaction_required" />
+  </DiagramRow>
+</Diagram>
+
+Each place looks different, is seen by a different party, and keeps its details somewhere different:
+
+| Where | Who sees the failure | What it looks like | Where the details are |
+|---|---|---|---|
+| **/authorize** | The person, in the browser | An Entra error page, or the browser is sent back to the app with `error` and `error_description` in the address | The page itself, the app's callback, and the tenant's sign-in logs |
+| **/token** | Only the client app | A JSON body with `error`, `error_description` and `error_codes` | The client app's own logs |
+| **Your API** | The client app (and its user, indirectly) | `401` with a `WWW-Authenticate` header, or `403` | The API's logs, if authentication logging is turned on |
+| **Refresh** | Often nobody, until something breaks | The same JSON as /token, at a time nobody is watching | The client app's logs |
+
+A good habit before anything else: **write down which of the four it was.** "Sign-in is broken" can mean any of them, and each has a different set of causes.
+
+## Reading an Entra error
+
+Entra's errors from /token, and the ones sent back to a redirect URI, follow the shape from OAuth 2.0 plus a few extra fields. A token request with a misspelled scope returns something like this:
+
+```json
+{
+  "error": "invalid_scope",
+  "error_description": "AADSTS70011: The provided value for the input parameter 'scope' isn't valid. ...\r\nTrace ID: ...\r\nCorrelation ID: ...\r\nTimestamp: ...",
+  "error_codes": [ 70011 ],
+  "timestamp": "...",
+  "trace_id": "...",
+  "correlation_id": "...",
+  "error_uri": "https://login.microsoftonline.com/error?code=70011"
+}
+```
+
+| Field | What it is for |
+|---|---|
+| `error` | A short, standard OAuth code such as `invalid_grant`. **The only field code should react to.** |
+| `error_description` | Human-readable text, starting with an **AADSTS** code: Entra's own, much more specific number. For developers, not for the person signing in |
+| `error_codes` | The AADSTS number(s) on their own |
+| `trace_id`, `correlation_id`, `timestamp` | The keys to find this exact request in the tenant's sign-in logs |
+| `error_uri` | A link to Microsoft's lookup page for that code |
+
+Two rules from Microsoft's own error reference are worth repeating, because they surprise people:
+
+- **Do not write code that branches on AADSTS numbers or description text.** The reference says error codes are subject to change and that apps depending on the text or the numbers will break over time. Code reacts to `error` (for example, "on `invalid_grant`, send the person through sign-in again"); people read the AADSTS code to find the cause.
+- **Look codes up on the live page.** The reference points at `login.microsoftonline.com/error`, where adding `?code=` and the number shows the current explanation. Codes are added and reworded over time.
+
+When a person reports a failure, the most useful thing they can send is the error page's **correlation ID and timestamp**. With those, an administrator of the external tenant can find the exact attempt in the sign-in logs, which the supported-features comparison lists as available in external tenants.
+
+## Station 1: at /authorize
+
+Errors at /authorize come in two shapes, and the difference matters.
+
+**Shown on Entra's own page.** When Entra cannot trust where to send the browser (the client is unknown, or the redirect URI is not registered), it must not redirect at all. RFC 6749 requires exactly this: if the redirect URI or the client is invalid, the authorization server informs the person and does **not** redirect. Otherwise an attacker could use an error message to bounce a browser to an address of their choice. So these errors appear on Entra's page, and the client app never hears about them.
+
+**Sent back to the redirect URI.** Once the client and redirect URI check out, other failures (the person declined, a silent sign-in was impossible) travel back to the app as query parameters, such as `error=access_denied`. The app's callback must handle them and show something sensible.
+
+### The redirect URI does not match
+
+**AADSTS50011** (InvalidReplyTo) is the single most common first-day error. The redirect URI in the request must match one registered on the client exactly, and "exactly" is stricter than it looks. From Microsoft's redirect URI reference:
+
+| Difference | Matches? |
+|---|---|
+| `https` registered, `http` sent | No. `http` is only allowed for localhost addresses |
+| Different case in the path, such as `/signin-oidc` against `/SignIn-OIDC` | No. Redirect URIs are case-sensitive |
+| Different port on `localhost` | **Yes.** For localhost only, the port is ignored when matching |
+| Different port on any other host | No |
+| Registered under the wrong platform (Web, single-page app, mobile and desktop) | It matches at /authorize, but fails later at /token (Station 2) |
+
+The PhotoDrop web app registers `https://app.photodrop.example/signin-oidc`. A classic way to break it is to run the app behind a proxy or load balancer that ends HTTPS and forwards plain HTTP: the app then believes it is running on `http`, builds an `http` redirect URI, and gets AADSTS50011. The fix is in the app's configuration (trusting the proxy's forwarded headers), not in the registration.
+
+Microsoft's troubleshooting article for AADSTS50011 also says to wait **three to five minutes** after adding a redirect URI before trying again. Many "it still fails" reports are just impatience.
+
+### The client or the tenant is wrong
+
+| Code | Name in the reference | What it usually means for PhotoDrop |
+|---|---|---|
+| **AADSTS700016** | UnauthorizedClient_DoesNotMatchRequest: the application wasn't found in the directory | A client ID from one tenant used against another. Parts 2 to 6 registered everything in the workforce developer tenant; Part 7 registered it again in the external tenant, with **new** client IDs. Mixing the two is easy |
+| **AADSTS90002** | InvalidTenantName: the tenant name wasn't found | A mistyped tenant ID or name in the authority |
+| **AADSTS50034** | UserAccountNotFound: the account must be added to the directory | The person is not in the tenant the app sent them to, often because the app sent them to the wrong one |
+| **AADSTS50020** | UserUnauthorized: an account from an identity provider does not exist in the tenant | Someone signed in with an account from a different directory, such as their work account, against a tenant where that account is not known |
+
+The quickest check for this whole family is to read the authority in the app's configuration. For PhotoDrop's members it must point at the external tenant on `ciamlogin.com` (Part 7), not at `login.microsoftonline.com` and the workforce tenant. An app pointing at the wrong one shows the wrong sign-in page (without PhotoDrop's branding or sign-up), and if a token is issued at all, its `iss` will not be the issuer PhotoDrop's API expects, so the failure moves to Station 3.
+
+### Consent is missing
+
+Part 3 explained consent; Part 4 explained granting a client access to the API's scopes. In an external tenant, the supported-features comparison says **only an administrator can consent on behalf of the organization**. Members are not asked to approve PhotoDrop's scopes; PhotoDrop's own administrator grants them for each client. So when a client asks for a permission nobody has granted, the member cannot fix it from the sign-in page.
+
+| Code | Name in the reference | Typical PhotoDrop cause | Fix |
+|---|---|---|---|
+| **AADSTS65001** | DelegationDoesNotExist: the user or administrator hasn't consented | A newly registered AI assistant whose access to `Photos.Read` was never granted; or `Photos.Write` added to the web app's permissions without granting it | Grant admin consent on the client's API permissions |
+| **AADSTS90094** | AdminConsentRequired | The request needs consent only an administrator can give | Same |
+| **AADSTS65004** | UserDeclinedConsent | Where a consent prompt is shown, the person chose not to allow it. Arrives at the redirect URI as `error=access_denied` | Nothing to fix; the app should explain and offer to try again |
+
+### The scope or resource is wrong
+
+| Code | Name in the reference | Typical cause |
+|---|---|---|
+| **AADSTS70011** | InvalidScope | A misspelled scope, or a scope written without the API's Application ID URI prefix (Part 5) |
+| **AADSTS65005** | MisconfiguredApplication: the client requested access to a resource not in its required resource access list | The client asks for PhotoDrop API scopes that were never added to its API permissions (Part 4) |
+| **AADSTS500011** | InvalidResourceServicePrincipalNotFound: the resource principal wasn't found in the tenant | The scope names an API that is not registered in **this** tenant, such as the workforce tenant's PhotoDrop API used against the external tenant |
+
+### The person cannot complete sign-in
+
+Some failures are about the person, not the configuration:
+
+| Code | Name in the reference | Meaning |
+|---|---|---|
+| **AADSTS50126** | InvalidUserNameOrPassword | A wrong password. Microsoft notes that some of these are normal in any log |
+| **AADSTS50053** | IdsLocked (one of two causes listed) | The account is locked after too many failed attempts: lockout doing its job (Part 14) |
+| **AADSTS50057** | UserDisabled | The account is disabled. If PhotoDrop disabled it while offboarding someone (Part 8), this is success, not a bug |
+| **AADSTS50076** | UserStrongAuthClientAuthNRequired | MFA is now required, for example after a policy change. The client must retry interactively |
+| **AADSTS50105** | EntitlementGrantsNotFound: the user isn't assigned to a role for the app | The app is set to require assignment, and this person is not assigned to it |
+
+### Errors that come back to the app
+
+When the error is sent to the redirect URI, the app sees the standard codes listed in Microsoft's authorization code flow reference:
+
+| `error` | Meaning | What the app should do |
+|---|---|---|
+| `access_denied` | The person declined | Explain, offer to try again |
+| `interaction_required` | A silent request (`prompt=none`) cannot complete: MFA, consent or another step is needed | Retry without `prompt=none`, so the person can see the page |
+| `login_required` | A silent request found no single signed-in person | Same: retry interactively. AADSTS50058 is the matching code |
+| `invalid_request`, `unsupported_response_type` | The request itself is malformed | A development bug: fix the request |
+| `server_error`, `temporarily_unavailable` | A problem on Entra's side | Retry after a short wait |
+
+And one check is the app's own job, not Entra's: the `state` value in the response must equal the one the app stored before redirecting (Part 5). If it does not, the app must reject the response, because it may be a forged one. Sign-in libraries usually report this as a "state" or "correlation" failure, and the usual innocent causes are a lost cookie or a sign-in started in one browser tab and finished in another.
+
+## Station 2: at /token
+
+At /token, the client app trades the code for tokens on the back channel. The person sees nothing except a page that never finishes loading or a generic "something went wrong", because the error went to the app's server or to the client's own code. **The app must log these errors**, or nobody will ever see them.
+
+### The code cannot be used
+
+Microsoft's reference for the authorization code flow says codes are short-lived and **typically expire after about 1 minute**, and each can be redeemed only once. Both facts cause failures:
+
+| Code | Name in the reference | Typical cause |
+|---|---|---|
+| **AADSTS54005** | OAuth2 authorization code was already redeemed | The callback ran twice: a page reload, a double-submitted form, retry logic, or two copies of the app handling the same callback |
+| `invalid_grant` with another AADSTS code | The code is invalid or expired | Too slow. Doing Part 5 by hand, copying a code out of the browser and into PowerShell, can easily take longer than a minute. Start again from /authorize |
+
+The token request must also send **the same `redirect_uri`** that was used at /authorize, character for character. A redirect URI that matched at Station 1 but differs at Station 2 is a failure here.
+
+### PKCE does not match
+
+PKCE (Part 5) fails at /token, not at /authorize, because that is the first moment Entra sees the verifier.
+
+| Code | Name in the reference | Typical cause |
+|---|---|---|
+| **AADSTS501481** | The Code_Verifier doesn't match the code_challenge supplied in the authorization request | The verifier was regenerated between the two steps (for example, a new PowerShell session); the challenge was computed with ordinary base64 instead of base64url; or the challenge was hashed from different bytes than the verifier sent |
+| **AADSTS50148** | The code_verifier doesn't match the code_challenge supplied in the authorization request for PKCE | The same mismatch; the reference lists both codes |
+
+### The client authenticates the wrong way
+
+Part 4 separated public clients (no secret, such as an AI assistant on someone's computer) from confidential clients (with a secret or certificate, such as PhotoDrop Web). Entra decides which one a request is from the **platform** under which the redirect URI is registered, so a mismatch between the registration and the app shows up here:
+
+| Code | Name in the reference | Meaning |
+|---|---|---|
+| **AADSTS7000218** | The request body must contain `client_assertion` or `client_secret` | Entra treats the client as confidential (redirect URI under **Web**), but the app sent no secret. For a public client, move the redirect URI to the mobile and desktop or single-page platform |
+| **AADSTS700025** | InvalidClientPublicClientWithCredential | The opposite: a public client sent a secret |
+| **AADSTS7000215** | Invalid client secret is provided | A wrong secret, often a copy of the secret's ID instead of its value |
+| **AADSTS7000222** | InvalidClientSecretExpiredKeysProvided | The client secret expired. PhotoDrop Web's sign-ins all fail on the same day |
+
+A single-page app has one more trap: Microsoft's reference says it may receive `invalid_request` stating that cross-origin token redemption is permitted only for the single-page application client type, which means its redirect URI is registered under the wrong platform.
+
+### Asking for two APIs at once
+
+The token request can name scopes from **one resource only** (Microsoft's reference states that the scopes must all be from a single resource, plus the OpenID Connect scopes). An app that needs a token for PhotoDrop's API and a token for Microsoft Graph asks twice. Part 5 showed why: the audience of a token comes from its scopes, and a token has one audience.
+
+## Station 3: at your API
+
+This is the station the Azure Identity series covered, now with an API you built. Part 6 configured JWT bearer authentication; Part 11 added the membership check. Together they produce exactly three kinds of answer for a bad request: **401** (the token is missing or not acceptable), **403** because of the token's scope, and **403** because of PhotoDrop's own data.
+
+### Hands-on: break the API on purpose
+
+Waiting for real failures is a slow way to learn what they look like. The program below starts a small API with the **same validation settings** as Part 6, but with a local stand-in for the identity provider: it creates its own signing key and mints its own tokens, so every failure can be produced on demand without touching a tenant. It then sends nine requests and prints what came back.
+
+Create it in an empty folder (it listens on port 5099, so it does not collide with `PhotoDrop.Api` on 5080):
+
+```powershell
+dotnet new web -n FailureLab -f net10.0
+cd FailureLab
+dotnet add package Microsoft.AspNetCore.Authentication.JwtBearer --version 10.0.11
+```
+
+Replace `Program.cs` with:
+
+```csharp
+using System.Security.Claims;
+using System.Security.Cryptography;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.JsonWebTokens;
+using Microsoft.IdentityModel.Tokens;
+
+// A local stand-in for the identity provider: its signing key, issuer and the API's audience.
+const string Issuer = "https://bbbbcccc-1111-dddd-2222-eeee3333ffff.ciamlogin.com/bbbbcccc-1111-dddd-2222-eeee3333ffff/v2.0";
+const string Audience = "77778888-cccc-9999-dddd-0000eeee1111"; // the PhotoDrop API's client ID in the external tenant
+var providerKey = new RsaSecurityKey(RSA.Create(2048)) { KeyId = "provider-key-1" };
+var strangerKey = new RsaSecurityKey(RSA.Create(2048)) { KeyId = "provider-key-1" }; // same kid, different key
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Logging.SetMinimumLevel(LogLevel.Warning);
+builder.Logging.AddFilter("Microsoft.AspNetCore.Authentication", LogLevel.Information); // shows why a token was refused
+builder.WebHost.UseUrls("http://localhost:5099");
+
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        options.MapInboundClaims = false;
+        options.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidIssuer = Issuer,
+            ValidAudience = Audience,
+            IssuerSigningKey = providerKey,
+            ClockSkew = TimeSpan.FromMinutes(5),
+        };
+    });
+
+builder.Services.AddAuthorizationBuilder()
+    .AddPolicy("Photos.Read", policy => policy.RequireAssertion(context =>
+        (context.User.FindFirst("scp")?.Value ?? "").Split(' ').Contains("Photos.Read")));
+
+var app = builder.Build();
+app.UseAuthentication();
+app.UseAuthorization();
+
+// Layer 2 stand-in: PhotoDrop's memberships (Ana's oid -> organization ids).
+var memberships = new Dictionary<string, string[]> { ["55556666-ffff-7777-aaaa-8888bbbb9999"] = ["lumen", "harbor-pine"] };
+
+app.MapGet("/organizations/{orgId}/albums", (string orgId, ClaimsPrincipal user) =>
+{
+    var oid = user.FindFirst("oid")?.Value ?? "";
+    var isMember = memberships.TryGetValue(oid, out var orgs) && orgs.Contains(orgId);
+    return isMember ? Results.Ok(new[] { "Wedding, 12 April" }) : Results.Problem(statusCode: 403, title: "Not a member of this organization");
+}).RequireAuthorization("Photos.Read");
+
+await app.StartAsync();
+
+string Mint(SecurityKey key, string? aud = Audience, string iss = Issuer, string scp = "Photos.Read",
+            string oid = "55556666-ffff-7777-aaaa-8888bbbb9999", DateTime? expires = null)
+{
+    var exp = expires ?? DateTime.UtcNow.AddHours(1);
+    return new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
+    {
+        Issuer = iss,
+        Audience = aud,
+        IssuedAt = exp.AddHours(-1),
+        NotBefore = exp.AddHours(-1),
+        Expires = exp,
+        Claims = new Dictionary<string, object> { ["scp"] = scp, ["oid"] = oid },
+        SigningCredentials = new SigningCredentials(key, SecurityAlgorithms.RsaSha256),
+    });
+}
+
+string Tamper(string token)
+{
+    var parts = token.Split('.');
+    // Swap Ana's oid for someone else's, keeping the original signature.
+    var payload = Base64UrlEncoder.Decode(parts[1]).Replace("55556666-ffff-7777-aaaa-8888bbbb9999", "66667777-aaaa-8888-bbbb-9999cccc0000");
+    return parts[0] + "." + Base64UrlEncoder.Encode(payload) + "." + parts[2];
+}
+
+var cases = new (string Name, string? Token, string Org)[]
+{
+    ("1. no token at all", null, "lumen"),
+    ("2. a good token", Mint(providerKey), "lumen"),
+    ("3. an ID token for PhotoDrop Web (aud)", Mint(providerKey, aud: "EXTERNAL_WEB_CLIENT_ID"), "lumen"),
+    ("4. a token from the workforce dev tenant", Mint(providerKey, iss: "https://login.microsoftonline.com/aaaabbbb-0000-cccc-1111-dddd2222eeee/v2.0"), "lumen"),
+    ("5. expired an hour ago", Mint(providerKey, expires: DateTime.UtcNow.AddHours(-1)), "lumen"),
+    ("6. signed with a different key", Mint(strangerKey), "lumen"),
+    ("7. payload edited after signing", Tamper(Mint(providerKey)), "lumen"),
+    ("8. good token, wrong scope", Mint(providerKey, scp: "Photos.Write"), "lumen"),
+    ("9. good token, not a member", Mint(providerKey), "some-other-studio"),
+};
+
+using var http = new HttpClient { BaseAddress = new Uri("http://localhost:5099") };
+foreach (var (name, token, org) in cases)
+{
+    using var request = new HttpRequestMessage(HttpMethod.Get, $"/organizations/{org}/albums");
+    if (token is not null) request.Headers.Authorization = new("Bearer", token);
+    using var response = await http.SendAsync(request);
+    Console.WriteLine(name);
+    Console.WriteLine($"   {(int)response.StatusCode} {response.StatusCode}");
+    foreach (var value in response.Headers.WwwAuthenticate) Console.WriteLine($"   WWW-Authenticate: {value}");
+}
+
+await app.StopAsync();
+```
+
+What the new pieces do:
+
+- **`Issuer`** and **`Audience`** are what the API expects: an issuer in the external tenant's `ciamlogin.com` form, with the tenant ID in the host as Part 7 showed (a real API reads the exact issuer from the tenant's discovery document), and the PhotoDrop API's client ID in the external tenant, which is what a v2.0 token carries in `aud` (Part 2). Case 3's audience, EXTERNAL_WEB_CLIENT_ID, stands for PhotoDrop Web's client ID in the external tenant. The `oid` in every good token is Ana's.
+- **`providerKey`** plays the identity provider's private signing key. In a real API the public half comes from the tenant's JWKS through the discovery document (Part 6); here the API is simply handed the key.
+- **`strangerKey`** is a second key with the **same key ID**, to show that the `kid` only says which key to try; the signature still has to verify.
+- **`Mint`** builds a signed JWT with whatever issuer, audience, scope, `oid` and expiry a case needs. **`Tamper`** edits a signed token's payload without re-signing it, which is what an attacker who only holds a token can do.
+- The **`AddFilter`** line turns on information-level logs for the authentication handler, which is where ASP.NET Core writes **why** it refused a token. Without it, the API's own logs say nothing useful.
+
+Run it with `dotnet run`. This is the output from running it with the .NET 10 SDK and version 10.0.11 of the JWT bearer package (log lines shortened):
+
+```text
+1. no token at all
+   401 Unauthorized
+   WWW-Authenticate: Bearer
+2. a good token
+   200 OK
+   (log) IDX10214: Audience validation failed.
+3. an ID token for PhotoDrop Web (aud)
+   401 Unauthorized
+   WWW-Authenticate: Bearer error="invalid_token", error_description="The audience '(null)' is invalid"
+   (log) IDX10205: Issuer validation failed. Issuer: 'https://login.microsoftonline.com/aaaabbbb-0000-cccc-1111-dddd2222eeee/v2.0'. Did not match: validationParameters.ValidIssuer: 'https://bbbbcccc-1111-dddd-2222-eeee3333ffff.ciamlogin.com/bbbbcccc-1111-dddd-2222-eeee3333ffff/v2.0' ...
+4. a token from the workforce dev tenant
+   401 Unauthorized
+   WWW-Authenticate: Bearer error="invalid_token", error_description="The issuer 'https://login.microsoftonline.com/aaaabbbb-0000-cccc-1111-dddd2222eeee/v2.0' is invalid"
+   (log) IDX10223: Lifetime validation failed. The token is expired. ValidTo (UTC): '2026-11-30 6:09:37 PM', Current time (UTC): '2026-11-30 7:09:37 PM'.
+5. expired an hour ago
+   401 Unauthorized
+   WWW-Authenticate: Bearer error="invalid_token", error_description="The token expired at '11/30/2026 18:09:37'"
+   (log) IDX10511: Signature validation failed. Keys tried: '... KeyId: 'provider-key-1' ...'
+6. signed with a different key
+   401 Unauthorized
+   WWW-Authenticate: Bearer error="invalid_token", error_description="The signature is invalid"
+   (log) IDX10511: Signature validation failed. Keys tried: '... KeyId: 'provider-key-1' ...'
+7. payload edited after signing
+   401 Unauthorized
+   WWW-Authenticate: Bearer error="invalid_token", error_description="The signature is invalid"
+   (log) AuthenticationScheme: Bearer was forbidden.
+8. good token, wrong scope
+   403 Forbidden
+9. good token, not a member
+   403 Forbidden
+```
+
+The log lines print just before the case they belong to, because the server logs while handling the request and the client prints after it gets the answer. Each `(log)` line above belongs to the case **below** it.
+
+### Reading the results
+
+| Case | Status | What the API checked | Real-world causes |
+|---|---|---|---|
+| 1. No token | 401, plain `Bearer` | Nothing to check | The client did not attach the header; a proxy stripped it; the client sent the token as a query parameter or cookie |
+| 3. Wrong `aud` | 401, `invalid_token` | Audience | The case in the lab: an **ID token** sent instead of an access token (its `aud` is PhotoDrop Web's own client ID); also a token for a different API, or an API configured with a different form of its own identifier than the token carries (Part 2) |
+| 4. Wrong `iss` | 401, `invalid_token` | Issuer | The case in the lab: a token from the workforce developer tenant of Parts 2 to 6 sent to an API that now expects the external tenant; also a v1.0 token, whose issuer has a different format (Part 2) |
+| 5. Expired | 401, `invalid_token` | Lifetime | The client does not refresh; a machine whose clock is wrong by more than the allowed skew |
+| 6. Wrong key | 401, `invalid_token` | Signature | The API fetches keys from the wrong tenant's metadata; keys copied into configuration by hand and now out of date after a rollover (Part 14) |
+| 7. Edited payload | 401, `invalid_token` | Signature | Someone changed the token; in practice also a token damaged in transit, such as truncated by a size limit |
+| 8. Wrong scope | 403 | The `Photos.Read` policy (layer 1) | The client never asked for the scope; the scope was never granted; a machine client's token, which carries `roles` and no `scp` (Part 13), sent to an endpoint meant for people |
+| 9. Not a member | 403 | PhotoDrop's membership data (layer 2) | The person really is not a member; the client used the wrong organization ID; someone is probing other organizations' IDs (the IDOR attempts of Part 11) |
+
+Four details from that output are worth remembering.
+
+**The audience message did not say what the audience was.** In this version it printed `'(null)'`, and the log pointed at a page about library switches instead of printing the values, because the identity libraries hide some details from logs by default. Do not trust the message to tell you the token's `aud`: decode the token and read it yourself (the checklist below says how).
+
+**A Microsoft Graph token fails on its signature, not its audience.** A very common real mistake is sending PhotoDrop's API an access token meant for Microsoft Graph, typically because the client asked only for `openid profile` or `User.Read` and got a Graph token. Microsoft's troubleshooting guide for signature validation errors explains that only Microsoft Graph can validate such a token, so your API reports a **signature** error (case 6), which sends people looking at keys instead of scopes. Decode the token: an `aud` of `https://graph.microsoft.com` or `00000003-0000-0000-c000-000000000000` settles it.
+
+**The two 403s look the same from outside, and must be told apart inside.** Case 8 was refused by the authorization policy, and the log says "Bearer was forbidden". Case 9 was refused by the endpoint's own membership check, with no log line from the authentication handler at all. The first is fixed by the client asking for, or being granted, the right scope. The second is fixed in PhotoDrop's data, or not at all, because the person is not supposed to see that organization. Log the layer 2 refusals yourself (Part 11's audit), or they are invisible.
+
+**403 answers carried no `WWW-Authenticate` header.** RFC 6750 defines an `insufficient_scope` error for a bearer token that lacks a required scope, sent with 403. ASP.NET Core did not add one for this policy failure in this run. If clients such as AI assistants should learn which scope to ask for, the API has to say so itself.
+
+### The order of the checks
+
+The handler stopped at the **first** check that failed, so one token shows one problem even if it has several. That is why decoding the token is faster than fixing errors one at a time: the expired token from case 5 might also have had the wrong audience, and the message would never have said.
+
+## Station 4: when refresh fails
+
+Refresh failures are the sneakiest, because they happen long after sign-in, often with nobody watching. PhotoDrop Web shows a member a sign-in page in the middle of their work; an AI assistant reports that its connection to PhotoDrop has expired; Lumen Studio's members complain that they keep being signed out.
+
+Microsoft's refresh token documentation explains what to expect. Refresh tokens last **90 days** by default, but only **24 hours** for single-page apps and for apps that use the **email one-time passcode** flow. That last case matters for PhotoDrop: members who sign in with an emailed code (Part 7) need a new interactive sign-in at least daily. Refresh tokens can also be revoked at any time, and the app is expected to handle it by sending the person through interactive sign-in again.
+
+| Code | Name in the reference | Meaning | What the app should do |
+|---|---|---|---|
+| **AADSTS700082** | ExpiredOrRevokedGrantInactiveToken | The refresh token expired because it was not used for a long time. The reference calls this an expected part of the token lifecycle | Interactive sign-in |
+| **AADSTS70008** | ExpiredOrRevokedGrant | The grant expired or was revoked | Interactive sign-in |
+| **AADSTS700084** | The refresh token was issued to a single page app and has a fixed, limited lifetime | The 24-hour limit for single-page apps | Interactive sign-in (usually without the person typing anything, because their Entra session is still valid) |
+| **AADSTS50173** | The provided grant has expired due to it being revoked | The person changed or reset their password, so earlier grants are no longer valid | Interactive sign-in |
+| **AADSTS50078** | UserStrongAuthExpired | The MFA the person performed has expired under policy | Interactive sign-in, with MFA |
+| **AADSTS50196** | LoopDetected | The app made too many of the same request in a short time | Fix the app: it is retrying a failed refresh in a loop instead of handing over to sign-in |
+
+Which events revoke a refresh token depends on the kind of token and client. Microsoft's revocation table shows, for example, that a person changing their own password revokes refresh tokens issued to public clients after a password sign-in, but that refresh tokens issued to **confidential** clients stay alive in that case; an administrator revoking all of a person's refresh tokens revokes every kind. So "they changed their password, why is the web app still signed in?" can be correct behaviour. When offboarding someone (Part 8), disabling the account **and** revoking their sessions is what cuts off future refreshes; the access token they already hold still works until it expires, which is why Part 11 checks membership live.
+
+Two habits prevent most refresh problems:
+
+- **Keep only the newest refresh token.** Entra returns a new refresh token on each use and, per its documentation, does not revoke the old one; the client should replace and securely delete it (Part 14 discussed what that means for stolen tokens).
+- **Treat `invalid_grant` and `interaction_required` on refresh as "sign in again", never as "retry".** Retrying the same refresh token cannot succeed and only produces AADSTS50196.
+
+## The AADSTS codes worth knowing, in one table
+
+Every code below was checked against Microsoft's error code reference on 30 November 2026. Numbers and wording change, so confirm on the live lookup page when it matters.
+
+| Code | Station | Short meaning | First thing to check | Part |
+|---|---|---|---|---|
+| 50011 | /authorize | Redirect URI does not match | Compare the sent and registered URIs character by character; wait a few minutes after changes | 4 |
+| 700016 | /authorize | Client not found in this tenant | Client ID and authority belong to the same tenant | 4, 7 |
+| 90002 | /authorize | Tenant not found | Tenant ID or name in the authority | 7 |
+| 50034, 50020 | /authorize | Person not in this tenant | Authority points at the external tenant | 7, 8 |
+| 65001, 90094 | /authorize | Consent missing | Admin consent granted for this client | 3, 4 |
+| 65004 | /authorize | Person declined | Nothing broken; explain and retry | 3 |
+| 70011, 65005, 500011 | /authorize or /token | Scope or resource wrong or unknown here | Scope spelling, API permissions on the client, API registered in this tenant | 2, 4, 5 |
+| 50126, 50053, 50057 | /authorize | Wrong password, locked, disabled | Sign-in logs; was the account disabled on purpose? | 8, 14 |
+| 50076, 50078 | /authorize or refresh | MFA required or expired | Retry interactively | 7 |
+| 50105 | /authorize | Person not assigned to the app | Assignment settings | 3 |
+| 54005 | /token | Code already used | Callback handled twice | 5 |
+| 501481, 50148 | /token | PKCE verifier does not match | Same verifier, base64url, S256 | 5 |
+| 7000218, 700025 | /token | Client type and credentials disagree | Platform of the redirect URI | 4 |
+| 7000215, 7000222 | /token | Secret wrong or expired | The secret's value and its expiry date | 4, 13 |
+| 700082, 70008, 700084, 50173 | refresh | Refresh token expired or revoked | Send the person through sign-in | 5 |
+| 50196 | any | Loop detected | Stop retrying; hand over to interactive sign-in | 5 |
+
+## A debugging checklist
+
+When a sign-in fails, in order:
+
+1. **Name the station.** /authorize (an error page or an `error` on the redirect), /token (JSON in the client's logs), the API (401 or 403), or refresh (later, unattended). Each has its own causes.
+2. **Capture the whole error**, not a screenshot of a spinner: `error`, the AADSTS code, the correlation ID, the trace ID and the timestamp. For the API: status code, `WWW-Authenticate` header and the authentication log line.
+3. **Look up the AADSTS code** on Microsoft's lookup page, and find the attempt in the external tenant's sign-in logs with the correlation ID.
+4. **Check the tenant triangle.** The authority, the client ID and the API's registration must all live in the same tenant: the external tenant on `ciamlogin.com` for PhotoDrop's members. Most "not found" errors are two of the three in different tenants.
+5. **Compare the redirect URI character by character**, including scheme, case, trailing slash and port, and check which platform it is registered under.
+6. **For /token failures**, confirm the code was used once and within about a minute, that the same `redirect_uri` and the same PKCE verifier were sent, and that the client authenticated the way its registration expects.
+7. **For 401s, decode the access token** and compare it with the API's configuration. jwt.ms, Microsoft's token decoder, decodes in the browser; the PowerShell function from the MCP series' [Inside a token](/notes/mcp/inside-a-token) does it locally, which is safer for a production token. Check `aud`, `iss`, `exp`, `scp` or `roles`, `tid` and `oid`. Is it an access token at all, or an ID token?
+8. **For 403s, decide which layer refused.** A missing scope (layer 1) is fixed in the client's request or the consent; a missing membership (layer 2) is PhotoDrop's data, and may be correct.
+9. **For refresh failures**, read the AADSTS code, send the person to interactive sign-in, and make sure the app stops retrying.
+10. **Ask what changed recently**: a new redirect URI, a new scope, a rotated secret, a moved app, a changed policy. If a change was made minutes ago, wait a few minutes and retry before digging deeper.
+11. **Reproduce by hand.** Running the flow from Part 5 in PowerShell takes the client library out of the picture. If the hand-made request works, the problem is in the app's configuration or library; if it fails the same way, it is in the registration or the tenant.
+
+## Common questions
+
+**Why did the redirect URI error appear on Microsoft's page instead of in the app?**
+Because the redirect URI is the thing in doubt. If Entra sent errors to unverified addresses, anyone could use the sign-in page to bounce browsers to a site of their choice. The OAuth standard requires the authorization server to show the error itself and not redirect.
+
+**Should the app's code check for AADSTS50011 or other AADSTS numbers?**
+No. Microsoft's reference says the numbers and texts change over time and apps that depend on them will break. Code reacts to the standard `error` value; people use the AADSTS number to find the cause.
+
+**The token looks perfect in the decoder. Why does the API still say 401?**
+Check what the decoder cannot show: whether the API is configured with the same issuer (including its exact format), the same audience form, and the right tenant's keys. Also check that the token was not cut short on the way, and that the request really carried it in the `Authorization` header with the word `Bearer`.
+
+**Why did a Microsoft Graph token produce a signature error and not an audience error?**
+Because Graph tokens can only be validated by Graph, so the signature check, which runs first, fails. The fix is the same as for an audience problem: request a token with PhotoDrop's own scope, such as its `Photos.Read`.
+
+**What is the difference between the two 403s?**
+One means the client app was not given permission to do this for the person (the scope, layer 1). The other means the person is not allowed to do this at this organization (membership and role, layer 2). Only the first is fixed in identity configuration.
+
+**Why does a member who signs in with an emailed code get asked to sign in every day?**
+Microsoft's documentation gives refresh tokens for apps that use the email one-time passcode flow a 24-hour lifetime. That is expected behaviour, not a bug in PhotoDrop's app.
+
+**The admin consented, the redirect URI is right, and it still fails. What next?**
+Wait a few minutes, because configuration changes take time to reach every part of the service; Microsoft's own troubleshooting for redirect URIs suggests three to five minutes. Then try a fresh browser session, so that no cached sign-in state is reused.
+
+**Is a 401 from PhotoDrop's API ever the identity provider's fault?**
+Rarely. Entra issued a token; the API decided not to accept it. Almost every 401 is a mismatch between what the client asked for and what the API expects, which is why decoding the token and comparing it with the API's settings is the first step.
+
+## The whole topic in one view
+
+Sixteen parts, one question each:
+
+| Part | Title | The question it answers |
+|---|---|---|
+| 0 | Learning path | What does this topic cover, and in what order? |
+| 1 | Two kinds of sign-in | How is a person signing in to your API different from a program calling someone else's, and what are the two layers of authorization? |
+| 2 | Your API as a resource | How does an API get a name and an audience, and why must it refuse tokens meant for anyone else? |
+| 3 | Permissions you define | How does your API define what apps may do for a person (scopes) and as themselves (app roles), and who consents? |
+| 4 | The apps that call your API | How does the identity provider know a client app, what makes a client public or confidential, and how does it meet an app it has never seen? |
+| 5 | Signing a person in, request by request | What exactly travels between browser, client and identity provider during the authorization code flow with PKCE? |
+| 6 | Checking the token in your API | How does an ASP.NET Core API validate a token and require a scope or a role? |
+| 7 | Entra External ID | How is a directory for customers created and configured, and what does it cost to run? |
+| 8 | Your customers are not Entra tenants | Where do organizations, memberships and roles live, and how is an identity linked to your own user record? |
+| 9 | Putting your own data in the token | How can the identity provider add your data, such as `photodrop_uid`, to a token, and what should never go in one? |
+| 10 | Bringing existing users across | How do people with existing bcrypt passwords move to the new identity provider without losing them? |
+| 11 | Deciding access inside your API | What belongs in the token, what must be checked live, and how fast does a removed member lose access? |
+| 12 | Customers' own sign-in | How does a studio's own identity provider sign its people in to PhotoDrop through federation? |
+| 13 | Machine callers | How does a script with no person present call your API safely, as itself, for one organization? |
+| 14 | Build or buy | What does an identity provider really do, and how do you choose one by your own requirements? |
+| 15 | When sign-in fails | Where did it fail, what does the error mean, and what is the fastest way to the cause? |
+
+Read top to bottom, the table is the path of one request. A person or a program is **known** to a directory (Parts 7, 8, 13). A client app is **registered** and **allowed** (Parts 3, 4). The person **signs in** (Parts 5, 10, 12) and receives a token whose **audience and claims** were shaped by your choices (Parts 2, 9). Your API **validates** that token (Part 6) and then **decides**, with its own data, what this person may do here (Part 11). Part 14 asked who should run the machinery, and this part is the map for when any step goes wrong.
+
+The [Azure Identity](/notes/azure-identity/why-software-need-identity) series ended with a program proving who it is. This topic ends with a person, an app acting for them, and an API that trusts neither blindly: it checks the token for who they are and what the app may do, and checks its own data for what the person may do here. When every row of the table above feels like something you could build, explain or debug from scratch, the topic has done its job.
+
+## Sources
+
+- [Microsoft Entra authentication and authorization error codes](https://learn.microsoft.com/en-us/entra/identity-platform/reference-error-codes): every AADSTS code in this part, the error response fields, and the advice not to depend on codes in client code
+- [Error code lookup](https://login.microsoftonline.com/error): Microsoft's live lookup page for AADSTS codes
+- [Authorization code flow on the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow): authorization and token endpoint error codes, code lifetime, single-resource scopes, refresh behaviour
+- [Redirect URI best practices and limitations](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url): exact-match rules, case sensitivity, localhost ports, schemes
+- [Error AADSTS50011: redirect URI mismatch](https://learn.microsoft.com/en-us/troubleshoot/entra/entra-id/app-integration/error-code-aadsts50011-redirect-uri-mismatch): causes, fix, and the wait after changing a registration
+- [Refresh tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens): lifetimes, including email one-time passcode flows, replacement on use, and the revocation table
+- [Troubleshoot access token signature validation errors](https://learn.microsoft.com/en-us/troubleshoot/entra/entra-id/app-integration/troubleshooting-signature-validation-errors): Graph tokens at your API, issuer formats, metadata addresses
+- [Access tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens): claims and validation
+- [Supported features in workforce and external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-supported-features-customers): admin-only consent and sign-in logs in external tenants
+- [Sign-in logs in Microsoft Entra](https://learn.microsoft.com/en-us/entra/identity/monitoring-health/concept-sign-ins): finding an attempt by its correlation ID
+- [Permissions and consent overview](https://learn.microsoft.com/en-us/entra/identity-platform/permissions-consent-overview)
+- [Configure JWT bearer authentication in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/configure-jwt-bearer-authentication): the handler used in the hands-on
+- [jwt.ms](https://jwt.ms): Microsoft's token decoder
+- [RFC 6749, The OAuth 2.0 Authorization Framework](https://www.rfc-editor.org/rfc/rfc6749): section 4.1.2.1 (no redirect for an invalid redirect URI or client) and section 5.2 (token endpoint errors)
+- [RFC 6750, Bearer Token Usage](https://www.rfc-editor.org/rfc/rfc6750): `invalid_token`, `insufficient_scope` and the `WWW-Authenticate` header
+- [RFC 7636, Proof Key for Code Exchange](https://www.rfc-editor.org/rfc/rfc7636): the verifier and challenge checked at /token
+- [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html): `login_required`, `interaction_required` and `consent_required`

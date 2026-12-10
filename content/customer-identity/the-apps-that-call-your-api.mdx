@@ -1,0 +1,516 @@
+---
+title: "The apps that call your API"
+date: 2026-11-30
+status: written
+minutes: 24
+order: 4
+lead: "Parts 2 and 3 built the resource side: an API with an audience, scopes and an app role. This part builds the other side, the client apps that ask for tokens. It covers what a client registration holds, public versus confidential clients and how Entra tells them apart, the exact rules for redirect URIs including localhost, the two ways to connect a client to your API's scopes (API permissions on the client and pre-authorization on the API), first-party versus third-party clients, and the three ways an identity provider can learn about an app it has never seen: pre-registration, Dynamic Client Registration and Client ID Metadata Documents, with what Entra supports today. It ends by registering the public client that Part 5 uses to sign a person in by hand."
+---
+
+Parts 2 and 3 gave PhotoDrop's API an identity of its own. The **PhotoDrop API** registration has an Application ID URI, `api://` followed by its client ID, and its v2.0 access tokens carry that client ID as their audience so that the API can refuse tokens meant for anyone else. It defines two delegated scopes, `Photos.Read` and `Photos.Write`, for apps acting for a person, and one app role, `Photos.Export`, for apps acting as themselves. Consent is how a person or an administrator agrees that a particular app may hold a particular scope.
+
+All of that describes the **called** side. A token is never requested by an API; it is requested by a **client app**, and the identity provider will only talk to clients it knows. This part is about those clients: what a client registration is, the two kinds of client, where sign-in responses may be sent, how a client is connected to your API's scopes, and how an identity provider can come to know an app nobody registered in advance.
+
+The [Azure Identity series, Part 3](/notes/azure-identity/app-registration-vs-service-principal) introduced the idea that one registration has two sides, the caller and the called. Part 2 of this topic built the called side. Now the caller side gets the same depth.
+
+## The clients in PhotoDrop's world
+
+By the end of the topic, four client apps call PhotoDrop's API. Each needs its own registration, and they differ in almost every setting that matters:
+
+| Client | Who builds it | Where it runs | Kind of client | Flow | Permission it uses |
+|---|---|---|---|---|---|
+| **PhotoDrop Web** | PhotoDrop | PhotoDrop's servers | Confidential | Authorization code | Delegated scopes |
+| **An AI assistant** | Another company | The member's device or the maker's service | Public | Authorization code with PKCE | Delegated scopes |
+| **Lumen export script** | Lumen Studio | Lumen's own server | Confidential | Client credentials | The `Photos.Export` app role |
+| **PhotoDrop Desktop Test** | You, for learning | Your laptop, in PowerShell | Public | Authorization code with PKCE | Delegated scopes |
+
+The examples in this topic give them fixed placeholder client IDs, next to the ones Part 2 introduced. Your own registrations will have different GUIDs:
+
+| Placeholder | Registration | Example value |
+|---|---|---|
+| API_CLIENT_ID | PhotoDrop API (Part 2) | `11112222-bbbb-3333-cccc-4444dddd5555` |
+| WEB_CLIENT_ID | PhotoDrop Web | `22223333-cccc-4444-dddd-5555eeee6666` |
+| ASSISTANT_CLIENT_ID | The AI assistant | `33334444-dddd-5555-eeee-6666ffff7777` |
+| EXPORT_CLIENT_ID | Lumen export script | `44445555-eeee-6666-ffff-7777aaaa8888` |
+| DESKTOP_CLIENT_ID | PhotoDrop Desktop Test | `dddd1111-2222-4333-8444-555566667777` |
+
+The last client is not part of the product. It is the registration this part ends by creating, so that Part 5 can sign a person in one request at a time.
+
+<Diagram title="Two sides, one tenant">
+  <DiagramRow>
+    <DiagramNode title="Client registrations" sub="the callers" items="PhotoDrop Web, AI assistant, Lumen export script, PhotoDrop Desktop Test" />
+    <DiagramArrow label="ask for tokens for" />
+    <DiagramNode title="PhotoDrop API" sub="the resource" items="api://API_CLIENT_ID, Photos.Read, Photos.Write, Photos.Export" />
+  </DiagramRow>
+</Diagram>
+
+## What a client registration holds
+
+A client registration is an ordinary app registration, seen from the caller's side. These are the settings that make it a client:
+
+| Setting | Portal location | What it answers |
+|---|---|---|
+| **Application (client) ID** | Overview | Which app is this? Sent as `client_id` on every request |
+| **Supported account types** | Overview, Authentication | Which directories' users may sign in to it |
+| **Platform and redirect URIs** | Authentication | Where may the identity provider send a sign-in response, and what kind of client is this? |
+| **Credentials** | Certificates and secrets | How does the app prove its identity at the token endpoint? (Confidential clients only) |
+| **API permissions** | API permissions | Which scopes and app roles does it intend to ask for? |
+| **Allow public client flows** | Authentication, Advanced settings | May it use the device code, password and integrated Windows flows? |
+
+Two settings in that table do more than they appear to. The **platform** chosen for a redirect URI tells Entra what kind of client the app is, which changes what the token endpoint demands. And **API permissions** is a request list, not a grant: nothing in it takes effect until someone consents. Both get their own sections below.
+
+## One registration per client product
+
+A registration describes a **piece of software**, not a person and not a customer. The AI assistant has one registration whether ten members connect it or ten thousand. What differs per member is not the registration but the **consent**: each member who connects the assistant creates their own grant, recorded against the assistant's service principal (Azure Identity Parts 3 and 5), and each token the assistant receives carries that member's identity.
+
+Three rules of thumb follow:
+
+- **Not one per user.** Creating a registration per member, or per studio, for an interactive client multiplies everything that has to be secured and audited without adding any isolation. The token already says who the person is; the organization they act in is PhotoDrop's own data (Part 1, layer 2).
+- **One per product, and usually one per kind of client.** PhotoDrop Web (a confidential server app) and a future PhotoDrop mobile app (a public client) are different software with different trust, so they deserve different registrations, even though both are PhotoDrop's own.
+- **One per environment.** Microsoft's redirect URI guidance recommends keeping development redirect URIs such as `http://localhost` out of the production app by using separate registrations for development and production.
+
+### Why not one registration shared by every AI assistant?
+
+Suppose PhotoDrop wants to support two assistants from two different makers. It could create a single registration called "PhotoDrop AI", list both assistants' redirect URIs on it, and give every member the same client ID for whichever assistant they use. Entra would accept it: the client ID exists, and each redirect URI is on its list. It works, but Entra and the API can only tell apps apart **by client ID**, so a shared one makes two products look like one:
+
+| With one shared registration | What is lost |
+|---|---|
+| Every token carries the same `azp` | The logs cannot say which assistant Ana used, and the API cannot rate-limit or refuse one assistant without the other |
+| One enabled switch | If one assistant has a security problem, the only way to cut it off cuts off both |
+| One redirect URI list | Each assistant's redirect URIs become valid for the other's sign-ins, so a weakness in either address (a hosted callback that can be tricked into forwarding, for example) exposes both |
+| One consent | Approving "PhotoDrop AI" approves every assistant on it, including ones added later |
+| One set of settings | A public client (no secret) and a confidential one (with a secret) cannot share a registration cleanly; a secret on a shared registration is shared by everyone |
+| One name on the sign-in page | The page cannot tell Ana which assistant is asking |
+
+Separate registrations cost a few minutes each, once, and every member still pastes only one client ID: the one for the assistant they use. The rule stays **one registration per piece of software**: never one per customer, and never one for everything.
+
+Machine callers are the exception that proves the rule, and Part 13 returns to it: a nightly export script acts as itself, with no person in the token, so there the registration *is* the identity, and each customer organization gets its own.
+
+## Public and confidential clients
+
+OAuth sorts every client into one of two kinds, according to a single question: **can it keep a secret?**
+
+A **confidential client** runs somewhere its owner controls, such as PhotoDrop's own servers. It can hold a client secret or a certificate private key that no user ever sees, and it uses that credential to prove *which app it is* whenever it talks to the token endpoint.
+
+A **public client** runs somewhere its owner does not control: on the user's own laptop or phone, or inside a browser. Microsoft's description is blunt: anytime an app's source or compiled code is transmitted anywhere it can be read or disassembled, it is a public client. Anything built into it can be extracted, so it cannot have a client secret at all.
+
+| | Confidential client | Public client |
+|---|---|---|
+| Runs on | A server its owner controls | A device or browser the user controls |
+| Holds a secret or certificate | Yes | No, and must not |
+| Proves which app it is at the token endpoint | Yes, with its credential | No; anyone can send its client ID |
+| Protection for the authorization code | Its credential, plus PKCE | PKCE alone |
+| Can act as itself (client credentials) | Yes | No, only on behalf of a person |
+| PhotoDrop examples | PhotoDrop Web, Lumen export script | The AI assistant, PhotoDrop Desktop Test |
+
+The important consequence is in the fourth row. When a public client redeems a code, Entra cannot tell whether the request came from the genuine app or from something else using the same client ID, because the client ID is public. That is the gap PKCE (Proof Key for Code Exchange) closes: at the start of each sign-in the app makes up a one-time random secret, the **verifier**, and sends only a fingerprint of it; only the app that started the sign-in knows the verifier, so only it can redeem the code. Part 5 builds it by hand.
+
+### How Entra knows which kind a client is
+
+Entra does not take an app's word for its kind. It decides from the **platform** of the redirect URI used in the sign-in:
+
+| Platform in the portal | Manifest property | Kind of client | At the token endpoint |
+|---|---|---|---|
+| **Web** | `web.redirectUris` | Confidential | A client secret or certificate is required |
+| **Single-page application** | `spa.redirectUris` | Public, in a browser | No secret; the request must come from the browser (cross-origin), and refresh tokens last 24 hours |
+| **Mobile and desktop applications** | `publicClient.redirectUris` | Public, native | No secret |
+
+This decides real failures. If the PhotoDrop Desktop Test redirect URI were registered under **Web**, the code redemption in Part 5 would fail with `AADSTS7000218`, "The request body must contain the following parameter: 'client_assertion' or 'client_secret'", because a Web redirect URI marks the app as confidential and a confidential app must authenticate. The fix is not to invent a secret but to register the redirect URI under the right platform.
+
+The **Allow public client flows** switch is often mistaken for "make this a public client". It is narrower than that. Microsoft's guidance is to leave it off unless the app uses the device code flow, the resource owner password flow, Windows integrated authentication or (in external tenants) native authentication, where the app draws its own sign-in screens instead of opening a browser page: flows with no redirect URI from which Entra could infer the kind of client. In the manifest it is `isFallbackPublicClient`, and the name says what it is: a fallback for when Entra cannot work the kind out. The authorization code flow with a **Mobile and desktop** redirect URI does not need it.
+
+## Redirect URIs
+
+### Why a sign-in needs a return address
+
+A person never signs in **inside** the client app. The app opens a browser at the identity provider's sign-in page, and the person types their password there, on the identity provider's site. When they finish, the browser has to go **back** to the app, carrying the authorization code. The redirect URI is that return address:
+
+<Diagram title="The round trip">
+  <DiagramNode title="AI assistant" sub="on Ana's laptop, listening on http://127.0.0.1" items="opens the browser at Entra's authorize endpoint" />
+  <DiagramArrow down label="Ana signs in on Entra's page" />
+  <DiagramNode title="Entra" sub="the sign-in is done" items="tells the browser: go to http://127.0.0.1/?code=abc" />
+  <DiagramArrow down label="browser follows the redirect" />
+  <DiagramNode title="AI assistant" sub="receives the code" items="exchanges it for tokens" />
+</Diagram>
+
+**The client app's maker chooses it**, not the API owner and not Entra. It is a fixed address that belongs to the app: a loopback address such as `http://127.0.0.1` for an app on the person's computer, or a callback page on the maker's own website for a hosted app. The maker publishes it in their documentation; the API owner copies it into that app's registration; at each sign-in, the app sends it in the request and Entra compares it with the copy. For loopback addresses the **port** may differ on every sign-in, because the app takes whatever port is free, which is why Entra ignores the port on localhost (below).
+
+Without a return address, the code would have nowhere to go. Without a **checked** return address, the next paragraph's attack works.
+
+### Registered in advance
+
+A redirect URI (Entra also calls it a reply URL) is where the identity provider sends the browser at the end of a sign-in, with the authorization code attached. The [OAuth part of the MCP series](/notes/mcp/oauth-from-the-beginning) explained why it must be registered in advance: if a sign-in request could name any address, an attacker could start a sign-in that looks like PhotoDrop Web and have the code delivered to their own site. Registered redirect URIs make the identity provider's answer go only where the app's owner said it may go.
+
+### Exact match, and the details that break it
+
+Entra compares the `redirect_uri` in each request against the registration and refuses anything that does not match, with `AADSTS50011` ("The reply URL specified in the request does not match the reply URLs configured for the application"). The rules, from Microsoft's redirect URI reference:
+
+| Rule | What it means in practice |
+|---|---|
+| `https` only, except for localhost | `http://app.photodrop.example/signin-oidc` is invalid; `http://localhost` is valid |
+| Case-sensitive | A registered `/signin-oidc` does not match a request for `/SignIn-OIDC` |
+| No path means a trailing slash is added | `http://localhost` is returned as `http://localhost/` in query and fragment responses |
+| No special characters | `! $ ' ( ) , ;` are not supported, nor internationalized domain names |
+| Wildcards | Strongly discouraged; not supported at all when personal Microsoft accounts can sign in |
+| Query parameters | Allowed only when the app signs in work or school accounts only |
+| Limits | Up to 256 redirect URIs (100 when personal accounts can sign in), each at most 256 characters |
+| Where they live | Always on the app registration, never on the service principal |
+
+Exact matching is also what the current OAuth security guidance asks of every authorization server. [RFC 9700](https://www.rfc-editor.org/rfc/rfc9700), the OAuth 2.0 Security Best Current Practice, requires exact string matching of redirect URIs except for the port of a localhost address, which is the same exception Entra makes.
+
+### Localhost: two special rules
+
+Native apps (a desktop app, a command-line tool, an AI assistant running on a laptop) usually receive the code by starting a tiny web server on the user's own machine and registering a **loopback** redirect URI. [RFC 8252](https://www.rfc-editor.org/rfc/rfc8252), OAuth for Native Apps, describes the pattern, and Entra follows it with two exceptions for localhost addresses:
+
+1. **`http` is allowed**, because the redirect never leaves the device.
+2. **The port is ignored when matching.** Native apps typically grab whatever port the operating system has free, so `http://localhost/MyApp`, `http://localhost:1234/MyApp` and `http://localhost:8080/MyApp` all count as the same registered redirect URI. This applies only to localhost; everywhere else the port must match.
+
+Three practical consequences:
+
+- **Do not register several localhost redirect URIs that differ only by port.** Entra treats them as the same address and picks one arbitrarily, including whether it is a Web, SPA or Mobile and desktop redirect URI. To test different flows locally, vary the **path** instead: `http://localhost/web` does not match `http://localhost/native`.
+- **`127.0.0.1` is the more robust choice for real apps**, because it avoids firewall or network-interface surprises with the name `localhost`. The portal's redirect URI box will not accept an `http` address with `127.0.0.1`, however; it has to be added by editing the manifest. Part 5 uses plain `http://localhost` for exactly that reason.
+- **IPv6 loopback (`[::1]`) is not supported** at the time of writing.
+
+### PhotoDrop's redirect URIs
+
+| Client | Platform | Redirect URI | Why |
+|---|---|---|---|
+| PhotoDrop Web | Web | `https://app.photodrop.example/signin-oidc` | The server-side app receives the code on its own HTTPS endpoint |
+| PhotoDrop Web (development) | Web | `https://localhost:5001/signin-oidc`, in a separate development registration | Keeps a localhost address out of the production registration |
+| AI assistant | Mobile and desktop | `http://localhost` (any port), plus whatever HTTPS address the maker uses for a hosted version | It catches the code on the member's machine |
+| PhotoDrop Desktop Test | Mobile and desktop | `http://localhost` | Part 5 reads the code straight from the browser's address bar |
+
+## Connecting a client to your API
+
+A client registration and an API registration exist side by side in the tenant, but nothing connects them yet. There are two places to make the connection, one on each side, and they do different jobs.
+
+### On the client: API permissions
+
+On the client's registration, **API permissions** lists what the app intends to ask for. For PhotoDrop's own API, the path is **API permissions**, **Add a permission**, **My APIs**, then **PhotoDrop API**, **Delegated permissions**, and tick `Photos.Read` and `Photos.Write`. (If **PhotoDrop API** does not appear under **My APIs**, Microsoft notes that both registrations need an owner; the **APIs my organization uses** tab can also find it by name or client ID.) For the Lumen export script the same path leads to **Application permissions** and the `Photos.Export` app role instead.
+
+In the manifest, the result is a `requiredResourceAccess` entry that names the resource by its client ID and each permission by its ID:
+
+```json
+"requiredResourceAccess": [
+  {
+    "resourceAppId": "11112222-bbbb-3333-cccc-4444dddd5555",
+    "resourceAccess": [
+      { "id": "b1b1b1b1-1111-4111-8111-000000000001", "type": "Scope" },
+      { "id": "b1b1b1b1-1111-4111-8111-000000000002", "type": "Scope" }
+    ]
+  }
+]
+```
+
+Here `11112222-bbbb-3333-cccc-4444dddd5555` stands for PhotoDrop API's client ID, and the two `id` values are the scope IDs from the manifest Part 3 showed for `Photos.Read` and `Photos.Write` (Entra generates them, so yours differ). `"type": "Scope"` marks a delegated permission; an app role would be `"type": "Role"`.
+
+As the Azure Identity series stressed, this list is a **request**, not a grant. It does two concrete things: it is the list an administrator approves when they click **Grant admin consent for** the tenant, and it is the list shown on the consent screen when a client asks for the `.default` scope. In a workforce tenant a client can also ask, at sign-in, for scopes that are not on the list; Microsoft calls this dynamic consent, and the person is asked at that moment, if they are allowed to consent.
+
+### Consent: who says yes
+
+The connection becomes real when consent is granted, and there are three ways that happens for a delegated scope:
+
+| Who consents | When | Effect |
+|---|---|---|
+| **The person**, at the consent screen | The first time they sign in to that client and it asks for a scope they have not yet granted | A grant for that person only |
+| **An administrator**, with **Grant admin consent** | Ahead of time, from the client's API permissions page (or an admin consent URL) | A grant for every user in the tenant; nobody sees a consent screen for those scopes |
+| **The API's owner**, by pre-authorizing the client | Ahead of time, on the API's registration | No consent screen for those scopes, for anyone who signs in to that client |
+
+Whether a person may consent at all is a tenant setting. Part 3 covered the scope's own **Who can consent** setting (admins only, or admins and users); on top of that, the tenant's user consent settings can restrict or forbid user consent altogether. In an **external tenant** the rules are stricter still: Microsoft's comparison of workforce and external tenants says an app registration there may request only Microsoft Graph's `openid`, `offline_access` and `User.Read` alongside the delegated permissions of the tenant's own APIs, and that only an administrator can consent on behalf of the organization. That is why Microsoft notes that customer-facing apps in External ID usually rely on pre-authorization: their users are outside the organization and are not in a position to approve permissions. Part 7 meets this directly.
+
+### On the API: authorized client applications
+
+The third row is configured on the **API's** registration, not the client's. Under **Expose an API**, **Authorized client applications**, **Add a client application**, PhotoDrop enters PhotoDrop Web's client ID and ticks the scopes it pre-authorizes. From then on, members signing in to PhotoDrop Web are not asked to consent to those scopes. In the manifest this is `api.preAuthorizedApplications`, which Part 2 left empty; with PhotoDrop Web (WEB_CLIENT_ID) added it reads:
+
+```json
+"api": {
+  "preAuthorizedApplications": [
+    {
+      "appId": "22223333-cccc-4444-dddd-5555eeee6666",
+      "delegatedPermissionIds": [ "b1b1b1b1-1111-4111-8111-000000000001", "b1b1b1b1-1111-4111-8111-000000000002" ]
+    }
+  ]
+}
+```
+
+Microsoft's guidance is to pre-authorize **only clients you trust**, because users never get the chance to decline. Pre-authorization covers only the listed scopes; anything else the client asks for still needs consent.
+
+The difference between the two sides is about **who decides**:
+
+| | API permissions on the client | Authorized client applications on the API |
+|---|---|---|
+| Configured by | The client's owner | The API's owner |
+| Says | "This app intends to ask for these scopes" | "The API trusts this app with these scopes; skip consent" |
+| Grants anything by itself | No | Yes, for the listed scopes |
+| Fits | Every client, including third-party ones | Clients the API's owner builds or fully trusts |
+
+For PhotoDrop Web, both are set: its own registration lists the scopes, and the API pre-authorizes it. For the AI assistant, only the first. In a workforce tenant, members then see a consent screen naming the assistant and the scopes, a person deciding what an app may do for them. In an external tenant, where customers cannot consent for themselves, that decision falls to an administrator instead (Part 7).
+
+## First-party and third-party clients
+
+**First-party** and **third-party** describe who built the client relative to the API:
+
+- A **first-party client** is built by the same organization that owns the API. PhotoDrop Web is first-party for PhotoDrop's API.
+- A **third-party client** is built by someone else. The AI assistant is third-party, and so is Lumen's export script.
+
+The protocol treats them identically: both use the same flows, and both receive tokens limited by the person's access and the granted scopes. The differences are about trust and are expressed in configuration:
+
+| Question | First-party (PhotoDrop Web) | Third-party (AI assistant) |
+|---|---|---|
+| Pre-authorize it on the API? | Reasonable | No: members should see and approve what it asks for |
+| Show a consent screen? | Usually not | Yes, naming the app and the scopes |
+| Trust its code's decisions? | As much as PhotoDrop trusts its own code | No; the API enforces everything (Part 1) |
+| Who can change its registration? | PhotoDrop | Depends where it is registered (next section) |
+| What happens when something goes wrong? | PhotoDrop fixes it | PhotoDrop can revoke consent or disable the client's service principal |
+
+One vocabulary trap: in Microsoft's own documentation, **first-party** usually means *Microsoft's* applications (and error messages such as `AADSTS65002` talk about "first party" apps in that sense). In this topic, first-party always means "built by PhotoDrop".
+
+For third-party apps that are registered as multitenant in their maker's own workforce tenant, Entra adds a signal of its own: **publisher verification**, a blue *verified* badge on the consent screen showing that Microsoft has verified the organization that publishes the app. Tenants can let users consent only to apps from verified publishers. The badge says who published the app; it says nothing about whether the app is any good.
+
+## How an identity provider learns about an app it has never seen
+
+Every OAuth request names its client with a `client_id`, and the identity provider must already know three things about that client before it will issue anything: that it exists, which redirect URIs it may use, and whether it is public or confidential. The [MCP series](/notes/mcp/oauth-from-the-beginning) listed three ways for an identity provider to learn this. With PhotoDrop's AI assistant as the example, here they are in depth.
+
+<Diagram title="Three ways a client becomes known">
+  <DiagramRow>
+    <DiagramNode title="Pre-registration" sub="a person registers it in advance" items="client ID issued by the identity provider, settings kept by the identity provider" />
+    <DiagramNode title="Dynamic Client Registration" sub="the app registers itself" items="RFC 7591, POST to a registration endpoint, client ID issued on the spot" />
+    <DiagramNode title="Client ID Metadata Document" sub="the app describes itself" items="client ID is an HTTPS URL, identity provider fetches the JSON" />
+  </DiagramRow>
+</Diagram>
+
+### Pre-registration
+
+Someone registers the app by hand, or with a script, before it is used, and receives a client ID to configure in the app. Everything so far in this topic has been pre-registration.
+
+For a third-party client there is a question of *whose* registration it is. In a workforce setting there are two options. The maker registers the assistant once, as a **multitenant** app in its own tenant; when a PhotoDrop member first consents, Entra creates a service principal for it in PhotoDrop's tenant (the blueprint-and-instance split of Azure Identity Part 3). Or PhotoDrop registers the assistant **in PhotoDrop's own tenant**, with the redirect URIs the maker supplies, and hands the maker the client ID.
+
+In an **external tenant**, which is where PhotoDrop's members will finally live (Part 7), Microsoft's comparison of tenant types lists only one supported account type for app registrations: accounts in this organizational directory only. The documented path is therefore the second one: PhotoDrop registers each client it accepts in its own external tenant. At the time of writing, Microsoft Learn does not describe a way to bring a multitenant app registered elsewhere into an external tenant.
+
+Pre-registration is simple, auditable and strict. Its weakness is scale: it needs a person, on the API owner's side, for every new client.
+
+### Dynamic Client Registration (RFC 7591)
+
+[RFC 7591](https://www.rfc-editor.org/rfc/rfc7591) lets a client register itself. The identity provider publishes a **registration endpoint** (advertised as `registration_endpoint` in its metadata), and the client posts a description of itself:
+
+```http
+POST /register HTTP/1.1
+Host: auth.example.com
+Content-Type: application/json
+
+{
+  "client_name": "Example AI Assistant",
+  "redirect_uris": ["http://127.0.0.1/callback"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none"
+}
+```
+
+The identity provider stores the registration and answers with a client ID, which the app then uses for a normal authorization code flow:
+
+```http
+HTTP/1.1 201 Created
+Content-Type: application/json
+
+{
+  "client_id": "s6BhdRkqt3",
+  "client_id_issued_at": 1796083200,
+  "client_name": "Example AI Assistant",
+  "redirect_uris": ["http://127.0.0.1/callback"],
+  "token_endpoint_auth_method": "none"
+}
+```
+
+`token_endpoint_auth_method` of `none` declares a public client; a confidential client would ask for a method such as `client_secret_basic` and receive a `client_secret` in the response.
+
+Dynamic registration solves the scale problem, and brings new ones:
+
+- **Anyone can create a client.** An open registration endpoint lets an attacker register an app called "PhotoDrop Backup" with any logo, then send members a sign-in link. The consent screen is genuine, the app is not. RFC 7591 allows the endpoint to require an **initial access token** or a signed **software statement** to limit who may register, which brings back some of the manual step it was meant to remove.
+- **The registrations pile up.** Every app that connected once leaves a registration behind, with no owner to clean it up.
+- **Nothing ties the registration to the maker.** The identity provider learns what the client *claims*, not who is behind it.
+
+**Entra does not support it.** Microsoft's own documentation states that Microsoft Entra ID doesn't publish an RFC 7591 registration endpoint, and recommends registering the client statically instead. The live Entra discovery document confirms it: it has no `registration_endpoint` field.
+
+### Client ID Metadata Documents
+
+The newest approach, defined in an IETF draft, [OAuth Client ID Metadata Document](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/), turns the problem around. The client does not register anywhere. Its **client ID is an HTTPS URL** on the maker's own domain, and that URL serves a JSON description of the client:
+
+```json
+{
+  "client_id": "https://assistant.example/oauth/client.json",
+  "client_name": "Example AI Assistant",
+  "redirect_uris": ["http://127.0.0.1/callback", "https://assistant.example/oauth/callback"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none"
+}
+```
+
+When an identity provider sees an unfamiliar URL as a `client_id`, it downloads the document, checks that its `client_id` field is exactly the URL it fetched, and from then on enforces the redirect URIs listed in it. Nothing accumulates on the identity provider, and the domain in the URL is real evidence of who controls the client: only the maker can publish a file at the maker's address. What it does **not** prove is that the maker is trustworthy, so consent and tenant policy still decide what the client may receive.
+
+**Entra supports it, in public preview.** Microsoft Learn documents Client ID Metadata Document (CIMD) support as a public preview, aimed at AI agents that connect to MCP servers. The details matter, because they are narrower than the specification:
+
+| Aspect | What Microsoft Learn says (checked 2026-11-30) |
+|---|---|
+| Status | Public preview, not recommended for production |
+| Where | A separate, versioned authorization server, `https://login.microsoftonline.com/TENANT_ID/oauth21/2026-08`, whose discovery document advertises `client_id_metadata_document_supported: true`. Microsoft's guidance is that the ordinary `/v2.0` authority does not select the CIMD endpoints |
+| How the client appears in the tenant | As an **agent identity**, with an app ID derived from the document URL. The URL is immutable; moving the document creates a different identity, and earlier consent does not carry over |
+| Kinds of client | Public clients only during the preview: `token_endpoint_auth_method` must be `none`; secrets and private-key assertions are not processed |
+| Flows | Authorization code with PKCE, refresh tokens and device code. Not client credentials, and the client cannot be a token audience |
+| Consent | Treated as unverified. Under the default consent policy, users can grant a CIMD client only a very limited set of scopes, such as `openid` and Graph's `User.Read`; administrators can add a CIMD client in advance and grant it more |
+| Microsoft's advice | Prefer pre-registration whenever possible; use CIMD only when the client must connect to many independently operated authorization servers that cannot reasonably pre-register it |
+| External tenants | Not addressed at the time of writing; the documentation requires "a Microsoft Entra tenant in which CIMD support is available" without saying which kinds qualify |
+
+### Which to use for PhotoDrop
+
+| Model | In Entra today | Fits PhotoDrop when |
+|---|---|---|
+| Pre-registration | Generally available, workforce and external tenants | Always: PhotoDrop Web, the export scripts, and any third-party client PhotoDrop has agreed to support |
+| Dynamic Client Registration | Not supported (no registration endpoint) | Never, on Entra |
+| Client ID Metadata Documents | Public preview, on the versioned endpoint; external tenants not documented | Perhaps later, for AI assistants PhotoDrop has never heard of, once it is generally available where PhotoDrop's members live |
+
+For now, PhotoDrop pre-registers. The AI assistant's maker asks PhotoDrop for access, PhotoDrop registers the assistant as a public client in its own tenant with the maker's redirect URIs, lists `Photos.Read` (and perhaps `Photos.Write`) under its API permissions, and does **not** pre-authorize it, so that granting the assistant access stays a separate, visible decision. In a workforce tenant each member would make it on a consent screen; in PhotoDrop's external tenant, where customers cannot consent for themselves, PhotoDrop's administrator makes it once, with admin consent on the assistant's registration (Part 7). Part 14 comes back to registration models as one of the questions to ask when choosing an identity provider.
+
+## Hands-on: register PhotoDrop Desktop Test
+
+Part 5 signs a person in by hand, from PowerShell, against the workforce developer tenant used since Part 2. It needs a public client that can receive a code on `http://localhost`. These steps register it.
+
+1. In the [Microsoft Entra admin center](https://entra.microsoft.com), browse to **Entra ID**, **App registrations**, **New registration**.
+2. **Name**: `PhotoDrop Desktop Test`. **Supported account types**: *Accounts in this organizational directory only*.
+3. **Redirect URI**: choose the platform **Public client/native (mobile & desktop)** and enter `http://localhost`. Select **Register**.
+4. On **Overview**, copy the **Application (client) ID**. Part 5 calls it DESKTOP_CLIENT_ID (the examples use `dddd1111-2222-4333-8444-555566667777`). Copy the **Directory (tenant) ID** too: TENANT_ID, `aaaabbbb-0000-cccc-1111-dddd2222eeee` in the examples.
+5. Open **Authentication**. Under **Mobile and desktop applications**, confirm that `http://localhost` is listed. Leave **Allow public client flows** set to **No**: the authorization code flow does not need it.
+6. Do **not** add anything under **Certificates and secrets**. A public client has no credential.
+7. Open **API permissions**, **Add a permission**, **My APIs**, select **PhotoDrop API**, **Delegated permissions**, tick `Photos.Read` and `Photos.Write`, then **Add permissions**. `User.Read` for Microsoft Graph is already there, added automatically; leave it.
+8. Choose how consent will happen in Part 5:
+   - Select **Grant admin consent for** your tenant and confirm. Nobody will see a consent screen, and Part 5 goes straight through.
+   - Or skip it, and see the consent screen in Part 5 instead. Whether a non-administrator may accept it depends on the scope's **Who can consent** setting from Part 3 and on the tenant's user consent settings.
+
+Open **Manifest** to see what those clicks produced. The parts that matter look like this (other properties trimmed):
+
+```json
+{
+  "appId": "dddd1111-2222-4333-8444-555566667777",
+  "displayName": "PhotoDrop Desktop Test",
+  "signInAudience": "AzureADMyOrg",
+  "isFallbackPublicClient": false,
+  "publicClient": {
+    "redirectUris": [ "http://localhost" ]
+  },
+  "web": {
+    "redirectUris": []
+  },
+  "spa": {
+    "redirectUris": []
+  },
+  "requiredResourceAccess": [
+    {
+      "resourceAppId": "11112222-bbbb-3333-cccc-4444dddd5555",
+      "resourceAccess": [
+        { "id": "b1b1b1b1-1111-4111-8111-000000000001", "type": "Scope" },
+        { "id": "b1b1b1b1-1111-4111-8111-000000000002", "type": "Scope" }
+      ]
+    },
+    {
+      "resourceAppId": "00000003-0000-0000-c000-000000000000",
+      "resourceAccess": [
+        { "id": "e1fe6dd8-ba31-4d61-89e7-88639da4683d", "type": "Scope" }
+      ]
+    }
+  ]
+}
+```
+
+The second `requiredResourceAccess` entry is Microsoft Graph (`00000003-0000-0000-c000-000000000000`) and its `User.Read` permission. The empty `web` and `spa` lists, with the redirect URI under `publicClient`, are what make Entra treat this registration as a public client.
+
+### For comparison: PhotoDrop Web
+
+PhotoDrop Web is not needed until much later, but its registration differs in exactly the ways this part described, so it is worth seeing side by side. It would have a **Web** redirect URI of `https://app.photodrop.example/signin-oidc`, a credential under **Certificates and secrets** (a certificate rather than a secret, for the reasons in Azure Identity Part 4), the same two delegated permissions, and an entry on the PhotoDrop API's **Authorized client applications** list so that members never see a consent screen for PhotoDrop's own app.
+
+| | PhotoDrop Desktop Test | PhotoDrop Web |
+|---|---|---|
+| Platform | Mobile and desktop | Web |
+| Redirect URI | `http://localhost` | `https://app.photodrop.example/signin-oidc` |
+| Credential | None | Certificate (or secret) |
+| PKCE | Essential | Recommended as well |
+| Consent | Admin consent or the consent screen | Pre-authorized by the API |
+| Refresh tokens stored | On the person's machine | On PhotoDrop's servers |
+
+## Common questions
+
+**Is a client ID a secret?**
+No. It is an identifier, sent in browser addresses on every sign-in and visible to anyone who looks. What proves a confidential client's identity is its credential; what protects a public client's sign-in is PKCE. Treating a client ID as a secret gives false comfort, and treating a client secret like a client ID (putting it in a desktop app) gives it away.
+
+**How exactly does a registered redirect URI stop an attacker? The password never leaks.**
+That is the point: the attack does not need the password. At the end of a sign-in, Entra sends an authorization code to the browser, and whoever holds that code can exchange it for a token. Where the code goes is written in the sign-in link itself, and anyone can write a link. Here is the attack, step by step, against an identity provider that trusted the link:
+
+1. An attacker emails Ana: "Your PhotoDrop assistant access is expiring. Sign in to keep it." The link points at PhotoDrop's real sign-in page, with the assistant's client ID and `redirect_uri=https://attacker.example/grab`.
+2. Ana clicks. The page really is `photodropcustomers.ciamlogin.com`, with PhotoDrop's branding. Nothing looks wrong, because nothing on the page is fake.
+3. Ana types her correct password.
+4. The identity provider reads the link and sends the code to `attacker.example`.
+5. The attacker redeems the code and reads Ana's photos.
+
+Ana did everything right, and her password stayed secret. Only the **result** went to the wrong address. With registration, step 4 changes: Entra looks up the client ID, compares `attacker.example/grab` with the redirect URIs saved on that registration, finds no match and stops with `AADSTS50011` before the sign-in page is even shown. The link can say anything; Entra only believes its own saved list. A dry cleaner works the same way: a suit is delivered to the address the customer gave when they signed up, not to whatever address is written on a note someone hands in.
+
+**If anyone could register a client through Dynamic Client Registration, what would registration still protect?**
+The binding between a client ID and its redirect URIs. An attacker who registers their own client gets their own client ID with their own redirect URI, but cannot add `attacker.example` to the **assistant's** registration. So the attacker can become *a* client, never *another* client. Their link would have to use their own client, and then the consent screen names their app instead of the assistant, and every token they receive carries their client ID in `azp`, where an API can see it and refuse it. What remains is ordinary phishing (persuading Ana to approve an app she should not), which is why consent screens, clear app names and Client ID Metadata Documents (where the client ID is a URL on the maker's own domain) matter.
+
+**What happens if a member pastes one assistant's client ID into a different assistant?**
+Usually it fails, and where it fails shows what does the protecting. The second assistant sends its **own** redirect URI together with the first assistant's client ID. Entra looks up the first assistant's registration, does not find that redirect URI on its list, and stops with `AADSTS50011` before any sign-in page appears. The exception is two apps that both run on the person's computer and both use loopback redirects: Entra ignores the port on localhost, so `http://localhost` registered for one also accepts the other, and the sign-in succeeds, with a token whose `azp` names the wrong app. That is why `azp` means "which registration was used", not proof of which product called. For hosted apps the redirect URI is a strong binding; for loopback apps it only means "some program on this person's own machine", which OAuth accepts because the person still has to sign in themselves.
+
+**Does PhotoDrop's frontend have to build the sign-in page the assistant opens?**
+No. The page is the identity provider's **authorize endpoint**, hosted and run by Entra: the email box, the password box and "Forgot password?" are all Entra's. Nobody types its address either. An MCP client finds it by itself: a `401` from the API points to the protected resource metadata, which names Entra as the authorization server, whose discovery document lists `authorization_endpoint`. The client builds the link from that and opens the browser. What PhotoDrop controls is configuration, not code: the logo, colors and text in the external tenant's branding, and optionally a custom domain so the address shows PhotoDrop's name instead of `ciamlogin.com` (Part 7). When PhotoDrop's existing passwords must work on that page, PhotoDrop writes one endpoint that Entra calls to check them (Part 10), still with no page of its own.
+
+**Why can't the AI assistant just ship a client secret inside its app?**
+Because anything inside an app that runs on the member's computer can be extracted by whoever installs it. A secret that everyone can read proves nothing, and Entra will not accept one from a public client registration anyway. PKCE gives each sign-in a fresh, one-time secret instead.
+
+**Does each studio or each member need its own registration of the AI assistant?**
+No. One registration describes the assistant. Each member who connects it grants their own consent, and each token names that member. Which studio a request acts in is PhotoDrop's own data, checked by the API (Parts 8 and 11). Only machine callers, which have no person in the token, get one registration per customer organization (Part 13).
+
+**`Photos.Read` is listed under API permissions. Why does sign-in still show a consent screen, or an error?**
+Because API permissions only *request*. Someone still has to consent: the person at sign-in, an administrator with **Grant admin consent**, or the API's owner by pre-authorizing the client. If the person is not allowed to consent (the scope is admin-only, or the tenant restricts user consent), they see a message that administrator approval is needed instead.
+
+**Should PhotoDrop pre-authorize the AI assistant to make sign-in smoother?**
+No. Pre-authorization means the API's owner consents on every member's behalf, so members never see what the assistant asks for. That is appropriate for PhotoDrop Web, which PhotoDrop builds and controls. For an app PhotoDrop did not build, the consent screen is the member's only moment of choice, and it should stay. In an external tenant, where members cannot consent at all, the same choice belongs to an administrator granting admin consent to that one client, which can be reviewed and revoked on its own (Part 7).
+
+**Why is `http://localhost` allowed when every other redirect URI must be HTTPS?**
+Because a loopback redirect never leaves the machine: the browser hands the code to a program on the same computer. RFC 8252 permits it for native apps, and Entra also ignores the port on localhost addresses so that a native app can listen on whatever port happens to be free.
+
+**The redirect URI is registered. Why does sign-in still fail with AADSTS50011?**
+Because the match is exact. The usual culprits are a difference in case in the path, a trailing slash, `http` against `https`, a different host (`127.0.0.1` against `localhost`), or the redirect URI being registered on a different app registration from the client ID in the request. Compare the `redirect_uri` in the request's address with the registration character by character.
+
+**If Entra does not support Dynamic Client Registration, how do AI assistants connect to APIs protected by Entra?**
+Today, mostly by pre-registration: the API's owner, or the assistant's maker in its own workforce tenant, registers the client and the client ID is configured in the assistant. Entra's Client ID Metadata Document support is the newer route, but it is in public preview, lives on a separate versioned endpoint and accepts only public clients with a limited consent posture.
+
+**What is the difference between "Allow public client flows" and a public client?**
+A client is public when its redirect URIs are registered under **Mobile and desktop** or **Single-page application**. The **Allow public client flows** switch only matters for flows that have no redirect URI (device code, resource owner password, integrated Windows authentication), where Entra cannot infer the kind of client and falls back on that switch.
+
+## What comes next
+
+PhotoDrop Desktop Test is registered, connected to the PhotoDrop API's scopes and consented. **Part 5** uses it to sign a person in with nothing but PowerShell and a browser: a PKCE verifier and challenge, an authorize URL built by hand, a code copied out of a page that fails to load, a token request, both tokens decoded claim by claim, and a refresh. Along the way it answers a question this part raised but did not settle: when a client asks for a token, how does Entra decide which API that token is for?
+
+## Sources
+
+- [Public and confidential client apps](https://learn.microsoft.com/en-us/entra/identity-platform/msal-client-applications): the two kinds of client, and when to enable public client flows
+- [Redirect URI (reply URL) best practices and limitations](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url): exact matching, schemes, localhost exceptions, 127.0.0.1, limits and separate development registrations
+- [How to add a redirect URI to your application](https://learn.microsoft.com/en-us/entra/identity-platform/how-to-add-redirect-uri): platforms and redirect URI types
+- [Register an application](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app): the registration steps used in the hands-on section
+- [Microsoft identity platform and the OAuth 2.0 authorization code flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow): public clients must not use secrets, and the client secret is required for web apps
+- [Web API app registration and API permissions](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-configure-app-access-web-apis): adding My APIs permissions to a client and granting admin consent
+- [How to configure an application to expose a web API](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-configure-app-expose-web-apis): authorized client applications (pre-authorization)
+- [Scopes and permissions in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/scopes-oidc): preauthorization, and why External ID apps usually need it
+- [preAuthorizedApplication resource type](https://learn.microsoft.com/en-us/graph/api/resources/preauthorizedapplication): the `appId` and `delegatedPermissionIds` properties
+- [Understand the app manifest (Microsoft Graph format)](https://learn.microsoft.com/en-us/entra/identity-platform/reference-microsoft-graph-app-manifest): `publicClient`, `web`, `spa`, `isFallbackPublicClient`, `requiredResourceAccess` and `api`
+- [Microsoft Entra authentication and authorization error codes](https://learn.microsoft.com/en-us/entra/identity-platform/reference-error-codes): AADSTS50011, AADSTS7000218 and AADSTS65002
+- [Publisher verification overview](https://learn.microsoft.com/en-us/entra/identity-platform/publisher-verification-overview): the verified badge and its effect on consent
+- [Configure how users consent to applications](https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/configure-user-consent): tenant user consent settings
+- [Supported features in workforce and external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-supported-features-customers): single-tenant registrations and consent limits in external tenants
+- [Configure dynamic client registration](https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/plugin-authentication-dynamic-client-registration): Microsoft's statement that Entra ID does not publish an RFC 7591 registration endpoint
+- [Client ID Metadata Documents in Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/agent-id/client-id-metadata-documents): preview status, agent identities, capabilities, limitations and consent
+- [Configure a client to use a Client ID Metadata Document](https://learn.microsoft.com/en-us/entra/agent-id/configure-client-id-metadata-document): the versioned `oauth21/2026-08` endpoint and the document requirements
+- [RFC 6749, The OAuth 2.0 Authorization Framework, section 2.1: Client types](https://www.rfc-editor.org/rfc/rfc6749#section-2.1)
+- [RFC 8252: OAuth 2.0 for Native Apps](https://www.rfc-editor.org/rfc/rfc8252): loopback redirect URIs
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://www.rfc-editor.org/rfc/rfc9700): exact redirect URI matching
+- [RFC 7591: OAuth 2.0 Dynamic Client Registration Protocol](https://www.rfc-editor.org/rfc/rfc7591)
+- [OAuth Client ID Metadata Document (IETF draft)](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/)

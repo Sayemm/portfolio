@@ -1,0 +1,491 @@
+---
+title: "Machine callers: a studio's script, with no person present"
+date: 2026-11-30
+status: written
+minutes: 30
+order: 13
+lead: "Lumen Studio wants a script that runs every night and exports the day's photos, with nobody signed in. This part points the client credentials flow at PhotoDrop's own API: why an app-only token has a roles claim but no scp and no person, the Photos.Export app role and its admin grant, one client registration per customer organization, a MachineClients table that maps each client to its organization, the extra branch in Part 11's access component that checks it, certificates over secrets and how to rotate either, per-client rate limits, why a machine must never act as a person, a comparison with API keys, and a small MSAL console client that compiles."
+---
+
+[Part 12](/notes/customer-identity/customers-own-sign-in) ended with a request from a studio's IT team: a script that runs every night, with nobody at the keyboard, and copies the day's photos into the studio's own storage. Lumen Studio wants the same thing. Its script is the third caller from [Part 1](/notes/customer-identity/two-kinds-of-sign-in), and the only one with **no person** in it.
+
+That shape is not new. The [Azure Identity series](/notes/azure-identity/oauth-2.0-and-tokens) was built on it: the mail reader proved its own identity with its own credential, used the **client credentials** flow, and received a token whose permissions sat in a `roles` claim. What is new is the API at the other end. The mail reader called Microsoft Graph, where Microsoft defined the permissions and decided what they meant. Lumen's script calls **PhotoDrop's** API, so PhotoDrop defines the permission (Part 3 already did: the `Photos.Export` app role), PhotoDrop decides which organization the script belongs to, and PhotoDrop's API enforces both.
+
+This part builds that end to end, reusing as much as possible: the registration from [Part 4](/notes/customer-identity/the-apps-that-call-your-api), the export policy from [Part 6](/notes/customer-identity/checking-the-token-in-your-api), and the access component from [Part 11](/notes/customer-identity/deciding-access-inside-your-api).
+
+<Callout label="A licensing requirement first">Microsoft Learn's overview of external tenants states that machine-to-machine authentication (the client credentials flow) in External ID requires the **M2M Premium add-on**, and the client credentials protocol page carries the same note. The External ID pricing page lists the same add-on as **M2M Authentication**, billed per client credentials token request; that is the name Part 7's pricing table used. That is a cost decision for PhotoDrop before it is a technical one. This part does not quote prices; the External ID pricing page is listed under Sources. The comparison with API keys near the end is partly about this.</Callout>
+
+## A caller with no person
+
+Every flow since Part 5 started with a person signing in. The client credentials flow has none of that:
+
+| | A person through an app (Parts 5 to 12) | A machine caller (this part) |
+|---|---|---|
+| Who proves their identity | The person, on the identity provider's page | The **app**, with its own credential |
+| Consent | The person (or an admin) approves scopes | An **admin** grants app roles in advance |
+| Request to Entra | Authorization code, then `/token` | One `POST` to `/token`, nothing else |
+| Refresh token | Yes | **No**: the app can simply ask again with its credential |
+| Permissions in the token | `scp` (delegated scopes) | `roles` (app roles) |
+| Who the token is about | The person (`oid` = the user object) | The app's **service principal** (`oid` = the service principal) |
+
+The token request is a single HTTP call. With a certificate, which is what PhotoDrop will recommend, it looks like this:
+
+```http
+POST /bbbbcccc-1111-dddd-2222-eeee3333ffff/oauth2/v2.0/token HTTP/1.1
+Host: photodropcustomers.ciamlogin.com
+Content-Type: application/x-www-form-urlencoded
+
+client_id=44445555-eeee-6666-ffff-7777aaaa8888
+&scope=api%3A%2F%2F77778888-cccc-9999-dddd-0000eeee1111%2F.default
+&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer
+&client_assertion=eyJhbGciOiJSUzI1NiIs...(a JWT signed with the script's private key)
+&grant_type=client_credentials
+```
+
+The exact token endpoint comes from the external tenant's discovery document (Part 7), as `token_endpoint`. Three parameters deserve a note:
+
+- **`scope=api://77778888-cccc-9999-dddd-0000eeee1111/.default`.** For client credentials, Microsoft's protocol page says the scope must be the resource's Application ID URI followed by `/.default`, and that all scopes in the request must be for a single resource. Individual app roles cannot be requested; `.default` means "every app role an admin has granted this client for this API" (Part 3). The GUID is PhotoDrop API's client ID in the external tenant, from Part 7.
+- **`client_assertion_type` and `client_assertion`** replace a client secret. The assertion is a short JWT that the script creates and signs with its **private key**; Entra checks the signature with the **public** certificate uploaded to the registration. The format is standardized in RFC 7523.
+- **No `redirect_uri`, no code, no user.** Nothing about this request involves a browser.
+
+### Inside the token
+
+A token for the Lumen export script, with the values used in this series (the service principal's object ID is made up for the example):
+
+```json
+{
+  "aud": "77778888-cccc-9999-dddd-0000eeee1111",
+  "iss": "https://bbbbcccc-1111-dddd-2222-eeee3333ffff.ciamlogin.com/bbbbcccc-1111-dddd-2222-eeee3333ffff/v2.0",
+  "azp": "44445555-eeee-6666-ffff-7777aaaa8888",
+  "azpacr": "2",
+  "idtyp": "app",
+  "oid": "99998888-eeee-7777-ffff-6666aaaa5555",
+  "sub": "99998888-eeee-7777-ffff-6666aaaa5555",
+  "roles": [ "Photos.Export" ],
+  "tid": "bbbbcccc-1111-dddd-2222-eeee3333ffff",
+  "ver": "2.0"
+}
+```
+
+Reading it claim by claim:
+
+- **`aud`, `iss`, `tid`** are exactly what Part 6's JWT bearer handler already checks. A machine token passes or fails check 1 like any other.
+- **`azp`** is the client's application ID: which **registration** is calling. The access token claims reference describes it as the application ID of the client, which "can act as itself or on behalf of a user", and notes that it may be used in authorization decisions.
+- **`azpacr`** says how the client proved its identity: `0` for a public client, `1` for a client secret, `2` for a certificate. An API can use it to insist on certificates.
+- **`idtyp: "app"`** appears only if PhotoDrop API's registration asks for it as an optional claim for access tokens (Part 6). The optional claims reference calls it the most accurate way for an API to tell an app-only token from a token with a person in it.
+- **`oid` and `sub`** both identify the script's **service principal** (Azure Identity Part 3's "the identity in the tenant"), not a person. They are equal, which is one of the documented signals of an app-only token.
+- **`roles`** holds the app role granted by an admin.
+
+And two claims are **missing**:
+
+**No `scp`.** A scope is a **delegated** permission: "this app may do X **for this person**, within the person's own access" (Part 3). The access token claims reference says plainly that `scp` is only included for user tokens. With no person, there is nothing to delegate and no one whose access could narrow the permission, so the client credentials flow only ever produces application permissions, in `roles`. That is also why the script cannot simply be given `Photos.Read`: that scope means "read photos as the signed-in person", and there is no signed-in person.
+
+**No person.** No `name`, no `preferred_username`, no `photodrop_uid` (Part 9's claims provider adds it for people), and an `oid` that matches no row in PhotoDrop's `Users` table. Nobody signed in, so nobody's identity is in the token. Every decision about this request has to be made about the **app**.
+
+## One registration per customer organization
+
+For people, Part 4 insisted on **one registration per client product**: PhotoDrop Web has one registration whoever signs in through it, because the person's identity comes from the sign-in. For machine callers, the registration **is** the identity. There is nobody else in the token to tell Lumen's script from Harbor & Pine's. So the rule flips: **one registration per customer organization**, and often one per script.
+
+| If all studios shared one "export script" registration | With one registration per studio |
+|---|---|
+| The token cannot say which studio is calling; the script would have to say so in the request, which is exactly the insecure direct object reference from Part 11 | `azp` names the studio's own registration, and PhotoDrop maps it to one organization |
+| One leaked credential exposes every studio | One leaked credential exposes one studio, and only that studio's credential is rotated |
+| Revoking one studio's access means revoking everyone's | Disable or delete one registration |
+| One shared rate limit | A budget per studio |
+| The audit trail says "the export script" | The audit trail says "Lumen export script" |
+
+### Registering the Lumen export script
+
+These steps follow Microsoft Learn's daemon quickstart for external tenants and the app roles page for external tenants. They are described, not executed: they need a real external tenant with the M2M add-on.
+
+1. **Register the client.** In the external tenant, **App registrations**, **New registration**, name "Lumen export script". External tenants only support single-tenant registrations. No redirect URI: nothing will ever be redirected to this app. This example keeps the placeholder client ID Part 4 used for it, 44445555-eeee-6666-ffff-7777aaaa8888; a real registration gets a new GUID.
+2. **Give it a credential.** **Certificates & secrets**, **Certificates**, **Upload certificate**: the **public** certificate only, as a `.cer`, `.pem` or `.crt` file. The next section explains where it comes from.
+3. **Grant the app role.** **API permissions**, **Add a permission**, **My APIs**, **PhotoDrop API**, **Application permissions**, tick `Photos.Export`, then **Grant admin consent**. As Part 3 explained, an application permission is always granted by an administrator, because there is no person whose own access could limit it. The grant becomes an app role assignment from the script's service principal to PhotoDrop API's service principal.
+4. **Make app-only tokens recognizable.** On **PhotoDrop API's** registration (not the script's), **Token configuration**, **Add optional claim**, token type **Access**, `idtyp`. Optional claims on access tokens are set by the resource, because the resource owns its tokens.
+5. **Tell PhotoDrop which organization it belongs to.** A row in PhotoDrop's own database, covered next.
+
+Microsoft's app roles page for external tenants lists "Assign an application to an application role (application permission)" as available, and the external-tenant daemon quickstart walks through the same steps for its own sample API: an app role with **Allowed member types** set to **Applications**, application permissions on the client, admin consent, and the `idtyp` optional claim. `Photos.Export` already exists from Part 3; in the external tenant it is defined again on the PhotoDrop API registration that Part 7 recreated there.
+
+One more Entra behaviour matters here. The client credentials page warns that Microsoft Entra ID does **not** require an application to be authorized before it can get a token for another application, so app-only tokens can be issued **without** a `roles` claim. Its suggestion is to enable **assignment required** on the API, so that applications without an assigned role cannot get a token at all. PhotoDrop's API checks `roles` either way: Part 3's rule "a token with neither is refused" still holds, and Part 11's component enforces it.
+
+## MachineClients: which organization a client belongs to
+
+The `Photos.Export` role says **what kind** of thing the script may do. It does not say **for which studio**: Entra knows nothing about PhotoDrop's organizations, and Part 3 explained why PhotoDrop's organizations must not become Entra roles. That mapping is PhotoDrop's data, in a fourth table next to Part 8's three:
+
+```csharp
+// Part 13: which organization a machine client (an app registration) belongs to.
+public class MachineClient
+{
+    public required string ClientAppId { get; set; }   // the client's application (client) ID, as in azp
+    public int OrganizationId { get; set; }
+    public required string DisplayName { get; set; }
+}
+
+// In OnModelCreating: one row per client, so one organization per client.
+model.Entity<MachineClient>().HasKey(c => c.ClientAppId);
+```
+
+| ClientAppId | OrganizationId | DisplayName |
+|---|---|---|
+| 44445555-eeee-6666-ffff-7777aaaa8888 | 1 (Lumen Studio) | Lumen export script |
+
+The primary key is the client ID, so a client can belong to **exactly one** organization. A studio with three scripts gets three rows (and three registrations); one registration can never be pointed at two studios.
+
+Why key by the **application ID** (`azp`) rather than the service principal's object ID (`oid`)? In a single external tenant, either is stable and unique per client. The application ID is the value printed on the registration, the one the studio configures in its script, and the one Microsoft's claims validation guidance discusses for authorizing an application, so PhotoDrop uses it.
+
+### The rule that comes with authorizing by `azp`
+
+Microsoft's [claims validation guidance](https://learn.microsoft.com/en-us/entra/identity-platform/claims-validation) adds a condition that is easy to miss. An API may authorize an application by its `azp`, but only after confirming, with the `idtyp` optional claim, that the token was issued to the application **for itself**. Only tokens of type `app` can be authorized that way, because a delegated token, one with a person in it, can carry the same `azp` while being obtained by someone else.
+
+Put concretely: if the Lumen export script's registration were ever given a redirect URI and a delegated scope, a person could sign in "through" it, and their token would carry `azp = 44445555...`. Treating that token as "the Lumen script" would hand that person the script's export rights. Requiring `idtyp = app` closes the door.
+
+This is a stricter test than Part 6's export policy, which accepted either `idtyp = app` or "no `scp` and `oid` equals `sub`". Part 6 only asked "is a person present?"; this part asks "is this token the client acting as itself, so that its `azp` can be trusted as an identity?", and for that question Microsoft names `idtyp` specifically. With the optional claim enabled on PhotoDrop API, every legitimate machine token carries it, so nothing is lost.
+
+## Extending the access component
+
+Part 11's `OrganizationAccess.CheckAsync` already sends app-only tokens down a separate branch:
+
+```csharp
+return principal.FindFirstValue("idtyp") == "app"
+    ? await CheckMachineClientAsync(principal, clientAppId, organizationId, requirement, ct)
+    : await CheckPersonAsync(principal, clientAppId, organizationId, requirement, ct);
+```
+
+Here is that branch:
+
+```csharp
+private async Task<AccessDecision> CheckMachineClientAsync(ClaimsPrincipal principal, string clientAppId,
+    int organizationId, OrganizationRequirement requirement, CancellationToken ct)
+{
+    if (requirement.AppRole is null)
+    {
+        return AccessDecision.Deny("This operation needs a signed-in person; app-only tokens are refused.");
+    }
+    if (!principal.FindAll("roles").Any(claim => claim.Value == requirement.AppRole))
+    {
+        return AccessDecision.Deny($"The app does not hold the '{requirement.AppRole}' app role.");
+    }
+
+    // Which organization does this client belong to? PhotoDrop's data, not the token's.
+    var clientOrganizationId = await cache.GetOrCreateAsync($"client:{clientAppId}", async entry =>
+    {
+        entry.AbsoluteExpirationRelativeToNow = options.Value.MembershipCacheDuration;
+        entry.Size = 1;
+        return await db.MachineClients.AsNoTracking()
+            .Where(client => client.ClientAppId == clientAppId)
+            .Select(client => (int?)client.OrganizationId)
+            .SingleOrDefaultAsync(ct);
+    });
+
+    if (clientOrganizationId != organizationId)
+    {
+        return AccessDecision.Deny($"This client is not registered for organization {organizationId}.");
+    }
+
+    return AccessDecision.Allow(new OrganizationCaller(organizationId, null, null, clientAppId));
+}
+```
+
+It mirrors the person path, with the layers swapped for what a machine has:
+
+| Step | A person | A machine client |
+|---|---|---|
+| Is this kind of caller allowed here at all? | Always | Only if the endpoint names an app role |
+| Layer 1: what may this app do? | The scope, in `scp` | The app role, in `roles` |
+| Layer 2: in which organization? | A `Memberships` row for the user, with a role | A `MachineClients` row for the client |
+| Who the result names | `UserId`, `Role` and the client app | The client app only: `UserId` and `Role` are null |
+
+The mapping is cached the same way as memberships, for 30 seconds, so deleting a `MachineClients` row cuts a script off within the same window Part 11 measured. Revoking the admin grant in Entra cuts it off at the next token request, because new tokens stop carrying the role, but tokens already issued keep their `roles` until they expire. Deleting the row is the faster switch.
+
+The export endpoint then declares both kinds of caller in one line:
+
+```csharp
+organization.MapGet("/exports/today", async (CurrentOrganization current, PhotoDropDb db, CancellationToken ct) =>
+{
+    var since = DateTime.UtcNow.AddDays(-1);
+    var photos = await db.Photos.AsNoTracking()
+        .Where(photo => photo.UploadedAt >= since)
+        .Join(db.Albums.Where(album => album.OrganizationId == current.Id),
+              photo => photo.AlbumId, album => album.Id, (photo, album) => new { photo.Id, photo.FileName, Album = album.Title })
+        .ToListAsync(ct);
+    return new { OrganizationId = current.Id, CalledBy = current.Caller.ClientAppId, Photos = photos };
+})
+.RequireOrganizationAccess("Photos.Read", OrganizationRole.Owner, appRole: "Photos.Export")
+.RequireRateLimiting("per-client");
+```
+
+Read it as: "a person may run today's export if their app holds `Photos.Read` and they are an Owner here; a machine may run it if it holds `Photos.Export` and is registered to this organization." Every other organization endpoint names no app role, so machine tokens are refused there, whatever roles they carry.
+
+### Never let a machine act as a person
+
+It is tempting to add "just one more feature": let the script upload photos "as" a particular member, perhaps with a header naming the member, so that the upload is attributed to them. The component is deliberately built so this cannot happen:
+
+- **A machine caller never gets a `UserId`.** `OrganizationCaller` for a machine has `UserId` and `Role` set to null, and nothing reads a person's identity from a header, a query string or the body.
+- **Endpoints for people refuse app-only tokens.** No app role on the requirement means no machine access.
+- **The audit trail names the client.** "Lumen export script exported 40 photos" is true. "Ravi exported 40 photos" would be false, because Ravi was asleep.
+
+If something should happen on a particular person's behalf, the person signs in and the app acts with a delegated token (Parts 5 to 11). Delegation exists precisely so that the token carries both the person and the app. A machine claiming to be a person is the shared "AI account" from Part 1 in a different costume.
+
+For the same reason, PhotoDrop must never accept a member's **password** from a script, through the resource owner password credentials (ROPC) flow or any home-grown equivalent. Microsoft's documentation recommends against ROPC (the OIDC federation guide from Part 12 says so in passing), and it would reintroduce exactly the password sharing OAuth was invented to end.
+
+## Rate limits per client
+
+A nightly export runs once. A buggy one runs in a loop. With one registration per studio, `azp` is a natural key for a **budget per client**, so one studio's runaway script slows only itself. ASP.NET Core's rate limiting middleware does this in a few lines:
+
+```csharp
+// Part 13: each client app gets its own budget, keyed by the azp claim.
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy("per-client", http => RateLimitPartition.GetFixedWindowLimiter(
+        partitionKey: http.User.FindFirstValue("azp") ?? "no-client",
+        factory: _ => new FixedWindowRateLimiterOptions { PermitLimit = 5, Window = TimeSpan.FromMinutes(1) }));
+});
+
+// ...
+
+app.UseAuthentication();
+app.UseAuthorization();
+app.UseRateLimiter();
+```
+
+- A **partition** is one independent budget. `GetFixedWindowLimiter` keyed by `azp` gives each client its own counter: five requests per one-minute window here, chosen small for the demo.
+- **`app.UseRateLimiter()` comes after authentication**, so `http.User` already holds the validated token's claims when the partition key is computed.
+- **429 Too Many Requests** is the standard status for "slow down". A well-behaved script waits and tries again.
+- Requests that are later refused by the organization check **still count**, because the limiter runs first. A client probing other studios' ids burns its own budget.
+
+Entra has limits of its own on the token side. The service limits page for external tenants lists 20 requests per second per IP address and 200 per second per external tenant, with each call to the token endpoint consuming one request. A script that fetched a new token for every API call would be wasteful even within those limits; MSAL's token cache, below, avoids it.
+
+## Certificates over secrets
+
+The script must prove it is the Lumen export script. Entra offers three kinds of credential for a confidential client, and the supported features page lists all three as available in external tenants.
+
+| | Client secret | Certificate | Federated credential |
+|---|---|---|---|
+| What the script holds | A random string, like a password | A **private key**; Entra holds only the public certificate | Nothing stored: a token from another trusted identity system |
+| What is sent to Entra | The secret itself, on every token request | A short JWT signed with the private key (`client_assertion`) | That other system's token, as `client_assertion` |
+| If the request is captured | The secret can be replayed until it expires | The assertion is short-lived and bound to the request; the key was never sent | As for a certificate |
+| Lifetime | At most 24 months; Microsoft recommends less than 12 | Set by the certificate | Not applicable |
+| Microsoft's position | Should **not** be used in production | Recommended before moving to production; in production, a CA-signed certificate managed in Key Vault | Named alongside certificates as the production choice; fits where the workload already has an identity of its own, for example in a cloud or CI system |
+| `azpacr` in the token | `1` | `2` | (not listed separately in the claims reference) |
+
+The [credentials part](/notes/azure-identity/credentials) of the Azure Identity series explained the same ladder for the mail reader. Two details are specific to this setup:
+
+- **The private key can stay with the studio.** Lumen generates the key pair on its own server and sends PhotoDrop only the public certificate. PhotoDrop uploads it to the registration. At no point does anyone at PhotoDrop hold something that could impersonate Lumen's script. With a client secret, PhotoDrop would have to generate it in the portal and then transmit it to Lumen, and that handover is itself a risk.
+- **The API can insist.** Since `azpacr` reports how the client authenticated, PhotoDrop's API could refuse machine tokens with `azpacr` other than `2`. That turns "certificates only" from a policy document into an enforced rule.
+
+For a first test, a self-signed certificate is enough. On Windows, the PKI module that ships with Windows PowerShell 5.1 creates one (this was not run for this article; it adds a certificate to the current user's store):
+
+```powershell
+$cert = New-SelfSignedCertificate -Subject "CN=Lumen export script" `
+    -CertStoreLocation "Cert:\CurrentUser\My" -KeyExportPolicy Exportable -KeySpec Signature `
+    -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddMonths(6)
+
+Export-Certificate -Cert $cert -FilePath .\lumen-export-script.cer   # public part only: this file is uploaded
+$cert.Thumbprint                                                       # the script finds its key by this value
+```
+
+Microsoft's guidance is explicit that self-signed certificates are for testing, and that production should use a certificate from a certificate authority, with access and lifetime managed in Azure Key Vault.
+
+### Rotation
+
+Every credential expires, and a script whose only credential expires fails at 2 a.m. The supported features page describes rotation in one sentence: add a new credential, then remove the old one. Because a registration can hold several credentials at once, the safe order is:
+
+1. **Add** the new certificate (or secret) to the registration. Both now work.
+2. **Deploy** the new credential to the script.
+3. **Verify** a successful run with the new credential, before anything is removed.
+4. **Remove** the old credential from the registration.
+
+<Diagram title="Rotation without an outage">
+  <DiagramRow>
+    <DiagramNode title="Before" sub="one credential" items="old certificate" />
+    <DiagramArrow label="add" />
+    <DiagramNode title="Overlap" sub="both valid" items="old certificate, new certificate" />
+    <DiagramArrow label="deploy, verify, remove" />
+    <DiagramNode title="After" sub="one credential" items="new certificate" />
+  </DiagramRow>
+</Diagram>
+
+Two cautions from the documentation apply to external tenants specifically. **Application management policies**, which in workforce tenants can enforce rules such as a maximum secret lifetime, are listed as **not supported** in external tenants, so PhotoDrop must track expiry dates itself. And app owners in external tenants need the **Application Developer** role to manage credentials on registrations they own.
+
+## The console client
+
+Here is the whole script side, as a .NET console app using MSAL (`Microsoft.Identity.Client`, version 4.92.0 at the time of writing). It targets net10.0 and was **built**, not run: running it needs a real external tenant with the add-on, a registration and an installed certificate.
+
+```csharp
+using System.Net.Http.Headers;
+using System.Security.Cryptography.X509Certificates;
+using Microsoft.Identity.Client;
+
+// Placeholders: the external tenant's subdomain, the "Lumen export script" registration,
+// the PhotoDrop API's Application ID URI, and the thumbprint of the script's certificate.
+const string Authority = "https://photodropcustomers.ciamlogin.com/";
+const string ClientId = "44445555-eeee-6666-ffff-7777aaaa8888";
+const string Scope = "api://77778888-cccc-9999-dddd-0000eeee1111/.default";
+const string CertificateThumbprint = "CERTIFICATE_THUMBPRINT";
+const int LumenOrganizationId = 1;
+
+// The private key never leaves this machine; only a signed assertion is sent to Entra.
+using var store = new X509Store(StoreName.My, StoreLocation.CurrentUser);
+store.Open(OpenFlags.ReadOnly);
+var certificate = store.Certificates
+    .Find(X509FindType.FindByThumbprint, CertificateThumbprint, validOnly: false)
+    .OfType<X509Certificate2>()
+    .SingleOrDefault()
+    ?? throw new InvalidOperationException("The export script's certificate is not installed.");
+
+var app = ConfidentialClientApplicationBuilder
+    .Create(ClientId)
+    .WithAuthority(Authority)
+    .WithCertificate(certificate)
+    .Build();
+
+// Client credentials: no person, no consent screen, no refresh token.
+// MSAL keeps the token in memory and returns it again until it is close to expiry.
+AuthenticationResult result = await app
+    .AcquireTokenForClient([Scope])
+    .ExecuteAsync();
+
+using var http = new HttpClient { BaseAddress = new Uri("https://api.photodrop.example") };
+http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", result.AccessToken);
+
+using var response = await http.GetAsync($"/organizations/{LumenOrganizationId}/exports/today");
+Console.WriteLine($"{(int)response.StatusCode} {await response.Content.ReadAsStringAsync()}");
+```
+
+What each piece does:
+
+- **`ConfidentialClientApplicationBuilder`** builds a client that can keep a credential, the "confidential client" of Part 4. A public client, such as a desktop app, could not use this flow.
+- **`WithAuthority("https://photodropcustomers.ciamlogin.com/")`** points MSAL at the external tenant. This form, the tenant's subdomain on `ciamlogin.com`, is the one Microsoft Learn uses for external tenants in its configuration examples and samples. At the time of writing, no Learn page found for this article shows it with `ConfidentialClientApplicationBuilder` specifically, so treat a first run against a real tenant as the confirmation.
+- **`WithCertificate`** makes MSAL build and sign the `client_assertion` from the request shown earlier. For local development only, `.WithClientSecret(Environment.GetEnvironmentVariable("LUMEN_EXPORT_SECRET"))` is the secret-based alternative; the secret comes from the environment, never from the code.
+- **`AcquireTokenForClient([Scope])`** performs the client credentials request. The scope is PhotoDrop API's Application ID URI plus `/.default`, as a single-element array (the square brackets are a C# collection expression).
+- **The token cache.** MSAL keeps the token in the application object's memory and returns the cached one until it nears expiry. A script that exports in a loop should create `app` once and call `AcquireTokenForClient` before each call; MSAL decides when a network request is actually needed.
+- **The organization id in the URL** is still checked. The script could put any number there; the API compares it with the `MachineClients` row for the token's `azp`.
+
+The project file needs nothing beyond the package reference:
+
+```xml
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Identity.Client" Version="4.92.0" />
+  </ItemGroup>
+</Project>
+```
+
+## Hands-on: the API side, exercised
+
+The API side was run locally with Part 11's setup: two instances of PhotoDrop.Api on ports 5080 and 5081 sharing one SQLite file, and the `New-TestToken.ps1` script from Part 11.
+
+<Callout label="Development only: locally minted test tokens">The machine tokens below were minted on the test machine with a throwaway HS256 key, in the shape of the app-only token shown above, and accepted only because the API ran in Development with that key configured. They show how PhotoDrop's authorization code treats app-only tokens. They prove nothing about what Entra issues; that part of the article rests on Microsoft Learn.</Callout>
+
+```powershell
+$sp          = '99998888-eeee-7777-ffff-6666aaaa5555'   # the script's service principal (example)
+$lumenScript = '44445555-eeee-6666-ffff-7777aaaa8888'
+
+$export  = .\New-TestToken.ps1 -SigningKey $key -AppOnly -ObjectId $sp -ClientAppId $lumenScript -Roles 'Photos.Export'
+$noRole  = .\New-TestToken.ps1 -SigningKey $key -AppOnly -ObjectId $sp -ClientAppId $lumenScript
+$unknown = .\New-TestToken.ps1 -SigningKey $key -AppOnly -ObjectId $sp -ClientAppId '44444444-4444-4444-4444-444444444444' -Roles 'Photos.Export'
+$noIdtyp = .\New-TestToken.ps1 -SigningKey $key -ObjectId $sp -ClientAppId $lumenScript -Roles 'Photos.Export'
+
+Invoke-Api GET http://localhost:5080/organizations/1/exports/today $export
+```
+
+`-AppOnly` adds `idtyp = app` and no `scp`; `oid` and `sub` identify the service principal. The results:
+
+| Request | Token | Status | Response, or the 403's `detail` |
+|---|---|---|---|
+| `GET /organizations/1/exports/today` | Lumen script, `Photos.Export` | 200 | Organization 1's photos from the last day; `calledBy` is the script's client ID |
+| `GET /organizations/2/exports/today` | Lumen script, `Photos.Export` | **403** | This client is not registered for organization 2. |
+| `GET /organizations/1/exports/today` | Lumen script, **no role** | **403** | The app does not hold the 'Photos.Export' app role. |
+| `GET /organizations/1/exports/today` | An app-only token from a client with no `MachineClients` row | **403** | This client is not registered for organization 1. |
+| `GET /organizations/1/albums` | Lumen script, `Photos.Export` | **403** | This operation needs a signed-in person; app-only tokens are refused. |
+| `GET /organizations/1/exports/today` | `roles` but **no `idtyp`** | **403** | The token does not hold the 'Photos.Read' scope. |
+
+Row two is Part 11's insecure direct object reference, attempted by a machine: a genuine token, the right role, another studio's id. The `MachineClients` mapping refuses it. Row five shows a role that is valid **somewhere** being refused **here**. Row six is the token an API would receive if someone forgot step 4 of the registration: without `idtyp`, the component does not trust it as a machine identity, sends it down the person path, and finds no scope. It fails closed.
+
+Then the rate limit. By that point the script's client ID had made four calls to the export endpoint (rows one, two, three and six; the albums request in row five is on an endpoint without the policy, and row four came from a different client ID):
+
+| Call | Client | Status |
+|---|---|---|
+| 5th in the window | Lumen script | 200 |
+| 6th | Lumen script | **429** |
+| 7th | Lumen script | **429** |
+| Same minute | Ravi, through PhotoDrop Web (an Owner, with `Photos.Read`) | 200 |
+
+The refused requests in rows two, three and six counted against the script's budget, as described above. Ravi's request, from a different client app, had a budget of its own. It also shows the person path of the same endpoint: an Owner with `Photos.Read` may run the export by hand.
+
+## Client credentials or an API key?
+
+Many APIs give machine callers an **API key** instead: a long random string, issued by the API itself, sent in a header on every request. It is worth comparing honestly, because for PhotoDrop the add-on requirement makes the question real.
+
+| | API key | Client credentials with Entra |
+|---|---|---|
+| Who issues it | PhotoDrop's own code | The external tenant |
+| What travels on every request | The key itself, for as long as it is valid | A token that expires in about an hour; the credential goes only to Entra |
+| If it leaks | Valid until someone notices and revokes it | A leaked token expires soon; a leaked certificate's private key never travelled |
+| Proof of possession | None: whoever holds the string is the caller | With a certificate, possession of the private key is proven on each token request |
+| Storage on PhotoDrop's side | PhotoDrop must store keys (hashed), look them up on every request, and build issuance, rotation and revocation | Entra stores the public certificate; the API validates a signed token with keys it already trusts |
+| Scoping | Whatever PhotoDrop builds | App roles in `roles`, plus PhotoDrop's `MachineClients` mapping |
+| Standard tooling | Custom headers, custom clients | MSAL and OAuth libraries in every major language |
+| Audit | PhotoDrop's own logs | PhotoDrop's logs plus Entra's sign-in logs for each token request |
+| Cost in External ID | None from Entra | The M2M Premium add-on |
+
+An API key is not wrong for everything. For a low-risk, read-only feed, with a short rotation period and keys stored hashed, it can be a reasonable trade, and it avoids the add-on. But every row where the key column says "PhotoDrop builds it" is a small identity provider that PhotoDrop must write, secure and maintain. Part 14 takes that argument to its full size.
+
+## Common questions
+
+**Why does the export script's token have no `scp`?**
+Because `scp` lists **delegated** permissions: what an app may do for a signed-in person, within that person's access. In the client credentials flow nobody signs in, so there is nothing to delegate. Entra issues application permissions instead, in `roles`, and the access token claims reference states that `scp` is only included for user tokens.
+
+**Could the script use `Photos.Read` instead of a separate `Photos.Export` role?**
+No. `Photos.Read` is a scope, and scopes only exist in delegated tokens. Even if it could, it would mean "read photos as a person", and there is no person whose access could limit it. An app role is the permission type designed for an app acting as itself, granted by an admin who knows what they are granting.
+
+**Why not one shared registration for all studios, with the organization id in the request?**
+Because then the token could not tell the studios apart, and the organization id in the request would be trusted input: Part 11's insecure direct object reference, built in on purpose. One registration per organization lets the token itself say who is calling, and lets each studio's access be revoked, rate-limited and audited on its own.
+
+**Does `oid` in an app-only token identify the studio?**
+It identifies the script's **service principal** in PhotoDrop's tenant: the instance of the "Lumen export script" registration there. Neither the service principal nor the registration knows anything about Lumen Studio as a PhotoDrop organization. That link is the `MachineClients` row.
+
+**Why does PhotoDrop require `idtyp` when Part 6's policy also accepted "no `scp` and `oid` equals `sub`"?**
+Because this part does more than detect that no person is present: it trusts `azp` as the caller's identity and grants access based on it. Microsoft's claims validation guidance says that authorizing by `azp` requires confirming `idtyp` is `app`, since delegated tokens can carry the same `azp`. With the optional claim enabled, every genuine machine token has it.
+
+**A client secret is easier. Is it acceptable for a nightly script?**
+For development, yes. For production, Microsoft's credentials guidance says secrets should not be used, and recommends certificates or federated credentials. A certificate also lets Lumen keep the private key on its own server, so PhotoDrop never holds anything that could impersonate Lumen's script.
+
+**How fast can PhotoDrop cut off a studio's script?**
+Deleting its `MachineClients` row takes effect within the 30-second cache window from Part 11 (immediately on the instance that made the change, if it evicts the entry). Removing the admin grant or the credential in Entra stops **new** tokens, but a token already issued keeps working until it expires. Disabling the database row first is the quick switch; cleaning up Entra follows.
+
+**Can the script perform actions on behalf of a member?**
+No, by design. A machine caller never carries a person's identity, and PhotoDrop never reads one from a header or a body. Actions that belong to a person happen through that person's own sign-in, with a delegated token that names both the person and the app.
+
+**Does PhotoDrop need the M2M add-on just to test this?**
+To obtain real client credentials tokens from an external tenant, Microsoft Learn states that the add-on is required. The API-side logic in this part, as the hands-on showed, can be developed and tested with local test tokens before that decision is made.
+
+## Sources
+
+- [Microsoft Entra External ID in external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/overview-customers-ciam): machine-to-machine authentication and the M2M Premium add-on
+- [Microsoft Entra External ID pricing](https://www.microsoft.com/security/pricing/microsoft-entra-external-id/): where the add-on is priced
+- [OAuth 2.0 client credentials flow on the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow): the request with a certificate, the `.default` scope, no refresh tokens, tokens without `roles` and assignment required
+- [Quickstart: call a protected web API from a daemon app (external tenants)](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-daemon-app-call-api?pivots=external): app roles for applications, admin consent and `idtyp` in an external tenant
+- [Using role-based access control for apps in external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-use-app-roles-customers): assigning an application to an app role, and creating app roles through the manifest
+- [Supported features in external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-supported-features-customers): client credentials for v2.0 applications, credential types, rotation, and application management policies
+- [Access token claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference): `azp`, `azpacr`, `oid`, `sub`, `roles`, and `scp` only in user tokens
+- [Optional claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference): `idtyp` and how the resource configures it
+- [Secure applications and APIs by validating claims](https://learn.microsoft.com/en-us/entra/identity-platform/claims-validation): authorizing by `azp` only after checking `idtyp`
+- [Add and manage app credentials](https://learn.microsoft.com/en-us/entra/identity-platform/how-to-add-credentials): certificates versus secrets, secret lifetimes, and the Application Developer role in external tenants
+- [Certificate credentials for application authentication](https://learn.microsoft.com/en-us/entra/identity-platform/certificate-credentials): the format of the `client_assertion`
+- [Create a self-signed public certificate to authenticate your application](https://learn.microsoft.com/en-us/entra/identity-platform/howto-create-self-signed-certificate): test certificates
+- [Client credentials flows in MSAL.NET](https://learn.microsoft.com/en-us/entra/msal/dotnet/acquiring-tokens/web-apps-apis/client-credential-flows): `AcquireTokenForClient` and the application token cache
+- [Service limits and restrictions in external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/reference-service-limits): request limits per IP and per tenant
+- [Rate limiting middleware in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/performance/rate-limit): partitioned limiters and 429 responses
+- [RFC 6749, section 4.4: Client Credentials Grant](https://www.rfc-editor.org/rfc/rfc6749#section-4.4) and [RFC 7523: JWT Profile for OAuth 2.0 Client Authentication](https://www.rfc-editor.org/rfc/rfc7523): the standards behind the flow and the certificate assertion
+
+## What comes next
+
+PhotoDrop now has all three callers working: members in its own web app, members through an AI assistant, and studios' scripts. Along the way it has leaned on Entra for a long list of jobs, and twice now (the add-on here, password hashes in Part 10) the question "should PhotoDrop just run this itself?" has come up. **Part 14** answers it properly: what an identity provider actually does, what hosting one yourself leaves you owning, and how to compare providers by requirements rather than by feature lists.

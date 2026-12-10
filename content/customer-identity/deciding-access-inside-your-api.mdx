@@ -1,0 +1,785 @@
+---
+title: "Deciding access inside your API: membership, freshness and one place to check"
+date: 2026-11-30
+status: written
+minutes: 32
+order: 11
+lead: "A valid token with the right scope still says nothing about whether this person may touch this organization. This part builds the second layer of authorization in code: one component that checks the scope and the caller's live membership and role for the organization in the URL, a short in-memory cache in front of the database, a clear 403, and a guard that refuses to start the API if any organization endpoint forgot the check. It compares three designs (roles in the token, a live lookup, a short cache) by how fast a removed member really loses access, measures one of them on two running instances, walks through an insecure direct object reference with a perfectly valid token, and ends with an audit trail and a recommendation."
+---
+
+[Part 6](/notes/customer-identity/checking-the-token-in-your-api) ended with an honest admission: every 200 it returned would have been returned for **any** organization in the URL. The token was genuine, addressed to PhotoDrop API and carried `Photos.Read`, so Ana could read Lumen Studio's albums and Harbor & Pine Agency's albums equally easily, and so could anyone else holding a valid token.
+
+[Part 8](/notes/customer-identity/your-customers-are-not-entra-tenants) supplied the missing data: PhotoDrop's own `Users`, `Organizations` and `Memberships` tables, linked to Entra by the immutable `oid`, and the rule "the request names the organization; the membership table decides whether that is allowed". [Part 9](/notes/customer-identity/your-data-in-the-token) showed that PhotoDrop's data can also travel inside the token, as `photodrop_uid` and, for illustration, `photodrop_orgs`, and warned that the second one has a cost.
+
+This part puts those pieces together into the **second layer of authorization** from [Part 1](/notes/customer-identity/two-kinds-of-sign-in), as running code. It answers four questions: where the membership answer should come from, how quickly a removed member loses access in each design, how an organization id in a URL becomes a security hole, and how to keep every check in one place so that the next endpoint cannot forget it.
+
+## The three checks, once more
+
+Part 1 listed the three checks every request must pass before any data is touched. By now each has a home:
+
+| Check | Question | Where it is answered | If it fails |
+|---|---|---|---|
+| 1. Authentication | Is this token genuine, unexpired and meant for PhotoDrop API? | The JWT bearer handler (Part 6) | **401** |
+| 2. Layer 1 authorization | Does the token hold the scope this operation needs? | The token's `scp` claim (Parts 3 and 6) | **403** |
+| 3. Layer 2 authorization | Is this person a member of this organization, with a role that allows this? | PhotoDrop's `Memberships` table (Part 8) | **403** |
+
+Check 1 is handled entirely by ASP.NET Core and Entra's signing keys. Check 2 reads a value Entra wrote into the token. Check 3 is the one this part is about, because it is the only one whose answer is **PhotoDrop's own data**, and that data changes while tokens are in flight.
+
+Two words are worth fixing before going further:
+
+- **Freshness** is how up to date an answer is. A membership read from the database a millisecond ago is fresh; a role copied into a token an hour ago may not be.
+- **Revocation** is taking access away. For identity it means disabling an account or invalidating its sessions. For PhotoDrop it usually means something smaller: Ravi, the Owner at Lumen Studio, removes Ana from Lumen. Her account, her token and her other memberships are untouched.
+
+## Where the membership answer can come from
+
+There are three realistic designs. Each one answers check 3; they differ in **when** the answer was last true.
+
+### Design A: roles in the token
+
+Part 9's custom claims provider can add a claim such as:
+
+```json
+"photodrop_orgs": [ "1:Editor", "2:Viewer" ]
+```
+
+Each entry is a flattened "organization id, colon, role" string, because Part 9 showed that a custom claims provider may return only strings or arrays of strings, not nested objects.
+
+The API then decides check 3 from the token alone. No database call is needed, which is fast and keeps working when the database is down.
+
+The cost is that a token, once issued, cannot change. Microsoft's access token documentation states that the default lifetime is a random value between 60 and 90 minutes. If Ravi removes Ana at 10:00 and her current token was issued at 09:58, the token goes on saying "Editor at Lumen" until it expires, which may be as late as 11:28. Her client app does not even need to misbehave; it just keeps using the token it was given.
+
+### Design B: a live lookup on every request
+
+The token carries only **identity**: `oid`, and `photodrop_uid` when Part 9's claims provider supplied it. On every organization-scoped request, the API asks the database the question from Part 8:
+
+```sql
+SELECT Role FROM Memberships WHERE UserId = @userId AND OrganizationId = @organizationId
+```
+
+The answer is as fresh as the database. Ravi's change takes effect on Ana's very next request. The cost is one small indexed query per request, and a dependency: if the database is unreachable, nothing organization-scoped works. For most APIs that cost is invisible, because the same request is about to query the same database for the albums anyway.
+
+### Design C: a live lookup with a short cache
+
+The same lookup, but the answer is kept in memory for a short time, here 30 seconds, keyed by user and organization. A burst of 40 requests from PhotoDrop Web loading an album page costs one database query instead of 40.
+
+The cost is a **staleness window**: an answer cached at 10:00:00 may still be used at 10:00:29. Two refinements shrink that window in practice:
+
+- **Evict on change.** When the API itself removes a membership, it also removes the cached answer, so that instance stops using it immediately.
+- **Keep the window short.** Thirty seconds is long enough to absorb a burst of requests and short enough that "removed" means "removed within half a minute" everywhere.
+
+The catch with eviction is that an in-memory cache belongs to **one process**. PhotoDrop API in production runs as several instances behind a load balancer. The instance that handled Ravi's request evicts its copy; the other instances keep theirs until their 30 seconds are up. The hands-on section below measures exactly that.
+
+### Side by side
+
+| | A: roles in the token | B: live lookup | C: live lookup, 30-second cache |
+|---|---|---|---|
+| Where the answer comes from | The token, written when it was issued | The database, now | Memory, at most 30 seconds old |
+| **Ana removed from Lumen at 10:00: last moment she can still read Lumen** | When her current token expires: up to 90 minutes later with default lifetimes | Her next request is refused | On the instance that handled the removal: immediately. On other instances: up to 30 seconds |
+| Ana **added** to an organization | Not visible until her client gets a new token | Next request | Up to 30 seconds (or immediately, if "not a member" is not cached) |
+| Database queries for check 3 | None | One per request | About one per user, organization and instance every 30 seconds |
+| Latency added to a request | None | One indexed query | Usually none |
+| If the database is down | Check 3 still works (other queries will not) | Check 3 fails, so the request fails | Works for 30 seconds, then fails |
+| Token size | Grows with every membership | Unchanged | Unchanged |
+| Who can read the memberships | Every client holding the token, including third-party apps | Only the API | Only the API |
+| Moving parts | A custom claims provider on the sign-in path (Part 9) | One query | One query, one cache, one eviction call |
+
+Two rows deserve a second look.
+
+The **removal** row is the reason this part exists. Design A's delay is not a bug that better code can fix: the identity provider promised, with a signature, that the token's contents are true until `exp`, and the API agreed to believe it. Design B's delay is zero. Design C's delay is bounded by a number PhotoDrop chooses.
+
+The **who can read** row comes from [Inside a token](/notes/mcp/inside-a-token): a JWT is signed, not encrypted. An AI assistant holding Ana's token can decode it and learn every studio she belongs to and her role in each. That is not secret, exactly, but it is more than the assistant needs.
+
+## When roles in the token are acceptable
+
+Design A is not always wrong. It fits when all of these are true:
+
+- **A late removal is harmless enough.** Read-only access to low-sensitivity data, where "until the token expires" is an acceptable answer to "when did they lose access?".
+- **The roles rarely change.** A tier such as "free" or "paid", set once and changed by a billing event, not by an Owner clicking a button.
+- **The set is small and bounded.** One value, not one entry per organization a freelancer has ever joined.
+- **The API still treats it as a hint for anything that matters.** For example, PhotoDrop Web can use `photodrop_orgs` to draw the organization switcher without a round trip, while the API itself still checks membership on every request.
+
+Some teams shorten token lifetimes to shrink design A's window. That moves the problem rather than solving it: more token requests, more load on the sign-in path (including the custom claims provider), and still a window measured in minutes, not seconds.
+
+What should always be in the token is **identity**: who the person is (`oid`, and `photodrop_uid` from Part 9) and which app is acting for them (`azp`). Identity does not change while a token is in flight. An `oid` names the same person for the life of the account, and Part 8's link from `oid` to `Users.Id` never changes either. Memberships do change, so they are checked live.
+
+## Insecure direct object references
+
+The organization id in `/organizations/ORG_ID/albums` is chosen by the caller. PhotoDrop Web puts Lumen's id there because Ana picked Lumen in the switcher, but anyone can type a different number, and an AI assistant can be talked into one. The URL is **input**, exactly like a form field.
+
+An API that takes an identifier from the request and returns the object it names, without checking that the caller may see that object, has a vulnerability called an **insecure direct object reference**, or **IDOR**. OWASP's list of API security risks calls it **broken object level authorization** and ranks it first. The MCP series met it in [Each account sees only its own data](/notes/mcp/each-account-sees-only-its-own-data), where one user read another's photos with a perfectly valid token.
+
+Everything about an IDOR request looks legitimate:
+
+```text
+GET /organizations/2/albums
+Authorization: Bearer (Ravi's genuine, unexpired token, aud = PhotoDrop API, scp = Photos.Read)
+```
+
+Ravi is an Owner at Lumen Studio and nothing at Harbor & Pine Agency. Checks 1 and 2 pass: the token is genuine and holds the scope. Only check 3 can refuse this request, and only if it looks at **organization 2**, the one in the URL, rather than at "does Ravi belong to some organization".
+
+The same hole exists one level down. Suppose the organization check is in place and Ravi asks for:
+
+```text
+GET /organizations/1/albums/20/photos
+```
+
+Organization 1 is Lumen, where he is an Owner, so check 3 passes. But album 20 belongs to Harbor & Pine. If the endpoint looks the album up by its id alone, Ravi reads another organization's album through his own organization's door. The fix is to look up every child object **inside** the organization that was checked:
+
+```csharp
+// Wrong: any album id works, whichever organization it belongs to.
+db.Albums.Where(album => album.Id == albumId)
+
+// Right: an album from another organization is simply not found.
+db.Albums.Where(album => album.Id == albumId && album.OrganizationId == current.Id)
+```
+
+Two habits follow:
+
+- **"Hard to guess" is not a defence.** Long random ids help against casual guessing, but ids leak through links, logs, screenshots and support tickets. Authorization must never depend on an id staying secret.
+- **Refusals should not reveal what exists.** "You are not a member of organization 99" and "you are not a member of organization 2" use the same words, whether or not organization 99 exists. Otherwise the API becomes a tool for listing PhotoDrop's customers.
+
+## One component, not a check per endpoint
+
+The membership check could be written at the top of every endpoint. It works on the day it is written. Then a new endpoint is added in a hurry, the check is left out, every test with a single user passes, and nothing fails until someone tries another organization's id. The MCP series called this "tool number ten forgets"; [Who is calling?](/notes/mcp/who-is-calling) made the same argument for token checks.
+
+The fix is structural: the check lives in **one component**, endpoints **declare** what they need, and the component runs before the endpoint's code. ASP.NET Core offers three places to hang such a component:
+
+| Option | How it works | Fit for this check |
+|---|---|---|
+| Middleware | Runs for every request, before routing has chosen an endpoint (or after, with endpoint metadata) | Possible, but it must parse the route and look up per-endpoint requirements by hand |
+| **Authorization policy with a custom handler** | A requirement object plus a handler class; the policy runs in the authorization middleware | Integrates with `[Authorize]` and `RequireAuthorization`. The 403 body is the framework's default unless a custom result handler is added |
+| **Endpoint filter** | Code wrapped around one endpoint or a group, run after authorization and after parameter binding, with access to route values | Reads the organization id directly, can return any result, including a detailed 403, and can hand the checked caller to the endpoint |
+
+Either of the last two is a good answer. PhotoDrop uses an endpoint filter because it gives a clear 403 body with one line of code and passes the checked result straight to the endpoint. The decision itself lives in a separate service, `IOrganizationAccess`, so the filter is only the glue: it could be swapped for an authorization handler later without touching the logic.
+
+<Diagram title="One request through the checks">
+  <DiagramRow>
+    <DiagramNode title="JwtBearer" sub="check 1" items="signature, issuer, audience, lifetime" />
+    <DiagramArrow label="401 if not" />
+    <DiagramNode title="Organization filter" sub="checks 2 and 3" items="scope in scp, membership and role for ORG_ID" />
+    <DiagramArrow label="403 if not" />
+    <DiagramNode title="Endpoint" sub="the work" items="queries scoped to the checked organization" />
+  </DiagramRow>
+</Diagram>
+
+## Hands-on: building it
+
+The code below extends Part 6's PhotoDrop.Api into a working example. It targets net10.0 with two packages: `Microsoft.AspNetCore.Authentication.JwtBearer` and `Microsoft.EntityFrameworkCore.Sqlite` (both 10.0.15). The project was built and run with the .NET 10 SDK; every response quoted later came from it.
+
+### The data
+
+The tables are Part 8's, with two additions: `Albums` and `Photos`, so that there is something to protect, and `AuditEntries`, for the audit section further down. A local SQLite file holds them, and the demo seeds it with the running example. The demo numbers its users from 1, so Ana is user 1 and Ravi is user 2 here, where Part 8's larger example table gave them the ids 18342 and 18343; the object IDs are the same:
+
+| Table | Rows |
+|---|---|
+| `Users` | 1: Ana, `EntraObjectId` 55556666-ffff-7777-aaaa-8888bbbb9999. 2: Ravi, `EntraObjectId` 66667777-aaaa-8888-bbbb-9999cccc0000 |
+| `Organizations` | 1: Lumen Studio. 2: Harbor & Pine Agency |
+| `Memberships` | Ana, Lumen, **Editor**. Ana, Harbor & Pine, **Viewer**. Ravi, Lumen, **Owner** |
+| `Albums` | 10: "Wedding, 12 April" (Lumen). 20: "Autumn catalogue (unreleased)" (Harbor & Pine) |
+
+The role is an enum whose order means something:
+
+```csharp
+// Order matters: a higher value includes everything a lower one may do.
+public enum OrganizationRole { Viewer = 1, Editor = 2, Owner = 3 }
+```
+
+So "at least Editor" is a plain comparison, and an Owner passes every check an Editor passes.
+
+### The contract
+
+Three small types describe what an endpoint needs and what the check concludes:
+
+```csharp
+// What an endpoint needs, declared once where the endpoint is mapped.
+public sealed record OrganizationRequirement(
+    string Scope,                   // a person's token must hold this scope (layer 1)
+    OrganizationRole MinimumRole,   // and the person must hold at least this role here (layer 2)
+    string? AppRole = null);        // a machine client must hold this app role; null = people only (Part 13)
+
+// Who is acting in the organization, once every check has passed.
+public sealed record OrganizationCaller(
+    int OrganizationId,
+    int? UserId,                    // null for a machine client
+    OrganizationRole? Role,         // null for a machine client
+    string ClientAppId);            // the app that made the call (azp)
+
+public sealed record AccessDecision(OrganizationCaller? Caller, string? Refusal)
+{
+    public bool Allowed => Caller is not null;
+    public static AccessDecision Allow(OrganizationCaller caller) => new(caller, null);
+    public static AccessDecision Deny(string refusal) => new(null, refusal);
+}
+
+public interface IOrganizationAccess
+{
+    Task<AccessDecision> CheckAsync(ClaimsPrincipal principal, int organizationId,
+        OrganizationRequirement requirement, CancellationToken ct);
+
+    Task<int?> FindUserIdAsync(ClaimsPrincipal principal, CancellationToken ct);
+
+    // Call after changing a membership, so this instance stops using the cached answer.
+    void Forget(int userId, int organizationId);
+}
+```
+
+A `record` is a C# type designed to hold data: it gets a constructor, read-only properties and value equality from one line. `AccessDecision` either carries a caller (allowed) or a refusal message (denied), never both, so code that receives it cannot accidentally treat a refusal as a success.
+
+`OrganizationCaller` keeps `ClientAppId` next to the person. Ana through PhotoDrop Web and Ana through the AI assistant are the same person with the same membership, but the audit trail should be able to tell them apart.
+
+### The decision
+
+The implementation, `OrganizationAccess`, is where every rule lives. Here is its person path in full:
+
+```csharp
+public sealed class OrganizationAccess(
+    PhotoDropDb db,
+    IMemoryCache cache,
+    IOptions<OrganizationAccessOptions> options) : IOrganizationAccess
+{
+    // A small wrapper, so that "not a member" can be cached as clearly as "Editor".
+    private sealed record CachedRole(OrganizationRole? Role);
+
+    public async Task<AccessDecision> CheckAsync(ClaimsPrincipal principal, int organizationId,
+        OrganizationRequirement requirement, CancellationToken ct)
+    {
+        var clientAppId = principal.FindFirstValue("azp");
+        if (string.IsNullOrEmpty(clientAppId))
+        {
+            return AccessDecision.Deny("The token does not say which app is calling (no azp claim).");
+        }
+
+        // idtyp = "app" marks an app-only token (an optional claim the API must ask for; Part 13).
+        return principal.FindFirstValue("idtyp") == "app"
+            ? await CheckMachineClientAsync(principal, clientAppId, organizationId, requirement, ct)
+            : await CheckPersonAsync(principal, clientAppId, organizationId, requirement, ct);
+    }
+
+    private async Task<AccessDecision> CheckPersonAsync(ClaimsPrincipal principal, string clientAppId,
+        int organizationId, OrganizationRequirement requirement, CancellationToken ct)
+    {
+        // Layer 1: what may this app do for this person? The answer is in the token.
+        if (!HasScope(principal, requirement.Scope))
+        {
+            return AccessDecision.Deny($"The token does not hold the '{requirement.Scope}' scope.");
+        }
+
+        // Who is this person in PhotoDrop? Identity never changes, so the token may carry it.
+        var userId = await FindUserIdAsync(principal, ct);
+        if (userId is null)
+        {
+            return AccessDecision.Deny("This identity is not linked to a PhotoDrop user.");
+        }
+
+        // Layer 2: what may this person do here? Membership changes, so it is looked up live.
+        var role = await GetRoleAsync(userId.Value, organizationId, ct);
+        if (role is null)
+        {
+            // Same words whether the organization exists or not: a refusal must not reveal which.
+            return AccessDecision.Deny($"You are not a member of organization {organizationId}.");
+        }
+        if (role < requirement.MinimumRole)
+        {
+            return AccessDecision.Deny(
+                $"This needs the {requirement.MinimumRole} role in organization {organizationId}; you are {role}.");
+        }
+
+        return AccessDecision.Allow(new OrganizationCaller(organizationId, userId, role, clientAppId));
+    }
+
+    public async Task<int?> FindUserIdAsync(ClaimsPrincipal principal, CancellationToken ct)
+    {
+        // Part 9: the custom claims provider put PhotoDrop's own user id in the token.
+        if (int.TryParse(principal.FindFirstValue("photodrop_uid"), out var userId))
+        {
+            return userId;
+        }
+
+        // Part 8: otherwise, find the user by the immutable object id.
+        if (!Guid.TryParse(principal.FindFirstValue("oid"), out var objectId))
+        {
+            return null;
+        }
+        return await db.Users.AsNoTracking()
+            .Where(user => user.EntraObjectId == objectId)
+            .Select(user => (int?)user.Id)
+            .SingleOrDefaultAsync(ct);
+    }
+
+    // "scp" is ONE claim holding a space-separated list, for example "Photos.Read Photos.Write".
+    private static bool HasScope(ClaimsPrincipal principal, string scope) =>
+        principal.FindFirstValue("scp")?.Split(' ').Contains(scope) ?? false;
+
+    // GetRoleAsync and Forget follow below; CheckMachineClientAsync is Part 13's.
+}
+```
+
+The order of the checks is deliberate:
+
+1. **Which app is calling.** Every access token Entra issues for PhotoDrop API carries `azp`, the client's application ID (Part 6). A token without it is not one PhotoDrop understands.
+2. **Person or machine.** An app-only token is decided by a different set of rules, which Part 13 builds. Every token that is not explicitly marked app-only goes down the person path, where it must hold a scope. A token with neither a scope nor the app-only marker is refused, which is exactly Part 3's rule: "a token with neither is refused".
+3. **The scope** (layer 1), because it is free: it is already in the token.
+4. **Who the person is in PhotoDrop.** `photodrop_uid` if Part 9 put it there, otherwise Part 8's lookup by `oid`. Both are identity, so both are safe to trust for the life of the token.
+5. **The membership and role** (layer 2), last, because it is the only step that may cost a query.
+
+The code reads claims with their original names, `scp`, `azp`, `oid`, because Part 6 set `MapInboundClaims = false`. With the default mapping, several of these would arrive under long URI names and `FindFirstValue("scp")` would quietly return nothing.
+
+### The cache
+
+`GetRoleAsync` is where design C lives:
+
+```csharp
+private async Task<OrganizationRole?> GetRoleAsync(int userId, int organizationId, CancellationToken ct)
+{
+    var cached = await cache.GetOrCreateAsync(MembershipKey(userId, organizationId), async entry =>
+    {
+        entry.AbsoluteExpirationRelativeToNow = options.Value.MembershipCacheDuration;
+        entry.Size = 1;
+        var role = await db.Memberships.AsNoTracking()
+            .Where(m => m.UserId == userId && m.OrganizationId == organizationId)
+            .Select(m => (OrganizationRole?)m.Role)
+            .SingleOrDefaultAsync(ct);
+        return new CachedRole(role);
+    });
+    return cached!.Role;
+}
+
+public void Forget(int userId, int organizationId) => cache.Remove(MembershipKey(userId, organizationId));
+
+private static string MembershipKey(int userId, int organizationId) => $"member:{userId}:{organizationId}";
+```
+
+And its registration in `Program.cs`:
+
+```csharp
+builder.Services.AddMemoryCache(options => options.SizeLimit = 100_000);
+builder.Services.Configure<OrganizationAccessOptions>(builder.Configuration.GetSection("OrganizationAccess"));
+builder.Services.AddScoped<IOrganizationAccess, OrganizationAccess>();
+```
+
+```json
+"OrganizationAccess": {
+  "MembershipCacheDuration": "00:00:30"
+}
+```
+
+What each part does:
+
+- **`IMemoryCache`** is ASP.NET Core's built-in in-process cache: a dictionary that lives in the API's memory, with expiry. `GetOrCreateAsync` returns the cached value if there is one; otherwise it runs the function, stores the result and returns it.
+- **`AbsoluteExpirationRelativeToNow`** makes an entry expire a fixed time after it was created, however often it is read. The alternative, sliding expiration, renews an entry each time it is read, so a busy user's membership would **never** be re-checked. For an authorization answer, absolute expiry is the only safe choice.
+- **"Not a member" is cached too.** That is what the `CachedRole` wrapper is for. Without it, a script hammering organization ids it does not belong to would turn every request into a database query. The price is that a newly **added** member may wait up to 30 seconds; PhotoDrop's "add member" path calls `Forget` as well, so on the instance that handled it, the wait is zero.
+- **`SizeLimit` and `entry.Size`.** Caching refusals means a caller controls how many keys are created, by trying many organization ids. A size limit caps the cache at 100,000 entries; beyond that, the cache evicts entries instead of growing without bound. Once a limit is set, every entry must declare a size, which is why each one says `Size = 1`.
+- **The key** contains both the user and the organization. A key of only the user id would let Ana's Lumen answer be returned for a Harbor & Pine request, which is an IDOR built into the cache.
+- **The duration is configuration**, so it can be tuned (or set to zero, which turns design C back into design B) without a code change.
+
+Removing a member through the API then evicts the cached answer on the instance that handled the request:
+
+```csharp
+db.Memberships.Remove(membership);
+await db.SaveChangesAsync(ct);
+access.Forget(userId, current.Id);   // this instance stops trusting its cached answer at once
+```
+
+<Callout label="Eviction is per instance">An in-memory cache lives inside one process. With several instances behind a load balancer, `Forget` only clears the copy in the instance that handled the removal. The others keep theirs until it expires, which is why the expiry, not the eviction, is the number to quote when someone asks "how fast does a removed member lose access?". A shared cache server, or a message telling every instance to evict, closes that gap at the cost of more moving parts.</Callout>
+
+### The filter, and how endpoints declare their needs
+
+The filter is the glue between the decision and the endpoints:
+
+```csharp
+internal sealed class OrganizationAccessFilter(OrganizationRequirement requirement) : IEndpointFilter
+{
+    public async ValueTask<object?> InvokeAsync(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
+    {
+        var http = context.HttpContext;
+        if (!int.TryParse(http.GetRouteValue(OrganizationAccessEndpoints.RouteValueName) as string, out var organizationId))
+        {
+            return Results.NotFound();
+        }
+
+        var access = http.RequestServices.GetRequiredService<IOrganizationAccess>();
+        var audit = http.RequestServices.GetRequiredService<AuditLog>();
+
+        var decision = await access.CheckAsync(http.User, organizationId, requirement, http.RequestAborted);
+        if (!decision.Allowed)
+        {
+            await audit.RecordAsync(http, organizationId, decision.Caller, decision.Refusal!);
+            return Results.Problem(
+                statusCode: StatusCodes.Status403Forbidden,
+                title: "Not allowed in this organization",
+                detail: decision.Refusal);
+        }
+
+        http.RequestServices.GetRequiredService<CurrentOrganization>().Set(decision.Caller!);
+        var result = await next(context);
+
+        if (!HttpMethods.IsGet(http.Request.Method))
+        {
+            await audit.RecordAsync(http, organizationId, decision.Caller, "allowed");
+        }
+        return result;
+    }
+}
+```
+
+An **endpoint filter** wraps one endpoint: `next(context)` runs the endpoint itself, and returning without calling it stops the request there, exactly like the middleware in Who is calling?, but for one endpoint only. `Results.Problem` produces a **problem details** response: a small JSON document with a standard shape (RFC 9457) that clients can read without guessing.
+
+Endpoints get the checked result through a scoped service, `CurrentOrganization`, which the filter fills in:
+
+```csharp
+// Filled in by the filter; handlers ask for it instead of reading the route value themselves.
+public sealed class CurrentOrganization
+{
+    private OrganizationCaller? _caller;
+
+    public OrganizationCaller Caller => _caller
+        ?? throw new InvalidOperationException("No organization check ran. Add RequireOrganizationAccess to this endpoint.");
+
+    public int Id => Caller.OrganizationId;
+
+    internal void Set(OrganizationCaller caller) => _caller = caller;
+}
+```
+
+"Scoped" means one instance per request. The filter and the endpoint receive the same instance, so what the filter sets, the endpoint reads. If an endpoint asks for `CurrentOrganization` without the filter having run, reading `Id` throws instead of returning a default organization, a second safety net.
+
+Endpoints declare their needs with one extension method, which attaches both the filter and a piece of **metadata** (a marker object stored on the endpoint) describing the requirement:
+
+```csharp
+public static TBuilder RequireOrganizationAccess<TBuilder>(this TBuilder builder,
+    string scope, OrganizationRole minimumRole, string? appRole = null)
+    where TBuilder : IEndpointConventionBuilder
+{
+    var requirement = new OrganizationRequirement(scope, minimumRole, appRole);
+    builder.WithMetadata(requirement);
+    builder.AddEndpointFilter(new OrganizationAccessFilter(requirement));
+    return builder;
+}
+```
+
+The endpoints then read almost like the table in Part 3 that mapped endpoints to permissions:
+
+```csharp
+var organization = app.MapGroup("/organizations/{orgId:int}").RequireAuthorization();
+
+organization.MapGet("/albums", (CurrentOrganization current, PhotoDropDb db, CancellationToken ct) =>
+    db.Albums.AsNoTracking()
+        .Where(album => album.OrganizationId == current.Id)
+        .Select(album => new { album.Id, album.Title })
+        .ToListAsync(ct))
+    .RequireOrganizationAccess("Photos.Read", OrganizationRole.Viewer);
+
+organization.MapGet("/albums/{albumId:int}/photos", async (int albumId, CurrentOrganization current, PhotoDropDb db, CancellationToken ct) =>
+{
+    // The album is looked up INSIDE the checked organization. An album id that belongs
+    // to another organization is simply not found.
+    var albumExists = await db.Albums.AsNoTracking()
+        .AnyAsync(album => album.Id == albumId && album.OrganizationId == current.Id, ct);
+    if (!albumExists)
+    {
+        return Results.NotFound();
+    }
+
+    var photos = await db.Photos.AsNoTracking()
+        .Where(photo => photo.AlbumId == albumId)
+        .Select(photo => new { photo.Id, photo.FileName })
+        .ToListAsync(ct);
+    return Results.Ok(photos);
+}).RequireOrganizationAccess("Photos.Read", OrganizationRole.Viewer);
+
+organization.MapPost("/photos", async (NewPhoto request, CurrentOrganization current, PhotoDropDb db, CancellationToken ct) =>
+{
+    // ... the same album-inside-the-organization check, then insert the photo ...
+}).RequireOrganizationAccess("Photos.Write", OrganizationRole.Editor);
+
+organization.MapDelete("/members/{userId:int}", async (int userId, CurrentOrganization current, PhotoDropDb db,
+    IOrganizationAccess access, CancellationToken ct) =>
+{
+    // ... remove the membership row, SaveChangesAsync, then access.Forget(userId, current.Id) ...
+}).RequireOrganizationAccess("Photos.Write", OrganizationRole.Owner);
+```
+
+`RequireAuthorization()` on the group keeps check 1 in front of everything: a request without a valid token gets a 401 from the JWT bearer handler and never reaches a filter. The route constraint `:int` means a non-numeric organization id does not match the route at all.
+
+(Managing members with `Photos.Write` is a simplification for this example. A real product would probably define a separate scope for it in the API registration, as Part 3 did for reading and writing.)
+
+The one endpoint without an organization in its path, `GET /organizations`, cannot use the filter. It does not need to: its query is built from the caller's own memberships (`WHERE UserId = the caller`), so there is no id from the request to abuse.
+
+### A guard against forgetting
+
+One component does not help if an endpoint forgets to use it. So the API checks itself at startup:
+
+```csharp
+// Refuses to start if any route with ORG_ID in it forgot to declare its requirement.
+public static void EnsureEveryOrganizationEndpointIsGuarded(this IEndpointRouteBuilder app)
+{
+    var unguarded = app.DataSources
+        .SelectMany(source => source.Endpoints)
+        .OfType<RouteEndpoint>()
+        .Where(endpoint => endpoint.RoutePattern.GetParameter(RouteValueName) is not null
+            && endpoint.Metadata.GetMetadata<OrganizationRequirement>() is null)
+        .Select(endpoint => endpoint.RoutePattern.RawText)
+        .ToList();
+
+    if (unguarded.Count > 0)
+    {
+        throw new InvalidOperationException(
+            "These endpoints take an organization id but have no RequireOrganizationAccess: "
+            + string.Join(", ", unguarded));
+    }
+}
+```
+
+`Program.cs` calls it just before `app.Run()`. It walks every endpoint the app has mapped and looks for any route containing the `orgId` parameter without the requirement metadata. Adding an endpoint that forgot, as a test, produced this at startup, and the API never began listening:
+
+```text
+Unhandled exception. System.InvalidOperationException: These endpoints take an organization id
+but have no RequireOrganizationAccess: /organizations/{orgId:int}/forgotten
+```
+
+That turns "someone forgot the check" from a data leak found in production into a crash on the developer's own machine.
+
+### The audit trail
+
+Who did what is the last piece. Every refusal and every successful change writes one row:
+
+```csharp
+db.AuditEntries.Add(new AuditEntry
+{
+    At = DateTimeOffset.UtcNow,
+    UserId = userId,                 // the person, when there is one
+    ClientAppId = clientAppId,       // the app that made the call (azp)
+    OrganizationId = organizationId,
+    Action = $"{http.Request.Method} {http.Request.Path}",
+    Outcome = outcome,               // "allowed" or the reason for a refusal
+});
+```
+
+A few choices are worth explaining:
+
+- **The person and the app, separately.** "Ana, through the AI assistant, uploaded a photo" and "Ana, in PhotoDrop Web, uploaded a photo" are different events. Part 1 argued that delegation exists so that an audit trail names a person rather than "the AI"; this is where that pays off.
+- **Refusals are recorded.** A run of "not a member of organization N" for many values of N from one user is what IDOR probing looks like.
+- **Reads are not recorded** in this example, only refusals and changes. Recording every read is possible but grows quickly; that is a product decision.
+- **No tokens and no personal data.** The row stores ids, not the token, not the email address. A token in a log is a credential in a log.
+
+Owners can read their own organization's trail through `GET /organizations/ORG_ID/audit`, which is itself guarded with `Photos.Read` and the Owner role.
+
+## Hands-on: exercising it
+
+### Local test tokens
+
+<Callout label="Development only: locally minted test tokens">Every response below came from tokens minted on the test machine with a throwaway HS256 key, in the shape of Entra v2.0 access tokens and with the example values from Parts 2, 3, 7 and 8. PhotoDrop.Api accepts them only because it runs in the Development environment with that key configured, exactly as in Part 6. They prove how PhotoDrop's authorization code behaves. They prove nothing about Entra: with the key unset, the API accepts only tokens signed by the external tenant's keys.</Callout>
+
+The minting script is Part 6's, extended with the claims this part needs: `oid` (who), `azp` (which app), an optional `photodrop_uid`, and a switch for app-only tokens that Part 13 uses. It runs on Windows PowerShell 5.1 and PowerShell 7:
+
+```powershell
+# Mints a LOCAL TEST access token for PhotoDrop.Api in Development. Never use outside a laptop.
+# It copies the shape of an Entra v2.0 access token, but it is signed with a throwaway HS256 key,
+# so only an API running UseLocalTestTokens with the same key will accept it.
+param(
+    [Parameter(Mandatory = $true)] [string] $SigningKey,   # base64, same value as LocalTestTokens:SigningKey
+    [string]   $ObjectId = '55556666-ffff-7777-aaaa-8888bbbb9999',      # oid: Ana by default
+    [string]   $ClientAppId = 'EXTERNAL_WEB_CLIENT_ID',                 # azp: PhotoDrop Web by default
+    [string]   $Scopes = '',          # delegated, for example 'Photos.Read Photos.Write'
+    [string[]] $Roles = @(),          # app roles, for example 'Photos.Export'
+    [string]   $PhotoDropUid = '',    # Part 9's custom claim, if the token should carry it
+    [switch]   $AppOnly,              # an app-only token: idtyp = app, no person
+    [int]      $MinutesValid = 60,
+    [string]   $Audience = '77778888-cccc-9999-dddd-0000eeee1111'
+)
+
+function ConvertTo-Base64Url([byte[]] $bytes) {
+    [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+$now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+$header = [ordered]@{ alg = 'HS256'; typ = 'JWT' }
+$payload = [ordered]@{
+    aud = $Audience
+    iss = 'https://localhost/local-test-tokens'
+    iat = $now
+    nbf = $now
+    exp = $now + ($MinutesValid * 60)
+    azp = $ClientAppId
+    oid = $ObjectId
+    sub = "local-subject-$ObjectId"   # real sub values are pairwise per app; the API never uses sub here
+    tid = 'bbbbcccc-1111-dddd-2222-eeee3333ffff'
+    ver = '2.0'
+}
+if ($AppOnly)            { $payload.idtyp = 'app' }
+if ($Scopes)             { $payload.scp = $Scopes }
+if ($Roles.Count -gt 0)  { $payload.roles = $Roles }
+if ($PhotoDropUid)       { $payload.photodrop_uid = $PhotoDropUid }
+
+$utf8 = [Text.Encoding]::UTF8
+$unsigned = (ConvertTo-Base64Url $utf8.GetBytes(($header | ConvertTo-Json -Compress))) + '.' +
+            (ConvertTo-Base64Url $utf8.GetBytes(($payload | ConvertTo-Json -Compress)))
+
+$hmac = New-Object Security.Cryptography.HMACSHA256 (, [Convert]::FromBase64String($SigningKey))
+$unsigned + '.' + (ConvertTo-Base64Url $hmac.ComputeHash($utf8.GetBytes($unsigned)))
+```
+
+One difference from Part 6: the issuer. In this version of PhotoDrop.Api, the production configuration sets `Authority` to the external tenant from Part 7 (`https://photodropcustomers.ciamlogin.com/bbbbcccc-1111-dddd-2222-eeee3333ffff/v2.0`) and lets the JWT bearer handler take the expected issuer from the tenant's discovery document, which Part 7 showed has the tenant ID in the host name. The Development branch downloads nothing, so it sets a local issuer instead:
+
+```csharp
+static void UseLocalTestTokens(JwtBearerOptions options, string base64Key)
+{
+    options.Configuration = new OpenIdConnectConfiguration();   // nothing is downloaded from Entra
+    options.TokenValidationParameters.ValidIssuer = "https://localhost/local-test-tokens";
+    options.TokenValidationParameters.IssuerSigningKey = new SymmetricSecurityKey(Convert.FromBase64String(base64Key));
+    options.TokenValidationParameters.ValidAlgorithms = [SecurityAlgorithms.HmacSha256];
+}
+```
+
+The tokens use the external tenant's values from Part 7: audience 77778888-cccc-9999-dddd-0000eeee1111 (PhotoDrop API's client ID there) and tenant bbbbcccc-1111-dddd-2222-eeee3333ffff. Ravi's object id, 66667777-aaaa-8888-bbbb-9999cccc0000, is the one Part 8 gave him. PhotoDrop Web's client ID in the external tenant is written as the placeholder EXTERNAL_WEB_CLIENT_ID, which is why the code treats `azp` as a string rather than parsing it as a GUID.
+
+### Two instances, one database
+
+To see the multi-instance behaviour, the test script starts **two** copies of the API against the same SQLite file, the way two instances in production share one database. It generates a random key, passes it to both through an environment variable (`LocalTestTokens__SigningKey`; ASP.NET Core reads a double underscore as the `:` in a configuration key), and starts instance A on port 5080 and instance B on 5081. It stops both when it finishes.
+
+Requests go through a small helper, because Windows PowerShell 5.1's `Invoke-WebRequest` throws on any 4xx status and hides the response body in the exception:
+
+```powershell
+function Invoke-Api([string] $method, [string] $url, [string] $token, [string] $body) {
+    $headers = @{}
+    if ($token) { $headers.Authorization = "Bearer $token" }
+    try {
+        $request = @{ Method = $method; Uri = $url; Headers = $headers; UseBasicParsing = $true }
+        if ($body) { $request.Body = $body; $request.ContentType = 'application/json' }
+        $r = Invoke-WebRequest @request
+        "{0} {1}" -f [int]$r.StatusCode, $r.Content
+    } catch {
+        $response = $_.Exception.Response
+        $text = (New-Object IO.StreamReader($response.GetResponseStream())).ReadToEnd()
+        "{0} {1}" -f [int]$response.StatusCode, $text
+    }
+}
+
+$anaRead      = .\New-TestToken.ps1 -SigningKey $key -Scopes 'Photos.Read'
+$anaReadWrite = .\New-TestToken.ps1 -SigningKey $key -Scopes 'Photos.Read Photos.Write'
+$raviAll      = .\New-TestToken.ps1 -SigningKey $key -ObjectId $ravi -Scopes 'Photos.Read Photos.Write'
+
+Invoke-Api GET http://localhost:5080/organizations/2/albums $raviAll
+```
+
+### The results
+
+| Request | Token | Status | Response, or the 403's `detail` |
+|---|---|---|---|
+| `GET /organizations/1/albums` | none | **401** | `WWW-Authenticate: Bearer` (check 1, before any filter) |
+| `GET /organizations` | Ana, `Photos.Read` | 200 | Lumen Studio (role 2, Editor), Harbor & Pine Agency (role 1, Viewer) |
+| `GET /organizations/1/albums` | Ana, `Photos.Read` | 200 | "Wedding, 12 April" |
+| `GET /organizations/1/albums` | Ravi, `Photos.Read`, with `photodrop_uid` 2 | 200 | Same album; the user came from the claim, no lookup by `oid` |
+| `GET /organizations/2/albums` | Ravi, valid token | **403** | You are not a member of organization 2. |
+| `GET /organizations/99/albums` | Ravi, valid token | **403** | You are not a member of organization 99. |
+| `GET /organizations/1/albums/20/photos` | Ravi, valid token | **404** | Album 20 exists, but not inside organization 1 |
+| `POST /organizations/1/photos` | Ana, `Photos.Read` only | **403** | The token does not hold the 'Photos.Write' scope. |
+| `POST /organizations/1/photos` | Ana, both scopes | 201 | The new photo's id, 201 (Ana is an Editor at Lumen) |
+| `POST /organizations/2/photos` | Ana, both scopes | **403** | This needs the Editor role in organization 2; you are Viewer. |
+| `DELETE /organizations/1/members/2` | Ana, both scopes | **403** | This needs the Owner role in organization 1; you are Editor. |
+
+The two IDOR attempts are rows five and seven. In both, the token was genuine, unexpired, addressed to PhotoDrop API and held the right scope. Only the organization check (row five) and the album-inside-the-organization query (row seven) refused them. Row six shows the refusal for an organization that does not exist: the words are identical to row five's.
+
+A full 403 body looks like this:
+
+```json
+{
+  "type": "https://tools.ietf.org/html/rfc9110#section-15.5.4",
+  "title": "Not allowed in this organization",
+  "status": 403,
+  "detail": "You are not a member of organization 2."
+}
+```
+
+The three refusals for Ana each say **which** check failed: the scope (the app was not allowed to write for her), the role (she may not upload at Harbor & Pine), or the membership. That matters for whoever debugs it later. Part 15 returns to telling these 403s apart.
+
+### Removing a member, measured
+
+Then the removal. Ana reads Lumen's albums through both instances, which puts her membership in **both** caches. Ravi removes her through instance A. Then the script asks again, first on each instance, then on instance B every half second until it refuses:
+
+| Step | Result |
+|---|---|
+| Ana on A (fills A's cache) | 200 |
+| Ana on B (fills B's cache) | 200 |
+| Ravi: `DELETE /organizations/1/members/1` on A | 204: membership row deleted, A's cached answer evicted |
+| Ana on A, immediately | **403**: You are not a member of organization 1. |
+| Ana on B, immediately | **200**: B is still using its cached "Editor" |
+| Ana on B, polled | **403 after 30.4 seconds** |
+
+That is design C, measured: zero delay on the instance that handled the change, and a delay bounded by the cache duration everywhere else. The fraction of a second over 30 comes from the polling interval. With `MembershipCacheDuration` set to zero, B would have refused on its first try, which is design B. With roles in the token, both instances would have kept answering 200 until Ana's token expired.
+
+### The audit trail afterwards
+
+Ravi, as Lumen's Owner, read Lumen's audit trail at the end of the run (timestamps shortened):
+
+| At | User | Client | Action | Outcome |
+|---|---|---|---|---|
+| 19:20:41.87 | 1 | PhotoDrop Web | `POST /organizations/1/photos` | The token does not hold the 'Photos.Write' scope. |
+| 19:20:41.88 | 1 | PhotoDrop Web | `POST /organizations/1/photos` | allowed |
+| 19:20:41.90 | 1 | PhotoDrop Web | `DELETE /organizations/1/members/2` | This needs the Owner role in organization 1; you are Editor. |
+| 19:20:43.36 | 2 | PhotoDrop Web | `DELETE /organizations/1/members/1` | allowed |
+| 19:20:43.38 | 1 | PhotoDrop Web | `GET /organizations/1/albums` | You are not a member of organization 1. |
+| 19:21:13.63 | 1 | PhotoDrop Web | `GET /organizations/1/albums` | You are not a member of organization 1. |
+
+The client column holds `azp`, here always PhotoDrop Web (EXTERNAL_WEB_CLIENT_ID in the test tokens). The last two rows are the two refusals recorded after the removal, one from each instance; the 200s that B served in between are reads, so they were not recorded. Ravi's refused attempt to read Harbor & Pine's albums appears in Harbor & Pine's trail, not Lumen's, because the entry belongs to the organization that was targeted.
+
+## The recommendation
+
+Put together, the rules for PhotoDrop are:
+
+1. **Identity in the token.** `oid`, `azp`, and `photodrop_uid` when Part 9's claims provider supplies it. These never change while a token is in flight, so trusting them for the token's lifetime is safe.
+2. **Membership and role checked live, with a short cache.** Thirty seconds, absolute expiry, keyed by user and organization, size-limited, negative answers cached too.
+3. **Evict on change** in the instance that made the change, and quote the cache duration, not zero, as the worst case across instances.
+4. **One component decides**, every organization endpoint declares its requirement, and the API refuses to start if one forgets.
+5. **Every child object is fetched inside the checked organization.**
+6. **Refusals are explicit** (a 403 that names the failed check) **and recorded** (person, app, organization, action, outcome).
+7. **Roles in the token only as a hint**, or when a late removal is harmless and the roles rarely change.
+
+Some decisions are sensitive enough to skip even the cache: an Owner removing another Owner, or changing billing. Those endpoints can ask `IOrganizationAccess` for an uncached answer. The point of the design is that the choice is made deliberately, in one place, per kind of operation.
+
+## Common questions
+
+**The token is valid and has the right scope. Why is a 403 still correct?**
+Because the scope only says what the **app** may do for the person. Whether the **person** may do it in **this** organization is PhotoDrop's data. A 403 says "the API knows who you are, and the answer is no", which is exactly the situation. A 401 would wrongly tell the client to get a new token, and a new token would not change the answer.
+
+**Why not return 404 for organizations the caller does not belong to, so nobody can tell they exist?**
+That is a reasonable choice, and some APIs make it. PhotoDrop returns 403 but uses the same words for "exists but you are not a member" and "does not exist", which also reveals nothing. For child objects such as albums, PhotoDrop does return 404, because the album is looked up inside the organization and is genuinely not found there.
+
+**If the cache can be 30 seconds out of date, is it really safer than roles in the token?**
+Much safer, because the windows differ by two orders of magnitude: at most 30 seconds, chosen and configurable, against up to the token's full lifetime, 60 to 90 minutes by default. The cache also keeps the data out of the token, where every client app can read it.
+
+**Why cache "not a member" at all? It makes adding members slower.**
+Because otherwise anyone can turn every request into a database query by asking for organizations they do not belong to. The cost for real users is small: the "add member" path evicts the entry, so the new member waits at most the cache duration, and only on other instances.
+
+**Could the organization id go in the token instead of the URL?**
+Part 8 answered this: the organization is a fact about the **request**, and a person switches organizations far more often than a token is issued. Even a token that named one organization would still need the live check to notice a removal.
+
+**Does `photodrop_uid` in the token have the same staleness problem as roles?**
+No. It is identity: the link from an Entra account to a PhotoDrop user is created once and never changes for the life of the account. If the PhotoDrop user is deleted, the membership lookup finds nothing and the request is refused anyway.
+
+**Why an endpoint filter and not an authorization policy?**
+Both work. A custom authorization handler is the more conventional ASP.NET Core answer and fits well when the same rule must also guard controllers or Razor pages. The filter was chosen here because it reads the route value directly, returns a detailed 403 without extra plumbing, and hands the checked result to the endpoint. The decision lives in `IOrganizationAccess` either way, so changing the glue later does not touch the rules.
+
+**What happens when the database is down?**
+With design C, requests whose answer is already cached keep working for up to 30 seconds; everything else fails. That is the right failure: an authorization check that cannot get an answer must refuse, never allow. Endpoints that read albums would fail at the same moment anyway, since they query the same database.
+
+**Is a 30-second cache fast enough for an urgent removal, such as a fired employee?**
+Usually yes, and urgent cases can do more: disabling the person's account and revoking their sessions (Part 8) stops new tokens, and PhotoDrop can skip the cache for that user. What no amount of caching cleverness can fix is a design that trusts roles inside a token; that is why the recommendation keeps them out.
+
+## Sources
+
+- [Access tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens): the default access token lifetime (60 to 90 minutes) and validating issuer and signature against the discovery document
+- [Secure applications and APIs by validating claims](https://learn.microsoft.com/en-us/entra/identity-platform/claims-validation): validating the subject and the actor, and never authorizing on email
+- [Access token claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference): `azp`, `oid`, `scp`, `roles`
+- [Optional claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference): the `idtyp` claim used to recognize app-only tokens
+- [Revoke sign-in sessions (Microsoft Graph)](https://learn.microsoft.com/en-us/graph/api/user-revokesigninsessions): what revoking a person's sessions does and does not cover
+- [Filters in minimal API apps](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/minimal-apis/min-api-filters): endpoint filters, `next`, and short-circuiting
+- [Resource-based authorization in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authorization/resourcebased) and [policy-based authorization](https://learn.microsoft.com/en-us/aspnet/core/security/authorization/policies): the authorization-handler alternative
+- [Cache in-memory in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/performance/caching/memory): `IMemoryCache`, absolute versus sliding expiration, size limits
+- [Handle errors in ASP.NET Core APIs](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/error-handling-api): problem details responses
+- [RFC 9457: Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457): the 403 body's format
+- [OWASP API Security Top 10, API1:2023 Broken Object Level Authorization](https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/): IDOR in APIs
+
+## What comes next
+
+Every person so far has signed in with an account that lives in PhotoDrop's external tenant. **Part 12** looks at a studio that wants something else: Harbor & Pine Agency already runs its own identity provider and wants its people to sign in to PhotoDrop with their company accounts. It covers federation with OpenID Connect and SAML, how sign-in chooses between identity providers, what arrives in the token, and why everything in this part keeps working unchanged.

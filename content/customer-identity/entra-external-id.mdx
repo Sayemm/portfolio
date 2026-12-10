@@ -1,0 +1,375 @@
+---
+title: "Entra External ID: a directory for PhotoDrop's customers"
+date: 2026-11-30
+status: written
+minutes: 27
+order: 7
+lead: "Parts 2 to 6 used a workforce developer tenant because it already existed. PhotoDrop's members belong somewhere else: an external tenant, the directory Microsoft Entra External ID provides for a product's customers. This part walks through creating one, explains the ciamlogin.com authority and why its issuer looks different, builds the sign-up and sign-in user flow with local accounts and one-time passcodes, adds social sign-in, branding and user attributes, registers PhotoDrop API and PhotoDrop Web again, shows the three configuration values that move PhotoDrop.Api across, explains pricing per monthly active user with Microsoft's free allowance, and argues for one tenant per environment."
+---
+
+[Part 6](/notes/customer-identity/checking-the-token-in-your-api) ended with an API that validates tokens and enforces PhotoDrop's permissions. Every token it accepted came from the reader's **workforce** developer tenant, the directory from the Azure Identity series. That was a deliberate shortcut: the tenant already existed, and app registrations, scopes, app roles, tokens and validation work the same way in both kinds of tenant.
+
+PhotoDrop's members do not belong in a workforce tenant. Azure Identity [Part 2](/notes/azure-identity/tenants) and [Part 1](/notes/customer-identity/two-kinds-of-sign-in) of this topic introduced the other kind, the **external tenant**: a directory built for a product's customers, with self-service sign-up, branded pages, consumer-style sign-in methods and pricing by active user. This part creates PhotoDrop's, and moves everything built so far into it.
+
+<Callout label="Walkthrough">The tenant-creation and admin-center steps in this part were not executed for this article: creating a tenant needs an Azure subscription or a trial sign-up. Each step is written from Microsoft Learn as it read on 30 November 2026, with the page cited at the end. Admin center labels change from time to time; if a label differs, the cited page is the reference. The one thing that was executed is the PhotoDrop.Api configuration change near the end, using Part 6's local test tokens, and that section says so.</Callout>
+
+## What an external tenant is, and what changes
+
+An external tenant is a Microsoft Entra tenant in an **external configuration**. Microsoft describes it as exclusively for apps published to consumers or business customers, separate from the organization's employees and resources. Its product name is **Microsoft Entra External ID**, and Microsoft's name for the category is CIAM, customer identity and access management (Part 1).
+
+The underlying identity service is the same as in a workforce tenant, so almost everything from Parts 2 to 6 carries over unchanged. The differences that matter to PhotoDrop are these:
+
+| | Workforce tenant (Parts 2 to 6) | External tenant (from now on) |
+|---|---|---|
+| Who it holds | Employees, internal apps | Customers of a product, and that product's apps |
+| How people get accounts | An administrator creates them | They sign up through a **user flow**, or the product creates them |
+| Sign-in host | `login.microsoftonline.com` | `photodropcustomers.ciamlogin.com` (the tenant's own subdomain) |
+| Token issuer host | `login.microsoftonline.com` | The tenant ID as a subdomain of `ciamlogin.com` (explained below) |
+| Supported account types for apps | Single tenant, multitenant, personal Microsoft accounts | **Single tenant only** |
+| Who can consent to an app's permissions | Users (within policy) or administrators | **Only an administrator**, for the whole tenant |
+| Default sign-in page | Microsoft's design | **Neutral**, with no Microsoft branding, ready for PhotoDrop's |
+| Pricing | Licenses per user | **Monthly active users**, with a free allowance |
+
+Two rows deserve a sentence now. **Single tenant only**: every app that signs PhotoDrop's members in, including the AI assistant from another company, must have a registration *in PhotoDrop's external tenant*; Part 4's ways of registering clients all happen there. **Admin consent only**: Microsoft's registration guide says that in external tenants customer users cannot consent to permissions themselves, so an administrator grants each client's permissions once, for everyone. That is the point [Part 3](/notes/customer-identity/permissions-you-define) deferred to this part.
+
+One piece of history clears up old search results. Before External ID, Microsoft's customer directory product was **Azure AD B2C**, with its own portal and its own policy language. Microsoft's External ID overview says that Azure AD B2C stopped being available for new customers to purchase on 1 May 2025. Articles about B2C tenants, `b2clogin.com` addresses and custom policies describe that older product, not this one.
+
+## Before you start
+
+Microsoft's tenant creation guide lists two prerequisites:
+
+- **An Azure subscription.** External ID is billed through one (see the pricing section).
+- **The Tenant Creator role** (at least), scoped to that subscription or to a resource group in it.
+
+There is one alternative: the first time an account creates an external tenant, the admin center offers a **30-day free trial** tenant that needs no Azure subscription. It is fine for learning; for anything that should last, use the subscription option.
+
+Decide three names before starting, because two of them are permanent:
+
+| Setting | PhotoDrop's value | Notes |
+|---|---|---|
+| Tenant name | `PhotoDrop Customers` | A display name. It also replaces the Microsoft banner on the neutral sign-in page and appears in verification emails, so pick one customers will recognise. It can be changed later |
+| Domain name | `photodropcustomers` | Becomes `photodropcustomers.onmicrosoft.com` and the sign-in host `photodropcustomers.ciamlogin.com` |
+| Country/Region | wherever PhotoDrop operates | **Cannot be changed later**; it decides where the directory's data is stored |
+
+For a few countries, Microsoft documents a **Go-Local** add-on that keeps directory data in that country; at the time of writing the guide names Australia and Japan.
+
+## Step 1: create the external tenant
+
+From Microsoft's guide (walkthrough, not executed):
+
+1. Sign in to the Microsoft Entra admin center (`entra.microsoft.com`) with an account that has at least the Tenant Creator role.
+2. Browse to **Entra ID** > **Overview** > **Manage tenants**, and select **Create**.
+3. Select **External**, then **Continue**.
+4. If offered, choose between the **30-day free trial** and **Use Azure Subscription**. The rest of these steps follow the subscription path.
+5. On the **Basics** tab, enter the **Tenant Name** (`PhotoDrop Customers`) and the **Domain Name** (`photodropcustomers`), and choose the **Country/Region**.
+6. Select **Next: Add a subscription**. Choose the **Subscription** and a **Resource group** (or **Create new**), and a resource group location if asked.
+7. Select **Next: Review + Create**, check the values, and select **Create**.
+
+Microsoft's guide says creation can take up to 30 minutes, with progress shown in the **Notifications** pane. When it finishes:
+
+8. Select the **Settings** icon in the top bar, open **Directories + subscriptions**, find `PhotoDrop Customers` and select **Switch**.
+9. On the tenant's home page, open **Tenant overview** and copy the **Tenant ID** and the **Primary domain**.
+
+Everything from here on happens *inside* the new tenant. The most common confusion with external tenants is doing a step in the workforce tenant by mistake; the tenant name in the top-right corner of the admin center is worth a glance before every change.
+
+This part writes the new tenant's ID as EXTERNAL_TENANT_ID, with the example value `bbbbcccc-1111-dddd-2222-eeee3333ffff`, to keep it apart from Part 2's TENANT_ID.
+
+## The ciamlogin.com authority and its issuer
+
+In a workforce tenant, people sign in at `login.microsoftonline.com`, and v2.0 tokens carry an issuer on the same host (Part 2). An external tenant moves both, and not to the same place. Microsoft's tokens overview gives the two addresses:
+
+```text
+Discovery document (what an API or client downloads):
+https://photodropcustomers.ciamlogin.com/EXTERNAL_TENANT_ID/v2.0/.well-known/openid-configuration
+
+Issuer it returns (what every token's iss claim will contain):
+https://EXTERNAL_TENANT_ID.ciamlogin.com/EXTERNAL_TENANT_ID/v2.0
+```
+
+Read the two hosts carefully. The discovery document lives under the tenant's **name** (`photodropcustomers.ciamlogin.com`). The issuer uses the tenant's **ID** as the subdomain. With the example tenant ID, the issuer is:
+
+```text
+https://bbbbcccc-1111-dddd-2222-eeee3333ffff.ciamlogin.com/bbbbcccc-1111-dddd-2222-eeee3333ffff/v2.0
+```
+
+That is why Part 6 kept `Authority` and `Issuer` as two settings. In the workforce tenant they were the same string; here they are not, and an API that assumes "the issuer equals the authority" rejects every token.
+
+| | Workforce (Parts 2 to 6) | External (PhotoDrop Customers) |
+|---|---|---|
+| Authority (where discovery starts) | `https://login.microsoftonline.com/TENANT_ID/v2.0` | `https://photodropcustomers.ciamlogin.com/EXTERNAL_TENANT_ID/v2.0` |
+| Issuer (`iss`) | `https://login.microsoftonline.com/TENANT_ID/v2.0` | `https://EXTERNAL_TENANT_ID.ciamlogin.com/EXTERNAL_TENANT_ID/v2.0` |
+| Session cookie set on | `login.microsoftonline.com` | `photodropcustomers.ciamlogin.com` |
+| Value for MSAL or Microsoft.Identity.Web | `https://login.microsoftonline.com/` plus the tenant ID | `https://photodropcustomers.ciamlogin.com/` |
+
+The authorize and token endpoints that Part 5 called by hand also change host. Rather than writing them from memory, read them from the new discovery document: its `authorization_endpoint`, `token_endpoint` and `jwks_uri` entries are the addresses to use, exactly as Part 5 did in the workforce tenant. Opening the discovery address above in a browser, with your own tenant name and ID, is also the quickest way to confirm the issuer before configuring any API.
+
+**Custom URL domains.** An external tenant can serve sign-in from PhotoDrop's own domain instead of `ciamlogin.com`, for example a `login` subdomain of PhotoDrop's site. Microsoft's custom URL domain page describes it as optional for Microsoft-hosted sign-in pages, and implemented with a reverse proxy such as Azure Front Door, which is billed separately. With a custom domain, the authority changes again. At the time of writing, the page does not state what issuer tokens carry when signed in through a custom domain; the discovery document served at the custom address is the place to check before configuring an API.
+
+## Step 2: choose how members sign in
+
+An external tenant offers two kinds of **local account**, meaning an account whose credentials Entra itself stores, as opposed to an account at another identity provider:
+
+| | Email with password | Email one-time passcode |
+|---|---|---|
+| Sign-up | The person enters an email address, proves it with a code sent there, then sets a password and fills in the attributes the flow asks for | The person enters an email address and a code sent there |
+| Every later sign-in | Email address and password | Email address and a new code, every time |
+| Forgotten password | A reset link on the password page sends a code to the email address | Nothing to forget: there is no password |
+| Default? | Yes, the default in a new user flow | Must be enabled at tenant level first |
+
+Email one-time passcode has to be switched on for the tenant before a user flow can offer it: **External Identities** > **All Identity Providers** > **Email One-time-passcode**.
+
+Three details from Microsoft's identity providers page are easy to miss:
+
+- **Changing the method later only affects new users.** If PhotoDrop starts with passwords and later switches to one-time codes, members who signed up with a password keep using it.
+- **Username sign-in exists, in preview.** Members with an email-and-password account can be allowed to sign in with another identifier, such as a membership number. The supported-features page marks it as preview.
+- **Multifactor authentication is separate.** External tenants support email one-time passcodes, SMS, authenticator-app codes (TOTP) and passkeys as second factors, required through a Conditional Access policy (a tenant rule that says when Entra must ask for extra verification). SMS is billed per message as an add-on.
+
+PhotoDrop's choice for launch: **email with password**, because the members of PhotoDrop for individuals already think in those terms (Part 10 deals with their existing passwords), with multifactor authentication left as a separate decision for later.
+
+## Step 3: create the sign-up and sign-in user flow
+
+A **user flow** is the tenant's description of the sign-in journey: which identity providers appear, which attributes are collected at sign-up, and how the pages are laid out. Microsoft's rule is short and important: **each application can be in only one user flow, and one user flow can serve many applications.**
+
+From Microsoft's guide (walkthrough, not executed):
+
+1. In the admin center, switched to the external tenant, browse to **Entra ID** > **External Identities** > **User flows**.
+2. Select **New user flow**.
+3. **Name**: `PhotoDropSignUpSignIn`.
+4. Under **Identity providers**, select **Email Accounts**, then **Email with password**. (Social providers appear in this list only after they are configured; Step 4.)
+5. Under **User attributes**, select what to collect at sign-up. **Show more** lists every built-in attribute, plus any custom ones. PhotoDrop selects **Display Name** only.
+6. Select **OK**, then **Create**.
+
+The flow does nothing until an application uses it. That comes after the applications are registered (Step 8).
+
+### Which attributes to collect
+
+**User attributes** are values collected about a person during self-service sign-up and stored on their user object. The built-in set includes names, address fields, job title and more; **custom user attributes** add PhotoDrop's own.
+
+Microsoft's custom attribute guide (walkthrough, not executed): **Entra ID** > **External Identities** > **Overview** > **Custom user attributes** > **Add**, then a **Name**, a **Data Type** of String, Boolean or Int, and **Create**. The attribute then appears in every user flow's **User attributes** list. Under the flow's **Page layouts**, attributes can be made required, reordered and relabelled, and turned into checkboxes or radio buttons; a required Boolean shown as a single checkbox is Microsoft's own example for accepting terms of use.
+
+Where custom attributes live is worth knowing, because it surprises people the first time they look: every external tenant contains an automatically created app registration called **b2c-extensions-app**, and custom attributes are stored as **directory extension** properties named after it:
+
+```text
+extension_<b2c-extensions-app client ID without hyphens>_<attribute name>
+```
+
+Microsoft's guide says, in the app's own description, not to modify or delete that app.
+
+What PhotoDrop deliberately does **not** collect here: the organization a person belongs to, or their role in it. Lumen Studio, Harbor & Pine Agency, Owner, Editor and Viewer are PhotoDrop's data (Part 1's second layer), they change after sign-up, and one person can have several. Part 8 keeps them in PhotoDrop's database. The user flow collects only what describes the person.
+
+## Step 4: social sign-in
+
+Besides local accounts, an external tenant can let people sign in with an account they already have at a social identity provider. Microsoft's identity providers page lists three built-in social providers (Google, Facebook and Apple), plus custom OpenID Connect providers, other Microsoft Entra tenants, and SAML or WS-Federation providers for business customers. The last group is how a studio signs in with its own company system, and Part 12 is devoted to it.
+
+Every social provider follows the same shape, shown here with Microsoft's guide for the first of them:
+
+1. **At the provider**, create an OAuth application for PhotoDrop. This is the mirror image of Part 4: there, other apps registered with Entra; here, Entra is the client registering with someone else's authorization server. The provider's console asks for the redirect URIs it may send people back to, and Microsoft's guide lists them; they point at the external tenant, for example:
+
+    ```text
+    https://<tenant-subdomain>.ciamlogin.com/<tenant-ID>/federation/oauth2
+    https://<tenant-ID>.ciamlogin.com/<tenant-ID>/federation/oidc/accounts.google.com
+    ```
+
+    (The full list in the guide also includes `login.microsoftonline.com` forms and `onmicrosoft.com` variants.) The provider then issues a client ID and a client secret.
+2. **In the external tenant**, browse to **Entra ID** > **External Identities** > **All identity providers**, and on the **Built-in** tab select **Configure** next to the provider. Enter a name, the client ID and the client secret, and **Save**.
+3. **In the user flow**, add the provider under **Identity providers**, so that its button appears on the sign-in page.
+
+Two consequences follow. A person who signs up with a social account still gets a user object, with its own `oid`, in PhotoDrop's external tenant; Entra sits between PhotoDrop and the provider, so PhotoDrop's API still sees tokens from one issuer. And by default the sign-in page shows all configured buttons; adding a `domain_hint` parameter to the sign-in request (for example `domain_hint=google`) sends the person straight to that provider.
+
+## Step 5: branding
+
+A new external tenant's sign-in page starts **neutral**: no Microsoft logo and no PhotoDrop logo. Microsoft's branding guide also says that if custom branding fails to load, the page falls back to the neutral design. Company branding fills it in (walkthrough, not executed):
+
+1. Sign in as at least an **Organizational Branding Administrator**, switched to the external tenant.
+2. Browse to **Entra ID** > **Custom Branding** (also found by searching for **Company branding**).
+3. On the **Default sign-in** tab, select **Edit**, then work through the tabs:
+
+| Tab | What it sets |
+|---|---|
+| **Basics** | Favicon, background image, page background colour |
+| **Layout** | Full-screen or partial-screen template, header and footer on or off, an optional custom CSS file |
+| **Header** | The logo in the header |
+| **Footer** | Privacy and terms-of-use links (Microsoft's own links show unless replaced) |
+| **Sign-in form** | Banner logo, square logos for light and dark themes, username hint text, sign-in page text (up to 1,024 characters, with simple formatting), and the self-service password reset link text |
+| **Text** | Custom wording for attributes, sign-in and sign-up pages |
+
+4. **Review + save**.
+
+The sign-out pages follow the sign-in branding automatically. Application-specific **branding themes** exist too, for a tenant that serves several products with different looks. Microsoft's branding page also says that a newer customization experience is scheduled to become available **in preview** on 7 December 2026; this part uses the default branding procedure, which is the documented, generally available path at the time of writing.
+
+## Step 6: register PhotoDrop API again
+
+Registrations cannot be moved between tenants (Microsoft's registration guide says an application object cannot be moved), so PhotoDrop API is registered again, from scratch, repeating Parts 2 and 3 inside the external tenant. The steps are the same; the values are new.
+
+1. **Entra ID** > **App registrations** > **New registration**. **Name**: `PhotoDrop API`. **Supported account types**: single tenant, the only option an external tenant supports. **Register**.
+2. Copy the new **Application (client) ID**. This part calls it EXTERNAL_API_CLIENT_ID, with the example value `77778888-cccc-9999-dddd-0000eeee1111`.
+3. **Expose an API** > set the **Application ID URI** to the proposed `api://EXTERNAL_API_CLIENT_ID` (Part 2).
+4. **Add a scope**: `Photos.Read`, then `Photos.Write`, with the same descriptions as Part 3. The "who can consent" choice matters less here: customers cannot consent in an external tenant, so an administrator grants these scopes to each client.
+5. **App roles** > **Create app role**: display name `Export photos`, **Allowed member types** set to applications, **Value** `Photos.Export` (Part 3). Microsoft's app-role guide for external tenants shows this same blade; an older support table in the same guide says roles are created "by modifying the application manifest", so if the blade is not offered, add the role in the manifest instead.
+6. **Manifest**: set `api.requestedAccessTokenVersion` to `2`, exactly as Part 2 did. Microsoft's supported-features page adds a reason specific to this tenant type: the client credentials flow, which the Lumen export script will use, is supported for **v2.0 applications**. (In an external tenant that flow also needs a paid add-on; see the pricing section below and Part 13.)
+
+Everything Part 2 said about audiences carries over: v2.0 tokens for this API carry EXTERNAL_API_CLIENT_ID as their `aud`.
+
+## Step 7: register PhotoDrop Web again
+
+PhotoDrop Web, the confidential client from Part 4, is registered the same way:
+
+1. **New registration**, **Name** `PhotoDrop Web`, single tenant, **Register**. Copy its client ID (EXTERNAL_WEB_CLIENT_ID).
+2. **Authentication**: add the **Web** platform with the redirect URI `https://app.photodrop.example/signin-oidc`, plus a localhost redirect URI for development (Part 4's rules about exact matching apply unchanged).
+3. **Certificates & secrets**: add a credential, preferably a certificate (Azure Identity Part 4).
+4. **API permissions**: **Add a permission** > **My APIs** > `PhotoDrop API` > **Delegated permissions** > `Photos.Read` and `Photos.Write`. The supported-features page lists what an external tenant allows here: Microsoft Graph's `openid`, `offline_access` and `User.Read`, plus your own APIs' delegated permissions.
+5. Select **Grant admin consent for PhotoDrop Customers**, then **Yes**, and check that the status column says it was granted. Without this step, no member could ever sign in to PhotoDrop Web with these scopes, because no member is allowed to consent.
+
+The other two clients from Part 4 need registrations here as well: the AI assistant (a public client from another company, which still needs a registration in PhotoDrop's tenant because external tenants support single-tenant apps only) and the Lumen export script (Part 13).
+
+## Step 8: connect PhotoDrop Web to the user flow
+
+1. **Entra ID** > **External Identities** > **User flows** > `PhotoDropSignUpSignIn`.
+2. Under **Use**, select **Applications** > **Add application**, choose `PhotoDrop Web`, and **Select**.
+
+Microsoft's guide describes this as the step that activates the sign-up and sign-in experience for the app. The user flow is attached to the **client** that sends people to sign in, not to the API: PhotoDrop API never shows a page to anyone.
+
+Here is the whole external tenant once Steps 1 to 8 are done:
+
+<Diagram title="PhotoDrop Customers after Steps 1 to 8">
+  <DiagramRow>
+    <DiagramNode title="User flow" sub="PhotoDropSignUpSignIn" items="email with password, social buttons, Display Name" />
+    <DiagramArrow label="used by" />
+    <DiagramNode title="PhotoDrop Web" sub="confidential client" items="redirect URI, certificate, Photos.Read and Photos.Write granted" />
+    <DiagramArrow label="tokens for" />
+    <DiagramNode title="PhotoDrop API" sub="resource" items="api://EXTERNAL_API_CLIENT_ID, two scopes, Photos.Export, v2.0 tokens" />
+  </DiagramRow>
+  <DiagramArrow down label="signed by the tenant, issuer on ciamlogin.com" align="start" />
+  <DiagramRow>
+    <DiagramNode title="PhotoDrop.Api" sub="Part 6's code, unchanged" items="new Authority, Issuer, Audience" />
+  </DiagramRow>
+</Diagram>
+
+## What changes in PhotoDrop.Api
+
+This is the payoff of Part 6's design. The code does not change. Three configuration values do:
+
+```json
+{
+  "Entra": {
+    "Authority": "https://photodropcustomers.ciamlogin.com/bbbbcccc-1111-dddd-2222-eeee3333ffff/v2.0",
+    "Issuer": "https://bbbbcccc-1111-dddd-2222-eeee3333ffff.ciamlogin.com/bbbbcccc-1111-dddd-2222-eeee3333ffff/v2.0",
+    "Audience": "77778888-cccc-9999-dddd-0000eeee1111"
+  }
+}
+```
+
+| Setting | Workforce value (Part 6) | External value | Why |
+|---|---|---|---|
+| `Authority` | `https://login.microsoftonline.com/TENANT_ID/v2.0` | `https://photodropcustomers.ciamlogin.com/EXTERNAL_TENANT_ID/v2.0` | The discovery document, and with it the signing keys, now live on the tenant's `ciamlogin.com` subdomain |
+| `Issuer` | Same as the authority | `https://EXTERNAL_TENANT_ID.ciamlogin.com/EXTERNAL_TENANT_ID/v2.0` | The issuer Microsoft documents for external tenants uses the tenant **ID** as the subdomain |
+| `Audience` | Part 2's API client ID | EXTERNAL_API_CLIENT_ID | A new registration means a new client ID |
+
+Everything else in Part 6 stands: `MapInboundClaims = false`, RS256, the clock skew, the three policies, and the reading of `oid`, `sub`, `tid` and `azp`. The values inside tokens change in the obvious ways: `tid` is the external tenant's ID, `oid` is the member's object ID in the external tenant (a different value from any account the same person has elsewhere), and `azp` is the new client ID of PhotoDrop Web.
+
+If the API used Microsoft.Identity.Web instead (Part 6's last section), Microsoft's external-tenant tutorial shows the configuration change as the `Instance` value, which becomes `https://photodropcustomers.ciamlogin.com/`, alongside the external tenant ID and the new client ID.
+
+### Checking the change with local test tokens
+
+<Callout label="What was executed">This check ran the real PhotoDrop.Api from Part 6, with the three values above supplied as environment variables (`Entra__Authority`, `Entra__Issuer`, `Entra__Audience`) and Part 6's Development-only local test key. The tokens were minted with Part 6's `New-TestToken.ps1`, using its `-TenantId`, `-Audience` and `-Issuer` parameters. No external tenant was involved: this demonstrates how the API's configuration behaves, not how Entra issues tokens.</Callout>
+
+| Token | Status | `WWW-Authenticate` |
+|---|---|---|
+| `iss` on the tenant-ID host, `aud` = the new API client ID, `Photos.Read` | **200** | none |
+| A Part 6 workforce token (old issuer, old audience) | **401** | `error="invalid_token", error_description="The audience '(null)' is invalid"` |
+| `iss` on the tenant-**name** host (the authority's host), otherwise correct | **401** | `error="invalid_token", error_description="The issuer 'https://photodropcustomers.ciamlogin.com/bbbbcccc-1111-dddd-2222-eeee3333ffff/v2.0' is invalid"` |
+
+The second row shows that moving tenants is a clean break: tokens from the old tenant stop working immediately. The third row is the mistake this section warns about, made on purpose: an issuer written by copying the authority is refused, and the handler names the value it refused.
+
+## Pricing: monthly active users
+
+Microsoft's pricing article for External ID describes the basic billing model as **monthly active users** (MAU): the number of unique external users who authenticate to your tenants within a calendar month. A member counts once in a month whether they sign in once or a hundred times; a member who does not sign in that month does not count. The same article adds that MAUs are **combined across all workforce and external tenants linked to the same subscription**.
+
+For the free allowance, the Azure pricing page for Microsoft Entra External ID says, as read on 30 November 2026 (the page shows no date of its own):
+
+> "The Microsoft Entra External ID core offering is free for the first 50,000 MAUs"
+
+The same page says premium features are add-ons **without** a free tier. Microsoft's pricing article lists the add-ons and how each is billed:
+
+| Add-on | Billed by | Relevant to PhotoDrop because |
+|---|---|---|
+| M2M Authentication | Transaction (each client credentials token request) | The Lumen export script and other machine callers (Part 13). Microsoft's external-tenant overview calls it the **M2M Premium add-on** and says client credentials in External ID require it. Microsoft's own example: one token per hour is about 720 transactions a month. These calls do not count as MAU |
+| SMS phone authentication | Transaction (per SMS verification attempt) | If SMS is used as a second factor |
+| Go-Local | MAU | Only if data must stay in a supported country |
+
+This part quotes no prices beyond the free allowance; they change, and the pricing page is the authority.
+
+A worked example. PhotoDrop for Teams has 12,000 members in March. 7,000 of them sign in at least once that month, through PhotoDrop Web or the AI assistant. The MAU count for March is 7,000, regardless of how many times each signed in, and Microsoft's first billing scenario describes exactly such a case (an external tenant with 10,000 users and no add-ons) as costing nothing while usage is within the free limits. If the developer and test tenants of the next section are linked to the **same** subscription, their sign-ins are added to the count.
+
+Finally, billing needs a link: Microsoft's article says External ID requires an Azure subscription for billing, and shows where to check it (the tenant's **Home** page, **Billing** section). A tenant created through the subscription path in Step 1 is linked already; a trial tenant has to be upgraded.
+
+## One tenant per environment
+
+PhotoDrop will run at least three environments: development, test and production. Each should get **its own external tenant**:
+
+| Environment | Tenant name | Sign-in host |
+|---|---|---|
+| Development | `PhotoDrop Customers Dev` | `photodropcustomersdev.ciamlogin.com` |
+| Test | `PhotoDrop Customers Test` | `photodropcustomerstest.ciamlogin.com` |
+| Production | `PhotoDrop Customers` | `photodropcustomers.ciamlogin.com` |
+
+The reasons come from what a tenant is:
+
+- **Most settings are tenant-wide.** User flows, branding, identity providers, Conditional Access policies, custom attributes and (from Part 9) custom authentication extensions, calls Entra makes to PhotoDrop's own endpoints during sign-in, all belong to the tenant. Trying a new sign-up page or a new attribute in a shared tenant means trying it on real customers. Microsoft's general guidance for test environments makes the same argument for any Entra app: avoid the production tenant when the app needs tenant-wide settings, when configuration changes could disrupt production, or when test users and data cannot be created there.
+- **Test accounts do not belong among customers.** Automated tests need dozens of throwaway accounts with known passwords. In a shared tenant they sit beside real members, appear in exports, and can be found by anyone who can list users.
+- **Administrators differ.** Developers need broad rights in development. Nobody needs them in production. Separate tenants make that separation structural instead of a matter of discipline.
+- **Registrations are separate anyway.** Microsoft's test-environment guidance recommends a separate app registration for test and production even inside one tenant, so each environment already has its own client IDs. Separate tenants simply make the boundary match.
+- **Configuration follows naturally.** Each environment's `appsettings` file (or its deployment settings) carries its own `Authority`, `Issuer` and `Audience`, which is exactly the shape of Part 6's configuration.
+
+The costs are real but manageable: three tenants to keep in step, and MAU counts that combine if they share a subscription. Keeping them in step is best done by scripting the configuration through Microsoft Graph rather than by clicking through the admin center three times; Part 8 starts using Graph against the external tenant.
+
+## Common questions
+
+**Is an external tenant a different product from the Entra ID of the Azure Identity series?**
+No. It is the same identity service in a different configuration, with different defaults and some different features: self-service sign-up, user flows, neutral branding, consumer sign-in methods and MAU pricing. Registrations, scopes, app roles, tokens and validation work as before, which is why Part 6's API needed only configuration changes.
+
+**Why does the issuer use the tenant ID as the subdomain when the authority uses the name?**
+Microsoft's documentation states the two formats but not the reasoning. The practical consequence is what matters: never derive the issuer from the authority. Copy it from the tenant's discovery document, or from the format in Microsoft's tokens overview.
+
+**Can PhotoDrop's members consent to the AI assistant themselves?**
+Not in an external tenant: Microsoft's documentation says customer users cannot consent to permissions, so an administrator grants each client's permissions for everyone. For PhotoDrop that means the AI assistant is approved once, by PhotoDrop, rather than by each member. Part 4 described the registration side of that decision.
+
+**Is a social provider required?**
+No. Email with password or email one-time passcode is enough to launch. Social sign-in reduces friction for people who already have such an account; it also adds a dependency on that provider's app registration and secret, which expire and need rotating like any other.
+
+**Can a studio get its own sign-in page or its own tenant?**
+Not its own tenant: there is one external tenant for all organizations (Part 1's "tenant, twice", and Part 8). A studio that wants its people to use their own company sign-in gets a federated identity provider inside PhotoDrop's tenant; that is Part 12.
+
+**What happens to the people in the workforce developer tenant?**
+Nothing; they were test identities for learning. Ana in the external tenant is a new user object with a new `oid`. Parts 8 and 10 deal with linking real people's identities and existing accounts properly.
+
+**Is 50,000 free MAUs per tenant or per subscription?**
+At the time of writing, the pricing page states the free allowance without saying how it is scoped, and the pricing article says MAUs from all tenants linked to a subscription are combined. Check the pricing page before relying on either reading.
+
+**Should development use the free trial tenant?**
+For learning, yes. For a development environment the team will use for months, no: the trial lasts 30 days, and a tenant created on a subscription is linked for billing from the start.
+
+## Sources
+
+- [Microsoft Entra External ID overview](https://learn.microsoft.com/en-us/entra/external-id/external-identities-overview): external tenants versus B2B collaboration, neutral branding, and the Azure AD B2C end of sale on 1 May 2025
+- [Workforce and external tenant configurations](https://learn.microsoft.com/en-us/entra/external-id/tenant-configurations) and [External ID in external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/overview-customers-ciam): what an external tenant is for
+- [Create an external tenant](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-create-external-tenant-portal): prerequisites, the Tenant Creator role, the 30-day trial, each creation step, the permanent country choice, Go-Local, and finding the tenant ID
+- [Tokens and claims overview](https://learn.microsoft.com/en-us/entra/identity-platform/security-tokens): the `ciamlogin.com` discovery document address and the issuer it returns
+- [Supported features in external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-supported-features-customers): single-tenant registrations, admin-only consent, allowed API permissions, client credentials for v2.0 applications, the `ciamlogin.com` authority, username sign-in preview
+- [Identity providers for external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-authentication-methods-customers): local accounts, one-time passcodes, social and federated providers, `domain_hint`, and changing methods later
+- [Multifactor authentication in external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-multifactor-authentication-customers): the second-factor methods
+- [Create a sign-up and sign-in user flow](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-user-flow-sign-up-sign-in-customers) and [add an application to a user flow](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-user-flow-add-application): the steps, and one user flow per application
+- [Define custom user attributes](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-define-custom-attributes) and [user profile attributes](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-user-attributes): built-in and custom attributes, page layouts, and the b2c-extensions-app
+- [Add Google as an identity provider](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-google-federation-customers): the shape of every social provider setup, including the `ciamlogin.com` redirect URIs; see also the [Facebook](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-facebook-federation-customers) and [Apple](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-apple-federation-customers) guides and [adding a provider to a user flow](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-add-identity-provider-to-user-flow-customers)
+- [Customize hosted page branding](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-customize-branding-customers): the branding tabs, the neutral default, and the preview scheduled for 7 December 2026
+- [Custom URL domains](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-custom-url-domain): signing in on your own domain through a reverse proxy
+- [Register an application](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app): registrations cannot move between tenants, and admin consent in external tenants
+- [Role-based access control for apps in external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-use-app-roles-customers): creating and assigning app roles
+- [Tutorial: build and secure an ASP.NET Core web API](https://learn.microsoft.com/en-us/entra/identity-platform/tutorial-web-api-dotnet-core-build-app): the `ciamlogin.com` instance for Microsoft.Identity.Web in external tenants
+- [External ID pricing](https://learn.microsoft.com/en-us/entra/external-id/external-identities-pricing): the MAU definition, combining MAUs across linked tenants, add-ons and their billing, the subscription requirement
+- [Microsoft Entra External ID pricing](https://azure.microsoft.com/en-us/pricing/details/microsoft-entra-external-id/): the free allowance for the first 50,000 MAUs, and add-ons without a free tier (read on 30 November 2026)
+- [Set up a test environment for your app](https://learn.microsoft.com/en-us/entra/identity-platform/test-setup-environment): when to use a separate tenant, and separate registrations per environment
+
+## What comes next
+
+PhotoDrop's members now have a home directory, and PhotoDrop's API trusts it. What the directory does not know is anything about Lumen Studio, Harbor & Pine Agency, or who is an Owner where. **Part 8** builds that side: one directory for every organization, memberships and roles in PhotoDrop's own database, and the link between a person's identity in the external tenant and their PhotoDrop user record, through the one claim that never changes.

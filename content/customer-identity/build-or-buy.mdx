@@ -1,0 +1,369 @@
+---
+title: "Build or buy: what an identity provider really does for you"
+date: 2026-11-30
+status: written
+minutes: 28
+order: 14
+lead: "Every earlier part leaned on an identity provider that simply did things: showed a sign-in page, stored passwords, signed tokens, rotated keys. This part opens that box for the last time. It lists the whole job an identity provider does and what goes wrong when each piece is done badly, shows what hosting your own OAuth and OpenID Connect server leaves you owning day to day, and then gives a way to choose a provider that starts from your own requirements instead of a feature list, worked through for PhotoDrop: bcrypt passwords, a custom claim, federation per organization, AI assistants as clients, data residency, pricing models, and a plan for leaving."
+---
+
+Thirteen parts built PhotoDrop for Teams on Entra External ID. Along the way, a lot of sentences began with "Entra does": Entra shows the sign-in page, Entra stores the password, Entra signs the token, Entra calls your endpoint to add `photodrop_uid`. Each of those sentences hides work, and someone has to do that work. When you use a managed identity provider, its operator does. When you host your own, you do.
+
+Sooner or later someone on a team suggests running a home-grown OAuth server, on the grounds that the library is free. Sometimes that is the right call. More often the person saying it has seen one slice of the job (issuing tokens) and not the rest. This part makes the whole job visible, so that the decision can be made with eyes open, in either direction.
+
+It is a part about **judgement, not vendors**. It names one or two examples of each kind of option so that the categories are concrete, but it does not compare or rank products, and it quotes no prices. Prices change every year; the method for deciding does not.
+
+## Three ways to get an identity provider
+
+"Build or buy" is really a choice between three options, and the middle one is the one people forget:
+
+| Option | What you get | What you run | Examples |
+|---|---|---|---|
+| **A library** inside your own app | Code that speaks the OAuth and OpenID Connect protocols: endpoints such as `/authorize` and `/token`, token signing, discovery | Everything else: the user database, password storage, every page a person sees, MFA, recovery, hosting, monitoring | An open-source protocol library you embed in your own web app, focused only on the protocol side |
+| **A self-hosted server** | A complete identity product: sign-in pages, an admin console, user storage, federation, MFA | The servers, the database behind them, upgrades, backups, scaling, security patches | A self-hosted open-source identity server that you install and run |
+| **A managed service** | The same complete product, operated by someone else | Configuration, your integration, and your own endpoints that it calls | Microsoft Entra External ID, used throughout this topic |
+
+Writing an identity provider from nothing, with no library, is a fourth option in theory. It is left out because nobody should do it: the protocols are full of small, security-critical details that libraries exist to get right.
+
+The library and the self-hosted server are both "building" in the sense that matters: **you operate it**. The difference is how much of the product comes in the box. With a library you write the sign-in page; with a server you theme one. Either way, when it is down at three in the morning, it is your pager that rings.
+
+<Callout label="The layer that is always yours">Whichever option is chosen, layer 2 authorization from Part 1 stays in PhotoDrop's own code. No identity provider knows that Ana is an Editor at Lumen Studio and a Viewer at Harbor & Pine; that is PhotoDrop's data (Part 8), checked in PhotoDrop's API (Part 11). "Buy" never means buying all of identity. It means buying the half that proves who someone is.</Callout>
+
+## The whole job, piece by piece
+
+Here is everything an identity provider does for a product like PhotoDrop, with what goes wrong when it is done badly. Each row is something you own if you host your own, and something you must check if you buy.
+
+| Responsibility | What it involves | When it is done badly |
+|---|---|---|
+| **Sign-in and sign-up pages** | Forms, error messages, branding, translations, accessibility, mobile layouts | People cannot sign in; error messages reveal which email addresses have accounts (called **account enumeration**) |
+| **Credential storage** | Hashing passwords with a slow, salted algorithm; raising the cost over time; rejecting known-breached passwords | A database leak turns into cracked passwords, which people reuse elsewhere |
+| **Multifactor authentication (MFA)** | Enrolling methods (one-time codes, authenticator apps, passkeys), storing their secrets, asking at the right moments | Accounts protected by a password alone; or MFA so awkward that support switches it off |
+| **Account recovery** | Reset emails, single-use expiring links, recovery codes, a support process | Recovery becomes the easiest way in: an attacker resets the password instead of guessing it |
+| **Sessions and single sign-on** | The identity provider's own session cookie, sign-out, "sign out everywhere" | People stay signed in on shared computers; sign-out does not really sign out |
+| **Token issuance** | Building ID, access and refresh tokens with the right claims, lifetimes and audiences | Tokens with the wrong `aud`, no expiry, or claims nobody checked |
+| **Signing keys** | Generating, storing and rotating the private key; publishing public keys in the JWKS | A leaked private key lets an attacker mint a valid token for **any** person |
+| **Refresh tokens** | Lifetimes, rotation, detecting a stolen one, revoking on password change | A stolen refresh token works for months, silently |
+| **Protocol correctness** | Exact redirect URI matching, PKCE enforcement, `state` and `nonce`, single-use codes | Codes or tokens sent to an attacker's address; replayed sign-ins |
+| **Client registration** | Recording each client app, its redirect URIs, its credentials; possibly letting clients register themselves | Unknown apps receive tokens; stale registrations with live secrets pile up |
+| **Consent** | Showing what an app is asking for, recording grants, letting people withdraw them | People approve things they did not understand; grants that can never be taken back |
+| **Federation** | Trusting customers' own identity providers over OpenID Connect or SAML, including their key rollovers | One studio's sign-in breaks the day its certificate changes |
+| **Extensibility** | Calling your code during sign-in or token issuance (Part 9) | Sign-in fails whenever your endpoint is slow |
+| **Abuse protection** | Rate limits, lockout, bot detection on sign-up, defences against guessing and stuffing | Accounts taken over in bulk; or lockout rules that let anyone lock everyone out |
+| **User lifecycle** | Creating, disabling and deleting accounts; an admin API; audit logs | Former members who can still sign in; no record of who changed what |
+| **Availability** | Running sign-in as a service that every other service depends on | An outage means **nobody** can sign in to anything |
+| **Compliance** | Where data is stored, how long logs are kept, deletion and export requests, certifications | No evidence when a customer's security questionnaire or an auditor asks |
+| **Patching and review** | Following security advisories for the code and everything under it; regular testing | A known vulnerability stays open for months |
+
+Three of those rows deserve a closer look, because their failure is not just an outage but a breach.
+
+**Signing keys.** Part 6 showed that PhotoDrop's API trusts any token signed by the identity provider's key and carrying the right issuer and audience. Whoever holds that private key can therefore produce a token for Ravi, Owner at Lumen Studio, without knowing anything about Ravi. The key is the most valuable secret in the whole system, more valuable than any password, because it unlocks every account at once.
+
+**Credential storage.** Part 10 dealt with PhotoDrop's bcrypt hashes. bcrypt is deliberately slow, so that someone who steals the hashes can only try a limited number of guesses per second. A provider that used a fast hash, or no salt, would turn a database leak into a list of real passwords, and because people reuse passwords, the damage spreads to other sites.
+
+**Recovery.** Every account has two doors: the sign-in page and the "forgot password" link. Attackers go to whichever is weaker. A reset link that never expires, or a support desk that resets MFA for anyone who sounds convincing on the phone, undoes everything the sign-in page does well.
+
+## What self-hosting leaves you owning, day to day
+
+The table above lists responsibilities. Self-hosting turns each one into recurring work with a schedule. Here are the eight that surprise teams most, written as the tasks someone actually does.
+
+### Key rotation
+
+A signing key should not live forever: the longer it exists, the more chances it has to leak, and if it ever does leak you need a practised way to replace it fast. Rotation is a careful dance, because PhotoDrop's API caches public keys (Part 6) and tokens signed with the old key are still in circulation:
+
+```text
+Day 0   Generate key B (store the private half in a key vault or HSM, never on disk).
+        Publish B's public key in the JWKS next to key A. Keep signing with A.
+Day 1   Every API has refreshed its cached JWKS and now knows both A and B.
+        Start signing new tokens with B.
+Day 2   The last tokens signed with A have expired (access tokens last about an hour,
+        but check your longest-lived signed token, such as an ID token kept by a client).
+        Remove A from the JWKS. Destroy A's private half.
+```
+
+You also need the emergency version of the same procedure: the private key has leaked, and you must remove it **now**, accepting that every token signed with it stops working immediately and every person signs in again.
+
+With a managed provider this is the operator's job. Microsoft's documentation says Entra's signing keys roll over periodically, with no set or guaranteed time between rolls, and can be rolled immediately in an emergency; what it asks of you is that your API fetches keys from the metadata and follows the `kid` in each token, which JWT bearer authentication in ASP.NET Core already does (Part 6). That division is the whole point: one side rotates, the other side follows.
+
+### The sign-in and consent pages
+
+With a library, you design and build every page a person sees: sign-in, sign-up, "check your email", password reset, MFA enrolment, MFA challenge, the consent screen for AI assistants, every error state, in every language you support. Then you keep them accessible and working on every browser, and you test that none of them leak whether an email address has an account.
+
+With a self-hosted server you get working pages and customize their templates; the cost moves to keeping your customizations working across upgrades. With a managed service you configure branding (Part 7) and accept its limits.
+
+### Refresh token rotation and reuse detection
+
+A refresh token is long-lived (Part 5), so stealing one is worth a lot. The defence recommended by the OAuth security best current practice (RFC 9700) is **rotation with reuse detection**:
+
+1. Every time a client uses a refresh token, the server issues a **new** refresh token and marks the old one as used.
+2. The server remembers that both belong to the same **family**: the chain of refresh tokens that grew from one sign-in.
+3. If an **already used** refresh token ever comes back, someone has a copy. The server cannot tell whether the thief or the real client is presenting it, so it revokes the **whole family**. Both parties lose access, and the real person signs in again.
+
+<Diagram title="Refresh token rotation with reuse detection">
+  <DiagramRow>
+    <DiagramNode title="Sign-in" sub="family F starts" items="refresh token R1 issued" />
+    <DiagramArrow label="client uses R1" />
+    <DiagramNode title="Rotation" sub="R1 marked used" items="R2 issued, same family" />
+    <DiagramArrow label="thief replays R1" />
+    <DiagramNode title="Reuse detected" sub="R1 was already used" items="revoke all of family F" />
+  </DiagramRow>
+</Diagram>
+
+Self-hosting means building that state machine and its storage, deciding how long used tokens are remembered, and handling the awkward edge case where a real client sends the same refresh token twice because a network response was lost.
+
+A managed provider makes these choices for you, and you should know which ones it made. Microsoft's documentation for its identity platform states that refresh tokens replace themselves with a fresh token on every use, that old refresh tokens are **not** revoked when used, and that the client should delete the old one securely. It also lists events that do revoke refresh tokens, such as a person changing their password or an administrator revoking a person's sessions. Whatever the provider, read that page before deciding how long PhotoDrop's web app keeps refresh tokens and where it stores them.
+
+### Brute-force and credential-stuffing protection
+
+Two different attacks hit every sign-in page:
+
+- **Brute force**: many password guesses against one account.
+- **Credential stuffing**: one guess each against many accounts, using email and password pairs leaked from **other** sites. It works because people reuse passwords, and it looks like a trickle of ordinary failed sign-ins spread across thousands of accounts and addresses.
+
+Defending against both means rate limits per account and per network address, a lockout that slows attackers without letting a stranger lock a real person out (a lockout that anyone can trigger is itself an attack), checking new passwords against lists of breached ones, detecting automated sign-ups, and encouraging MFA. NIST's digital identity guidelines (SP 800-63B) describe rate limiting and breached-password checks as baseline expectations for anyone storing passwords.
+
+Self-hosting means building, tuning and monitoring all of that. With Entra External ID, the supported-features comparison lists smart lockout, the global banned password list and custom banned passwords as supported in external tenants; your job becomes configuring them and watching the sign-in logs.
+
+### MFA and recovery
+
+Self-hosting MFA means storing authenticator secrets encrypted, implementing one-time code checks with replay protection, paying for and protecting SMS delivery if you offer it, supporting passkeys, and designing recovery for the person who lost their phone. Recovery is the hard part: every recovery path is a way around MFA, so each one has to be at least as strong as what it bypasses.
+
+### Client registration
+
+Part 4 showed three ways an identity provider learns about a client app: pre-registration, Dynamic Client Registration (RFC 7591) and Client ID Metadata Documents. Self-hosting means building whichever you offer, plus the tools around them: an admin screen to register and disable clients, secure storage of client secrets, validation of redirect URIs, and a way to find and remove registrations nobody uses.
+
+If you offer the open-ended options, you also inherit their risks:
+
+- **Dynamic registration** lets anyone on the internet create a client. You need rate limits, a policy for what self-registered clients may request, and cleanup.
+- **Metadata documents** make your server fetch a URL chosen by a stranger. The current Internet-Draft warns implementers about server-side request forgery (an attacker steering your server into fetching internal addresses) and recommends showing the client's hostname on the consent screen, so that a look-alike domain is easier to spot.
+
+### Patching and security reviews
+
+A self-hosted identity provider is internet-facing, security-critical software with dependencies of its own. Someone has to watch security advisories for the library or server, its runtime, its database driver and its container image; upgrade promptly; re-run tests after each upgrade; and commission an independent security test now and then. The protocols also move: OAuth 2.1 consolidates a decade of lessons, and RFC 9700 was published in 2025 with new recommendations. A self-hosted provider is only as current as the last time someone updated it.
+
+### Compliance evidence
+
+Customers like Lumen Studio send security questionnaires. Auditors ask for evidence. With self-hosting, your identity system is inside the scope of every audit: you produce the access logs, the key-management procedure, the backup tests, the record of who could read the user database, the data-deletion process, and the proof that all of it actually happened. With a managed provider, much of that evidence comes from the operator's own certifications and reports, and your evidence covers only how you configured and used it.
+
+### What that adds up to
+
+Put on a calendar, self-hosting looks like this:
+
+| How often | Task |
+|---|---|
+| Every day | Watch sign-in failure rates, lockouts and error logs; respond to alerts |
+| Every week | Review security advisories; apply urgent patches |
+| Every month | Routine upgrades; review new and stale client registrations; check backups restore |
+| Every few months | Rotate signing keys; review admin access; test the emergency key-rotation runbook |
+| Every year | Independent security test; audit evidence; disaster-recovery exercise |
+| Whenever a customer asks | Configure or fix a federation; answer a security questionnaire |
+
+None of this is impossible. It is a standing commitment of skilled time, and it has to be weighed against what a managed provider costs, including what it costs in flexibility.
+
+## Choosing by requirements, not by feature list
+
+Every identity product's website says it supports OpenID Connect, MFA and federation. Those words are true and nearly useless for choosing, because the details that decide whether a product fits **your** situation are never on a feature list: can it import **these** password hashes, call **this** endpoint during issuance, federate with **this** customer, register **these** clients?
+
+A requirements-first evaluation turns that around:
+
+1. **Write the requirements as questions with yes-or-no answers**, in your own product's terms. "Supports migration" is not a requirement; "keeps working passwords for existing bcrypt accounts without forcing a reset" is.
+2. **Mark each one must-have or nice-to-have.** A missing must-have ends the evaluation of that option, however good the rest is.
+3. **Accept only evidence**: a page of official documentation that says so, or a small proof of concept you ran yourself. A sales conversation is not evidence. Record the link and the date, because documentation changes.
+4. **Write down what each answer costs you**: a "yes, if you build an endpoint" is different from a plain "yes".
+5. **Model the price with your own numbers**, under the provider's pricing model, including growth.
+6. **Write the exit plan before you sign**, while you still have choices.
+
+### The checklist
+
+| Area | Questions to answer | Evidence that counts |
+|---|---|---|
+| Existing passwords | Can existing hashes be imported, and in which formats? If not, is there a sign-in hook to migrate them just in time? What happens to people who never sign in? | Migration documentation; a test import or a test migration of a few accounts |
+| Custom claims | Can your own data (such as `photodrop_uid`) be added to tokens? How does the provider call you, with what timeout, and what happens if you are down? | Extension documentation; a proof of concept measuring added latency |
+| Federation per customer | OpenID Connect? SAML? How many connections? How is the right one chosen for each person? Who handles the customer's key rollover? | Federation documentation; one test federation with a sandbox identity provider |
+| Client registration | Pre-registration only, or Dynamic Client Registration, or Client ID Metadata Documents? Multi-tenant clients? | Documentation; the provider's discovery document (does it list a `registration_endpoint`?) |
+| MFA and recovery | Which methods, at sign-in and at recovery? Who pays for SMS? | Supported-methods documentation |
+| Machine callers | Client credentials supported? Priced differently? | Pricing documentation |
+| Data residency | Where are identities stored? Chosen per tenant? Can it change later? Which parts are processed elsewhere? | Data residency documentation |
+| Limits | Rate limits, extension timeouts, maximum users, maximum registrations | Service limits documentation |
+| Pricing model | Per monthly active user, per token, or flat? What counts as "active"? What are the add-ons? | Pricing documentation; your own volume model |
+| Lock-in and exit | Can password hashes be exported? Which parts of your integration are standard protocols, and which are proprietary? | Export and API documentation; the list of everything you would have to rebuild |
+
+## Worked example: PhotoDrop's requirements
+
+Here is that checklist filled in for PhotoDrop for Teams. For each requirement it shows what a self-hosted option implies, and what the evidence says for the managed provider this topic uses, checked against Microsoft Learn on 30 November 2026. The point is the method: the same questions work against any provider.
+
+### 1. Existing bcrypt passwords keep working
+
+**PhotoDrop's requirement (must-have):** people with existing PhotoDrop accounts keep their passwords. Forcing every one of them to reset would lose a share of them for good.
+
+**Self-hosted:** the easiest case. You control the password store, so you can import the bcrypt hashes as they are, verify them with a bcrypt implementation, and re-hash each password into your preferred format the next time its owner signs in successfully. Nothing about the old format blocks you.
+
+**Managed, evidence for Entra External ID:** Microsoft's migration guide for external tenants describes two ways to bring passwords across. If you have plaintext passwords, set them while creating the accounts. If you do not, create the accounts with a random password and a migration flag, then use the `OnPasswordSubmit` custom authentication extension: at sign-in, Entra sends the typed password (encrypted) to your endpoint, your endpoint checks it against the old bcrypt hash, and on success Entra stores the password and clears the flag. The guide does not describe importing existing hashes. That is Part 10's just-in-time migration.
+
+**What the answer costs:** a migration endpoint to build, secure and keep running for the whole coexistence period; accounts created in advance; and a plan for people who never sign in during that period. The old database stays authoritative for passwords until the migration window closes.
+
+### 2. Every access token carries `photodrop_uid`
+
+**PhotoDrop's requirement (nice-to-have, strongly wanted):** PhotoDrop's API can find its own user id in the token without a lookup (Part 9).
+
+**Self-hosted:** you write the code that builds the token, so adding a claim is a few lines. You also own its failure modes, which are the same as a managed provider's: what happens when the database behind the claim is slow?
+
+**Managed, evidence for Entra External ID:** the supported-features comparison lists the `OnTokenIssuanceStart` event (a custom claims provider) as supported in external tenants. Entra calls PhotoDrop's REST endpoint while issuing the token and adds the claims it returns.
+
+**What the answer costs:** an endpoint on the critical path of every sign-in, with timeouts and throttling limits set by the provider (Part 9 covers what happens when it fails). Microsoft documents those limits on a separate service-limits page, which is exactly the kind of page this method asks you to read before deciding.
+
+### 3. Harbor & Pine signs in with its own identity provider
+
+**PhotoDrop's requirement (must-have for larger studios):** federation per organization, over OpenID Connect or SAML (Part 12).
+
+**Self-hosted:** a library usually gives you the protocol pieces for being an OpenID Connect provider; being a **client** of each customer's provider, and handling SAML, are separate pieces you add. A full self-hosted server typically includes identity brokering for both. Either way, you own each customer's connection: their metadata, their key rollovers, and the support call when their side changes.
+
+**Managed, evidence for Entra External ID:** the supported-features comparison lists OpenID Connect federation and SAML/WS-Fed federation as supported in external tenants, for both sign-in and sign-up.
+
+**What the answer costs:** each federation is a long-term relationship with a customer's IT team, whoever hosts the identity provider. The questions left to answer are how many connections are allowed, how each person is routed to the right one, and whether a customer's administrator can set it up without PhotoDrop's engineers.
+
+### 4. AI assistants can connect
+
+**PhotoDrop's requirement (must-have, growing):** members connect AI assistants made by other companies. Part 4 described the three registration models: pre-registration, Dynamic Client Registration (DCR) and Client ID Metadata Documents (CIMD).
+
+**Self-hosted:** you can offer any of the three, including the open-ended ones, and you inherit their risks as described above: spam registrations for DCR, server-side request forgery and look-alike domains for CIMD.
+
+**Managed, evidence for Entra External ID:**
+
+- App registrations in an external tenant are always single-tenant, according to the supported-features comparison. Each client is registered inside PhotoDrop's own tenant.
+- Microsoft's documentation for MCP servers on Azure App Service states that Microsoft Entra ID does not support Dynamic Client Registration, and that the client must be preconfigured with a client ID instead.
+- The workforce discovery document at the time of writing lists no `registration_endpoint`.
+- Client ID Metadata Document support in Entra ID is documented as a **public preview**, aimed at AI agents connecting to MCP servers, with narrower capabilities than the specification. Part 4 walks through those details. Microsoft's own advice on that page is to prefer pre-registration whenever possible, and at the time of writing the documentation does not say that the preview is available in external tenants.
+- In an external tenant, only an administrator can consent on behalf of the organization, so PhotoDrop's own admin grants each assistant's access to `Photos.Read`.
+
+**What the answer costs:** PhotoDrop pre-registers each assistant product, one registration per product (Part 4), with the assistant maker's redirect URIs, and grants consent itself. That is a manual onboarding step per assistant, and it is also a control: PhotoDrop decides which assistants may connect at all. If PhotoDrop wanted any assistant to connect without onboarding, this requirement would push it towards an option that offers CIMD generally available in the kind of directory its members live in, and towards owning the policy for which clients are acceptable. The evidence step also says when to look again: a preview today may be generally available next year, so the sheet records the date of each answer.
+
+### 5. Identity data stays in the right region
+
+**PhotoDrop's requirement (must-have for some studios):** member identities stored in a known geography.
+
+**Self-hosted:** you choose the region of the database, but also of backups, logs, the email and SMS services that send codes, and the support tools people use to look accounts up. Each one is a place personal data goes.
+
+**Managed, evidence for Entra External ID:** Microsoft's data residency page says that when you create an external tenant you choose its location (shown as Country/Region), that a tenant's location cannot be changed after it is set, and that the selection maps to a geo-location such as North America or Europe, Middle East and Africa. An optional, paid Go-Local add-on stores data at rest in a selected country, currently Australia or Japan. The same page lists, component by component, where data is stored, and not every component follows the tenant's geography; that table is the one to read.
+
+**What the answer costs:** the region is decided when the production tenant is created and cannot be revisited, so it belongs in the decision before anything is built. A studio that needs a geography PhotoDrop's tenant does not offer is a requirement no configuration change will fix.
+
+### 6. The pricing model fits how PhotoDrop is used
+
+This is the step where teams most often compare the wrong thing. The **model** matters more than the price, because the model decides which of your growth plans become expensive.
+
+| Model | You pay for | Cheap when | Expensive when |
+|---|---|---|---|
+| **Per monthly active user (MAU)** | Each distinct person who signs in during a month | Each person is very active (many requests, one bill) | Many people sign in rarely: one email campaign that wakes up dormant accounts counts each of them |
+| **Per token or per authentication** | Each token request or sign-in | Few, long sessions | Clients that refresh often, such as AI assistants and always-on services |
+| **Flat or tiered** | A fixed amount up to a limit | Usage is predictable and inside a tier | You cross a tier boundary, or pay for a tier you do not use |
+| **Self-hosted** | Servers, storage and, above all, people's time | You already run similar infrastructure with spare skilled staff | The on-call, patching and audit work from the calendar above lands on a small team |
+
+To compare models, count **units**, not money. Here is PhotoDrop's own estimate (invented numbers, for the method only):
+
+| Usage | Monthly active people | Token requests per month |
+|---|---|---|
+| Members using the web app, about three token requests a day on six days a month | 18,000 | about 324,000 |
+| Members whose AI assistant refreshes hourly for eight hours a day, twenty days a month | 2,000 (already counted above) | about 320,000 |
+| Studios' nightly export scripts, one token per night | none | about 1,200 |
+| An email campaign that brings 30,000 dormant individual accounts back once | 30,000 more | about 30,000 more |
+
+Under a per-MAU model, AI assistants cost almost nothing extra, because the people using them are already counted, while the email campaign more than doubles the month's count. Under a per-token model it is the other way round: the campaign is cheap, and the assistants roughly double the bill. Neither model is better; one of them matches PhotoDrop's plans and the other punishes them.
+
+**Evidence for Entra External ID** (model only, no prices): Microsoft's pricing page describes a basic billing model based on monthly active users, counted as unique external users who authenticate within a calendar month, with a free tier, plus optional add-ons with their own billing models. Two of them matter here: SMS phone authentication is charged per transaction, and the M2M Authentication add-on (the M2M Premium add-on that Part 13 requires for client credentials) charges per client-credentials token request in external tenants. Microsoft's own example counts an always-on service that refreshes its token hourly as about 720 transactions a month. So Part 13's export scripts are billed differently from Part 8's members, which is exactly what a volume model should surface.
+
+Questions to put to any provider's pricing page: does a silent token refresh count as activity? Are administrators counted? Is there a charge per federation connection, per custom domain, per extension call? What does the free allowance cover?
+
+### 7. Lock-in and the exit plan
+
+Every identity provider creates some lock-in. The goal is not to avoid it but to know its size before signing. List every asset, where it lives, and what moving would cost:
+
+| Asset | Where it lives with a managed provider | What leaving costs | What reduces the cost now |
+|---|---|---|---|
+| Password hashes | Inside the provider | If hashes cannot be exported, every password user resets, moves to a passwordless method, or is migrated just in time against the old provider | Encourage passkeys and one-time codes; check the export question before signing |
+| The person's identifier | `oid` in the provider, stored as `EntraObjectId` (Part 8) | Every person gets a new identifier at the new provider; every link must be re-made | Keep PhotoDrop's own `Users.Id` as the key everywhere (which is what `photodrop_uid` is) |
+| Federations | Configured per customer | Each studio's IT team reconfigures its side | Keep a register of every federation and its contact |
+| Client registrations | In the tenant | Every client, including each AI assistant maker, gets a new client ID and redirect setup | Standard OAuth and OpenID Connect only in clients; no provider-specific SDK features in third-party flows |
+| Custom claims and extensions | Your endpoints, called through provider-specific events | Rewrite the glue for the new provider's hooks | Keep the logic in your own API; keep the provider-facing adapter thin |
+| Sign-in pages and branding | Provider configuration | Rebuild | Keep brand assets and text in your own repository |
+
+On the password question, the evidence for Entra is worth stating precisely. Microsoft Graph's documentation for a user's password profile describes setting a password when creating or updating a user; it describes no way to read one back, and the migration guide describes no export of hashes. The supported-features comparison also shows that the resource owner password credentials flow is not supported in external tenants. So any future just-in-time migration **out** of an external tenant would need another way to check a typed password against Entra; that is a question to settle before relying on it, not after.
+
+The strongest protection against lock-in is the one this topic has used from the start: **standard protocols at every boundary**. PhotoDrop's API validates ordinary JWTs against a discovery document (Part 6). Its clients run the ordinary authorization code flow with PKCE (Part 5). Its organizations and roles live in its own database (Part 8). Moving providers would be work, but it would be configuration and migration work, not a rewrite.
+
+### The evidence sheet
+
+Filled in, PhotoDrop's sheet records evidence, not a ranking:
+
+| Requirement | Priority | Self-hosted (library or server) | Managed: Entra External ID | Cost of the answer |
+|---|---|---|---|---|
+| Keep bcrypt passwords | Must | Yes: import hashes directly | Yes: just-in-time with `OnPasswordSubmit`; hash import not documented | A migration endpoint for the coexistence period |
+| `photodrop_uid` in tokens | Want | Yes: your code | Yes: custom claims provider | An endpoint on the sign-in path |
+| OIDC and SAML federation per studio | Must | Server: usually built in; library: extra work | Yes, both documented | A relationship per studio either way |
+| AI assistants as clients | Must | Any model, with its risks | Pre-registration; DCR not supported; CIMD in public preview, external tenants not documented | Onboarding per assistant product |
+| Data in a chosen geography | Must | You choose everything | Chosen at tenant creation, cannot change | Decide before building |
+| Pricing fits usage | Must | Staff time dominates | MAU base; client credentials and SMS per transaction | Model with PhotoDrop's numbers |
+| Exit plan | Must | You hold everything | Hashes not exportable per the docs found | Prefer passwordless; own the user key |
+| Operating it | Must | The calendar above | Configuration and monitoring | People |
+
+The decision that comes out of a sheet like this belongs to the team, with the reasons written down next to it. What the sheet prevents is the decision being made on a feature list, or on the word "free".
+
+## When building is the right answer
+
+Hosting your own identity provider is a reasonable choice when at least one of these is true and the team can staff the calendar above:
+
+- **A must-have requirement no managed provider meets**, verified by the evidence step, not assumed.
+- **Identity is the product**, or so close to it that its flexibility is a competitive need.
+- **Regulation or a customer contract** requires running it in an environment no provider offers.
+- **The organization already operates** security-critical, internet-facing services with on-call security staff, so the marginal cost is small.
+
+And buying is the usual answer when none of those apply, which for most products, PhotoDrop included, is the common case. Even then, the half of the job that is about **access** (organizations, memberships, roles, and the checks of Part 11) stays in your own code, because only you know what your data means.
+
+## Common questions
+
+**An open-source identity library is free. Isn't self-hosting the cheaper option?**
+The licence is free; the job is not. The cost of self-hosting is mostly people's time: building the pages, rotating keys, patching, monitoring, answering audits, and being on call for the one service every other service depends on. Compare that time, honestly estimated, with the managed provider's price under your own usage numbers.
+
+**Can't PhotoDrop just use its existing user table, check the password and issue its own JWTs?**
+It can, and at that moment it has built an identity provider, with every row of the responsibility table attached: signing keys and their rotation, refresh tokens, abuse protection, MFA, recovery, client registration for AI assistants, and federation for studios. Teams that start this way usually discover the rows one incident at a time.
+
+**What is the difference between a library and a self-hosted server?**
+A library gives you protocol code to put inside your own application; you build the user store, the pages and everything else around it. A self-hosted server is a complete identity product that you install and operate. Both are "build" in the sense that you run them and patch them.
+
+**If PhotoDrop buys, does it still need people who understand identity?**
+Yes. Someone must configure the tenant, register the APIs and clients correctly (Parts 2 to 4), validate tokens properly in the API (Part 6), build the extensions (Parts 9 and 10), and own layer 2 authorization (Part 11). A managed provider removes the operational half of the job, not the understanding.
+
+**Why does the pricing model matter more than the price?**
+Because the model decides which of your plans get expensive. A per-user model punishes reactivating dormant accounts; a per-token model punishes chatty clients such as AI assistants. The same product can look cheap or expensive depending on which way it grows.
+
+**Is lock-in unavoidable?**
+Some is. The question is its size. Keeping your own user identifier as the primary key, using only standard protocols at the boundaries, keeping custom logic in your own API, and moving people towards passwordless methods all make a future move a migration rather than a rewrite.
+
+**Should the state of Client ID Metadata Document support decide the matter?**
+Only if open-ended connection by unknown assistants is a must-have, and then only on evidence of support that is generally available where PhotoDrop's members are. Pre-registration is slower to onboard but gives PhotoDrop a clear list of which assistants may act for its members. If CIMD is a must-have, remember that offering it also means owning the policy for which clients to accept and the risks of fetching their documents.
+
+**If a managed provider is breached, whose problem is it?**
+Both. The operator is responsible for its platform; you remain responsible to your own customers for choosing it, configuring it and responding. That is why the evaluation asks for evidence such as security certifications and incident history, and why your own API still validates every token as if nothing upstream could fail.
+
+## Sources
+
+- [Supported features in workforce and external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-supported-features-customers): single-tenant registrations, admin-only consent, federation types, custom authentication extension events, password protection and the unsupported password credentials flow in external tenants
+- [Migrate users and credentials to External ID](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-migrate-users) and [just-in-time password migration](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-migrate-passwords-just-in-time): the migration options and the `OnPasswordSubmit` flow
+- [Custom claims provider overview](https://learn.microsoft.com/en-us/entra/identity-platform/custom-claims-provider-overview): adding your own claims during token issuance
+- [External ID service limits](https://learn.microsoft.com/en-us/entra/external-id/customers/reference-service-limits): the limits that apply to extensions
+- [OpenID Connect federation in external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-custom-oidc-federation-customers) and [SAML/WS-Fed federation](https://learn.microsoft.com/en-us/entra/external-id/direct-federation)
+- [Configure MCP server authorization in Azure App Service](https://learn.microsoft.com/en-us/azure/app-service/configure-authentication-mcp): Entra ID does not support Dynamic Client Registration
+- [Client ID Metadata Documents in Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/agent-id/client-id-metadata-documents): public preview status, limitations, and the advice to prefer pre-registration
+- [Microsoft Entra ID and data residency](https://learn.microsoft.com/en-us/entra/fundamentals/data-residency): choosing an external tenant's location, the Go-Local add-on, and per-component storage
+- [External ID pricing](https://learn.microsoft.com/en-us/entra/external-id/external-identities-pricing): the MAU billing model and transaction-based add-ons (structure only)
+- [Signing key rollover](https://learn.microsoft.com/en-us/entra/identity-platform/signing-key-rollover): no set schedule, emergency rollover, and what validating apps must do
+- [Refresh tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens): replacement on use, old tokens not revoked, revocation events
+- [Smart lockout](https://learn.microsoft.com/en-us/entra/identity/authentication/howto-password-smart-lockout): how lockout resists guessing without locking out the real person
+- [passwordProfile resource type](https://learn.microsoft.com/en-us/graph/api/resources/passwordprofile?view=graph-rest-1.0): passwords are set, not read
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://www.rfc-editor.org/rfc/rfc9700): refresh token rotation and reuse detection
+- [RFC 7591: Dynamic Client Registration](https://www.rfc-editor.org/rfc/rfc7591) and [the Client ID Metadata Document draft](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/): including its security considerations on request forgery and phishing
+- [RFC 7517: JSON Web Key](https://www.rfc-editor.org/rfc/rfc7517): the key sets that rotation updates
+- [NIST SP 800-63B: Authentication and Authenticator Management](https://pages.nist.gov/800-63-4/sp800-63b.html): password storage, rate limiting and breached-password checks
+
+## What comes next
+
+Whatever runs the identity provider, sign-in will sometimes fail. **Part 15** is the field guide for those moments: every failure sorted by where it appears, from the `/authorize` page to a refresh token that stops working weeks later, with the Entra error codes worth recognizing and a checklist for finding the cause quickly.

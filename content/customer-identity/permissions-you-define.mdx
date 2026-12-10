@@ -1,0 +1,602 @@
+---
+title: "Permissions you define: scopes, app roles and consent for your own API"
+date: 2026-11-30
+status: written
+minutes: 28
+order: 3
+lead: "A token addressed to PhotoDrop's API still says nothing about what the calling app may do. This part gives the API permissions of its own: the delegated scopes Photos.Read and Photos.Write for apps acting for a person, and the app role Photos.Export for apps acting as themselves. It covers how consent works for permissions you invented, what the consent screen shows and where its words come from, assigning app roles to apps and to people, how scp and roles appear in your own API's tokens, what the .default scope means when the API is yours, and why the roles PhotoDrop cares about most, Owner, Editor and Viewer, must not be Entra app roles at all."
+---
+
+[Part 2](/notes/customer-identity/your-api-as-a-resource) registered PhotoDrop's API as a resource. It now has a name (`api://API_CLIENT_ID`), a token format (v2.0) and a firm rule: refuse any token addressed to someone else. A token addressed to it can now be checked for authenticity. What such a token cannot yet say is **what the calling app is allowed to do**.
+
+[Azure Identity Part 5](/notes/azure-identity/api-permission) explained permissions from the client's side: the mail reader asked for `Mail.Read`, an administrator consented, and the permission appeared in the token's `roles` claim. Somebody had to invent `Mail.Read`, write its description, decide that only administrators could grant it, and write the code in Graph that checks for it. That somebody was Microsoft. For PhotoDrop's API, it is you.
+
+This part works on the **definition side** of permissions. It designs PhotoDrop's permissions, creates them in the developer tenant, shows how consent treats them, and shows exactly how each one appears in a token your API receives. It ends with the most important design decision in the topic: which kind of "role" belongs in Entra, and which belongs in PhotoDrop's own database.
+
+## Why an API defines permissions at all
+
+A token that says only "this is for PhotoDrop's API" is all or nothing. Any app holding one could do anything the API allows: read every album, upload photos, start exports. That is the password-sharing problem OAuth was invented to solve, moved one step along.
+
+Permissions let the API offer **pieces** of its power, so that each app gets only the piece it needs:
+
+| Caller | What it needs | What it should not get |
+|---|---|---|
+| PhotoDrop's web app, for a member | Read and upload photos | Nothing more is needed |
+| An AI assistant answering questions about albums | Read photos | Uploads: it has no reason to write anything |
+| A studio's nightly export script | Export the day's photos, with no person present | Anything a person does interactively |
+
+This is the principle of **least privilege**: each app gets the smallest permission that lets it do its job. If the AI assistant is confused, misused or compromised, a read-only permission caps the damage at reading.
+
+Recall the two kinds of permission from Azure Identity Part 5. An API defines both kinds, in two different places in its registration:
+
+| | Delegated permission | Application permission |
+|---|---|---|
+| Entra's name for it | **Scope** (OAuth2 permission scope) | **App role** |
+| Defined under | **Expose an API** | **App roles** |
+| Manifest property | `api.oauth2PermissionScopes` | `appRoles` |
+| Used when | An app acts **for a signed-in person** | An app acts **as itself**, with nobody signed in |
+| Effective access | The overlap of the app's grant and the person's own access | Exactly the app's grant |
+| In the token | `scp`, a space-separated string | `roles`, an array |
+| PhotoDrop's | `Photos.Read`, `Photos.Write` | `Photos.Export` |
+
+## Designing PhotoDrop's permissions
+
+Permissions are part of an API's public contract. Clients written by other companies will request them by name, and people will read their descriptions on consent screens. They are worth designing before clicking anything.
+
+### Naming
+
+Microsoft's guide to exposing an API suggests the pattern `resource.operation.constraint`, as in Graph's `Mail.Read` or `Files.ReadWrite.All`. PhotoDrop follows the first two parts:
+
+- `Photos.Read`: read organizations, albums and photos that the person can see.
+- `Photos.Write`: upload and change photos where the person is allowed to.
+- `Photos.Export`: produce the daily export, for a program acting as itself.
+
+A permission's value may contain letters, digits and a set of punctuation characters, may not contain spaces, may not begin with a dot, and may be at most 120 characters long.
+
+### Mapping endpoints to permissions
+
+Every endpoint should need exactly one recognizable permission:
+
+| Endpoint | Delegated scope needed | App role accepted |
+|---|---|---|
+| `GET /organizations` | `Photos.Read` | |
+| `GET /organizations/ORG_ID/albums` | `Photos.Read` | |
+| `GET /organizations/ORG_ID/albums/ALBUM_ID/photos` | `Photos.Read` | |
+| `POST /organizations/ORG_ID/photos` | `Photos.Write` | |
+| `GET /organizations/ORG_ID/exports/today` | | `Photos.Export` |
+
+Two design decisions are visible in that table.
+
+**The identity provider knows nothing about how permissions relate.** To Entra, `Photos.Read` and `Photos.Write` are two unrelated strings. If PhotoDrop wanted "write implies read", the API would have to implement it. PhotoDrop keeps them independent: an app that uploads and reads asks for both, and the consent screen then lists both honestly.
+
+**Permissions describe operations, never organizations.** There is no `Photos.Read.Lumen`. A permission says what kind of thing the app may do for the person; **which** organization's photos the person can reach is PhotoDrop's data, checked separately (the second layer of authorization from Part 1). The section on Owner, Editor and Viewer below explains why that line must not be crossed.
+
+### How many permissions
+
+Too few and every app gets more than it needs; too many and consent screens become unreadable and clients cannot work out what to ask for. A handful of coarse permissions that match how people describe the product ("look at photos", "upload photos") is usually right. Entra also enforces a ceiling: an application's app roles and delegated scopes share a default limit of 700 definitions, and Microsoft's guidance is to use them for stable categories and to keep finer-grained, per-resource or per-customer permissions in the application's own authorization data.
+
+## Hands-on: add the two scopes
+
+These steps continue in the PhotoDrop API registration from Part 2, in the workforce developer tenant.
+
+### Step 1: add Photos.Read
+
+1. In the Microsoft Entra admin center, browse to **Entra ID** > **App registrations** and open **PhotoDrop API**.
+2. Under **Manage**, select **Expose an API**. The Application ID URI from Part 2 is at the top.
+3. Select **Add a scope**. The **Add a scope** pane opens.
+4. Fill it in:
+
+| Field | Value for PhotoDrop | Who reads it |
+|---|---|---|
+| **Scope name** | `Photos.Read` | Client developers; it becomes the value in `scp` |
+| **Who can consent** | **Admins and users** | Entra, when deciding whether a person may approve it |
+| **Admin consent display name** | Read photos in PhotoDrop for all users | Administrators granting it for the whole tenant |
+| **Admin consent description** | Allows the app to read PhotoDrop organizations, albums and photos on behalf of any signed-in user, limited to what each user can see. | Administrators |
+| **User consent display name** | Read your PhotoDrop photos | The person, on the consent screen |
+| **User consent description** | Allows the app to see the organizations, albums and photos you can see in PhotoDrop. It cannot upload, change or delete anything. | The person, on the consent screen |
+| **State** | **Enabled** | Entra |
+
+5. Select **Add scope**.
+
+Beneath the scope name, the portal shows the full scope string: the Application ID URI and the scope name joined by a slash, `api://API_CLIENT_ID/Photos.Read`. That is what a client writes in its token request.
+
+### Step 2: add Photos.Write
+
+Select **Add a scope** again:
+
+| Field | Value |
+|---|---|
+| **Scope name** | `Photos.Write` |
+| **Who can consent** | **Admins and users** |
+| **Admin consent display name** | Upload and change photos in PhotoDrop for all users |
+| **Admin consent description** | Allows the app to upload and change photos on behalf of any signed-in user, in organizations where that user may do so. |
+| **User consent display name** | Upload and change your PhotoDrop photos |
+| **User consent description** | Allows the app to upload photos and change photo details in the organizations where you are allowed to. |
+| **State** | **Enabled** |
+
+Select **Add scope**. Both scopes are now listed under **Scopes defined by this API**.
+
+### What the portal wrote
+
+Open **Manifest** and find `api.oauth2PermissionScopes`. The portal has turned the two forms into this (the `id` values are GUIDs it generated; yours differ):
+
+```json
+"api": {
+    "acceptMappedClaims": null,
+    "knownClientApplications": [],
+    "requestedAccessTokenVersion": 2,
+    "oauth2PermissionScopes": [
+        {
+            "adminConsentDescription": "Allows the app to read PhotoDrop organizations, albums and photos on behalf of any signed-in user, limited to what each user can see.",
+            "adminConsentDisplayName": "Read photos in PhotoDrop for all users",
+            "id": "b1b1b1b1-1111-4111-8111-000000000001",
+            "isEnabled": true,
+            "type": "User",
+            "userConsentDescription": "Allows the app to see the organizations, albums and photos you can see in PhotoDrop. It cannot upload, change or delete anything.",
+            "userConsentDisplayName": "Read your PhotoDrop photos",
+            "value": "Photos.Read"
+        },
+        {
+            "adminConsentDescription": "Allows the app to upload and change photos on behalf of any signed-in user, in organizations where that user may do so.",
+            "adminConsentDisplayName": "Upload and change photos in PhotoDrop for all users",
+            "id": "b1b1b1b1-1111-4111-8111-000000000002",
+            "isEnabled": true,
+            "type": "User",
+            "userConsentDescription": "Allows the app to upload photos and change photo details in the organizations where you are allowed to.",
+            "userConsentDisplayName": "Upload and change your PhotoDrop photos",
+            "value": "Photos.Write"
+        }
+    ],
+    "preAuthorizedApplications": []
+}
+```
+
+| Property | Meaning |
+|---|---|
+| `id` | The permission's permanent identifier. A client registration's list of requested permissions refers to it |
+| `value` | The string that appears in the token's `scp` claim, and the string your API checks |
+| `type` | **Who can consent**: `User` means "Admins and users", `Admin` means "Admins only" |
+| `isEnabled` | A scope must be disabled (`false`) and saved before it can be deleted |
+| the four consent strings | What administrators and people read when deciding |
+
+Treat `value` as permanent once clients exist. Consent records store the granted values as text, and clients request them by name, so renaming `Photos.Read` would strand every existing grant and every client that asks for it. Adding a new scope is cheap; renaming one is a breaking change.
+
+## Consent for permissions you invented
+
+Defining a scope does not give any app anything. As Azure Identity Part 5 put it, requesting is not granting: an app holds a delegated permission only after someone **consents**, and the consent is recorded against the client app's service principal. For your own API, three questions decide who can consent.
+
+### Question 1: what did the API's owner allow?
+
+The **Who can consent** setting is the API owner's statement of risk:
+
+| Who can consent | Manifest `type` | Meaning |
+|---|---|---|
+| **Admins and users** | `User` | Safe for a person to approve for themselves |
+| **Admins only** | `Admin` | Only an administrator may approve it, for the whole tenant |
+
+Microsoft's guidance is to use **Admins only** for higher-privileged permissions. PhotoDrop's two scopes act only within what each person can already see and do, so both allow user consent. A scope that let an app read **every** organization's photos regardless of membership would be a candidate for **Admins only**, and a strong candidate for not existing at all.
+
+Microsoft's permissions overview adds that custom application scopes are not treated as high-privilege, so unless the API marks them **Admins only**, they do not require admin consent on that account.
+
+### Question 2: what does the tenant allow its people to approve?
+
+The tenant's administrators have the final word over their own people. In the Entra admin center, under **Enterprise apps** > **Consent and permissions** > **User consent settings**, they choose one of these policies:
+
+| Setting | What people may approve |
+|---|---|
+| **Do not allow user consent** | Nothing. Every app needs an administrator |
+| **Allow user consent for apps from verified publishers, for selected permissions** | Only permissions the tenant has classified as low impact, and only for apps from verified publishers or apps registered in the same tenant |
+| **Allow user consent for apps** | Any permission that does not require admin consent, for any app |
+
+So "Admins and users" on the API side means "users **may** be allowed to consent"; the tenant's policy decides whether they **are**. A third rule overrides both: an app that requires user assignment (the **Assignment required** switch from Part 2) must have its permissions consented by an administrator, whatever the user consent policy says.
+
+In the external tenant of Part 7, this question has a short answer. Microsoft's documentation states that customers in external tenants cannot consent to permissions themselves; an administrator grants consent on their behalf, ahead of time. PhotoDrop's members will never see a consent screen for PhotoDrop's own apps. The consent machinery still matters, because an administrator is still consenting; the part that changes is who.
+
+### Question 3: has consent already been given?
+
+Consent is remembered. Entra records each grant as an object in the directory, and the record type depends on the permission kind:
+
+| Granted permission | Recorded as | Key fields |
+|---|---|---|
+| Delegated (scope), by a person for themselves | `oAuth2PermissionGrant` with `consentType` **Principal** | client, resource (PhotoDrop API), the person, `scope` = "Photos.Read" |
+| Delegated (scope), by an administrator for everyone | `oAuth2PermissionGrant` with `consentType` **AllPrincipals** | client, resource, `scope` = "Photos.Read Photos.Write" |
+| Application (app role) | `appRoleAssignment` | the client's service principal, the resource, the app role's `id` |
+
+Administrators see these records on the **client's** enterprise application: **Entra ID** > **Enterprise apps** > the app > **Permissions**, with an **Admin consent** tab for tenant-wide grants and a **User consent** tab for grants individual people made.
+
+Putting the three questions together, this is how Entra decides, for a person signing in through a client app that asks for PhotoDrop scopes:
+
+```text
+Are all requested scopes already granted (by this person, or tenant-wide by an admin)?
+  yes -> no prompt; the token carries the granted scopes
+  no  -> is the client pre-authorized by PhotoDrop API for these scopes? (Part 4)
+           yes -> no prompt
+           no  -> does any requested scope have type "Admin"?
+                    yes -> only an administrator can approve
+                    no  -> does the tenant's policy (and assignment rule) let this person consent?
+                             yes -> consent screen for the person
+                             no  -> "needs admin approval" screen (or an admin consent request)
+```
+
+Pre-authorization, the line in the middle, is the API owner telling Entra "this particular client may have these scopes without asking anyone". It lives under **Expose an API** > **Authorized client applications**, it is how first-party apps such as PhotoDrop's web app usually skip consent, and Part 4 covers it with the client registrations.
+
+## The consent screen
+
+When a person is asked, Entra shows a consent screen. Its parts, as Microsoft documents them:
+
+| Part | Where it comes from |
+|---|---|
+| The person's identifier | The account that is signing in |
+| Title, "Permissions requested" | Entra; the admin variant adds a line about accepting for the organization |
+| App logo and app name | The **client's** registration. Not validated by Microsoft |
+| Publisher, or **Unverified** | Whether the client's publisher completed **publisher verification**, a blue "verified" badge |
+| The list of permissions | The **API's** scope definitions: the user consent display names |
+| Each permission's description | The **API's** scope definitions: the user consent descriptions, behind a chevron |
+| Links to review apps and report a suspicious one | Entra |
+
+The interesting split is in the middle. The client decides **who is asking** (its name and logo); the API decides **what is being asked for**, in words the API's owner wrote. When an AI assistant asks a member for `Photos.Read`, the member reads PhotoDrop's sentence, not the assistant's. An approximation of what that member would see:
+
+```text
+  ana@photodropdev.onmicrosoft.com
+
+  Permissions requested
+  Example Assistant
+  Unverified
+
+  This application is not published by Microsoft.
+  This app would like to:
+    v  Read your PhotoDrop photos
+         Allows the app to see the organizations, albums and photos you can
+         see in PhotoDrop. It cannot upload, change or delete anything.
+    v  Maintain access to data you have given it access to
+
+  Accepting these permissions means that you allow this app to use your data
+  as specified in their terms of service and privacy statement.
+
+                                            [ Cancel ]  [ Accept ]
+```
+
+The exact layout varies, and the second permission comes from a standard sign-in scope that Part 5 explains. Three consequences for whoever writes the consent strings:
+
+- **Write for the person, in plain words.** "Read your PhotoDrop photos" beats "Photos.Read delegated access". Say what the app gets and, where it helps, what it does not.
+- **Keep the admin and user versions honest about scale.** The admin text is read by someone approving for everyone ("for all users"); the user text by someone approving for themselves ("your photos").
+- **The name and logo are the client's claim, not a fact.** A malicious app can call itself anything. The publisher verification badge, and the tenant's choice to allow consent only for verified publishers, exist because of that.
+
+When an administrator consents, the screen can also offer to grant the permissions for the whole organization. Microsoft documents that this option is off by default and appears only for administrators with sufficient privilege.
+
+## App roles: permissions for apps acting as themselves
+
+Scopes cannot serve the Lumen export script. It runs at night with nobody signed in, so there is no person to act for, no person's access to overlap with, and no person to consent. Its token comes from the client-credentials flow, and Microsoft documents two facts about that flow that rule out scopes completely: delegated permissions cannot be used when there is no user, and a client-credentials request cannot even name individual permissions, only the API's `.default` scope (covered below). What the app receives is whatever **app roles** it has been granted.
+
+### Step 3: create the Photos.Export app role
+
+1. In the PhotoDrop API registration, under **Manage**, select **App roles**, then **Create app role**.
+2. Fill in the **Create app role** pane:
+
+| Field | Value | Notes |
+|---|---|---|
+| **Display name** | Export photos | Shown in assignment and admin consent screens. May contain spaces |
+| **Allowed member types** | **Applications** | The other choices are **Users/Groups** and **Both (Users/Groups + Applications)** |
+| **Value** | `Photos.Export` | The string in the token's `roles` claim. No spaces |
+| **Description** | Allows the app to export the day's approved photos for an organization, without a signed-in user. | Shown during assignment and admin consent |
+| **Do you want to enable this app role?** | Checked | |
+
+3. Select **Apply**.
+
+In the manifest, `appRoles` now holds:
+
+```json
+"appRoles": [
+    {
+        "allowedMemberTypes": [
+            "Application"
+        ],
+        "description": "Allows the app to export the day's approved photos for an organization, without a signed-in user.",
+        "displayName": "Export photos",
+        "id": "c2c2c2c2-2222-4222-8222-000000000003",
+        "isEnabled": true,
+        "origin": "Application",
+        "value": "Photos.Export"
+    }
+]
+```
+
+`allowedMemberTypes` is the key property. `["Application"]` makes the role an **application permission**: it can be granted to other apps' service principals and nothing else. `["User"]` makes it assignable to users and groups; `["User", "Application"]` allows both.
+
+### Granting an app role to an app
+
+App roles appear on a client's registration as **application permissions**. The Lumen export script gets its registration in Parts 4 and 13; when it does, granting it `Photos.Export` takes these steps, all on the **client's** registration:
+
+1. **Entra ID** > **App registrations** > the client > **API permissions** > **Add a permission**.
+2. Select the **My APIs** tab, then **PhotoDrop API**. (This tab lists APIs with an owner, which is why Part 2 checked the owner.)
+3. Select **Application permissions**, tick `Photos.Export`, and select **Add permissions**.
+4. Select **Grant admin consent for** your tenant and confirm. The **Status** column changes to **Granted for** your tenant.
+
+Step 4 is not optional. An application permission is always granted by an administrator (or by an owner of the API's service principal), because there is no person whose own access could limit it. The grant becomes an `appRoleAssignment` from the client's service principal to PhotoDrop API's service principal, and from then on every client-credentials token the script receives carries `"roles": ["Photos.Export"]`.
+
+Notice what the role does **not** say: which organization the script may export. `Photos.Export` is "this program may use the export feature"; that the script belongs to Lumen Studio, and may export only Lumen's photos, is PhotoDrop's data, kept in its own database (`MachineClients`, Part 13).
+
+## App roles for people
+
+App roles with **Users/Groups** in their allowed member types are something else: labels an administrator attaches to **people**. Assigning one is done on the API's **service principal**, not its registration:
+
+1. **Entra ID** > **Enterprise apps** > **All applications** > **PhotoDrop API**.
+2. **Users and groups** > **Add user/group**.
+3. Under **Users and groups**, select the person; under **Select a role**, select the role; then **Assign**.
+
+From then on, the role's value appears in the `roles` claim of tokens issued to any app acting for that person at PhotoDrop's API, alongside the app's `scp`. Two details from Microsoft's documentation are worth knowing. Assigning a **group** to an app role needs a Microsoft Entra ID P1 or P2 license. And if no app roles are defined for people, assignments use a built-in role called **Default Access**.
+
+PhotoDrop has no user-assignable role in this topic, but a realistic example shows what they are good for. Suppose PhotoDrop's own support staff needed a role that lets them view any organization's settings while helping a customer:
+
+```json
+{
+    "allowedMemberTypes": [ "User" ],
+    "description": "PhotoDrop support staff: may view organization settings while assisting a customer.",
+    "displayName": "PhotoDrop support",
+    "id": "c2c2c2c2-2222-4222-8222-000000000004",
+    "isEnabled": true,
+    "value": "PhotoDrop.Support"
+}
+```
+
+That role has the shape app roles for people are made for: it applies to the **whole product**, it is held by a few people, it changes rarely, and the tenant's administrators are the right people to grant it.
+
+### Keep user roles and app roles apart
+
+Microsoft's guidance on verifying roles warns about the **Both** option: if a role can be assigned to users and to apps, an API that checks for that role cannot tell a person through an app from an app on its own. Its recommendation is to declare different roles for users and for apps. That is why `Photos.Export` is **Applications** only: an export endpoint that accepted `Photos.Export` from a person's token would be a door the design never meant to open.
+
+## scp and roles in your API's tokens
+
+Here is how the definitions above surface in tokens addressed to PhotoDrop's API. Only the authorization-relevant claims are shown; the rest are as in Part 2.
+
+**Ana, through PhotoDrop's web app, after consent to both scopes:**
+
+```json
+{
+  "aud": "11112222-bbbb-3333-cccc-4444dddd5555",
+  "azp": "22223333-cccc-4444-dddd-5555eeee6666",
+  "oid": "55556666-ffff-7777-aaaa-8888bbbb9999",
+  "scp": "Photos.Read Photos.Write",
+  "ver": "2.0"
+}
+```
+
+**Ana, through the AI assistant, which asked only for reading:**
+
+```json
+{
+  "aud": "11112222-bbbb-3333-cccc-4444dddd5555",
+  "azp": "33334444-dddd-5555-eeee-6666ffff7777",
+  "oid": "55556666-ffff-7777-aaaa-8888bbbb9999",
+  "scp": "Photos.Read",
+  "ver": "2.0"
+}
+```
+
+**A PhotoDrop support person (hypothetical role above), through the web app:**
+
+```json
+{
+  "aud": "11112222-bbbb-3333-cccc-4444dddd5555",
+  "azp": "22223333-cccc-4444-dddd-5555eeee6666",
+  "oid": "88889999-cccc-0000-dddd-1111eeee2222",
+  "roles": [ "PhotoDrop.Support" ],
+  "scp": "Photos.Read",
+  "ver": "2.0"
+}
+```
+
+**The Lumen export script, with no person:**
+
+```json
+{
+  "aud": "11112222-bbbb-3333-cccc-4444dddd5555",
+  "azp": "44445555-eeee-6666-ffff-7777aaaa8888",
+  "oid": "99998888-eeee-7777-ffff-6666aaaa5555",
+  "roles": [ "Photos.Export" ],
+  "sub": "99998888-eeee-7777-ffff-6666aaaa5555",
+  "ver": "2.0"
+}
+```
+
+**Some other app in the tenant that was granted nothing:**
+
+```json
+{
+  "aud": "11112222-bbbb-3333-cccc-4444dddd5555",
+  "azp": "99990000-eeee-1111-ffff-2222aaaa3333",
+  "oid": "99990000-1111-2222-3333-444455556666",
+  "sub": "99990000-1111-2222-3333-444455556666",
+  "ver": "2.0"
+}
+```
+
+The last one is the token Part 2 warned about: Entra will issue an app-only token for your API to an app that holds no role, with the right audience and issuer and no permissions at all. Every check up to the permission check passes it.
+
+Side by side:
+
+| | `scp` | `roles` |
+|---|---|---|
+| Shape | One string, values separated by spaces | A JSON array of strings |
+| Contains | The **values** of scopes, without the `api://` prefix | The **values** of app roles |
+| Present when | An app acts for a person, and consent (or pre-authorization) covers the scopes | An app was granted app roles, or a person was assigned roles |
+| Granted by | The person or an administrator (consent) | An administrator (apps) or an administrator assigning people |
+| Narrowed by the person's own access | Yes: delegated access is the overlap | No, for apps: the grant is the whole permission |
+| Missing entirely | In every app-only token | In tokens where nothing was assigned |
+
+The rules PhotoDrop's API follows, which Part 6 turns into code:
+
+- **Endpoints for people check `scp`.** `GET .../albums` requires `Photos.Read` in `scp`. A token without `scp` is not a delegated token and is refused.
+- **Endpoints for machines check `roles` and that no person is present.** The export endpoint requires `Photos.Export` in `roles`. Microsoft's guidance for an API that should be called only by apps is to also confirm the token is app-only, for example by checking that `oid` equals `sub` (an optional claim called `idtyp` can state it explicitly).
+- **Never accept "either `scp` or `roles`" without thinking.** A rule like "allow if the token has `Photos.Read` in `scp` or anything in `roles`" lets the role-less, scope-less, or wrong-kind token through some door.
+- **A token with neither is refused.** It proves only that some app in the tenant exists.
+- **Passing these checks is still not enough.** The scope says what the app may do for Ana; whether Ana may see Harbor & Pine's albums is checked against PhotoDrop's data (Part 11).
+
+## Why Owner, Editor and Viewer are not Entra app roles
+
+Here is the question every developer asks on reaching this point. Entra has app roles for people; they arrive in the token for free; PhotoDrop has roles called Owner, Editor and Viewer. Why not define three app roles and let Entra put them in the token?
+
+Because an Entra app role assignment has no room for the one thing PhotoDrop's roles are about: **which organization**.
+
+### What an assignment can express
+
+An app role assignment links three things: a **principal** (a person, group or app), an **app role**, and a **resource** (PhotoDrop API's service principal). That is all:
+
+```text
+appRoleAssignment
+  principal : Ana
+  role      : Editor
+  resource  : PhotoDrop API          <- the whole API. There is no "organization" field.
+```
+
+Ana is an Editor at Lumen Studio and a Viewer at Harbor & Pine Agency. Expressed as app roles, she would hold two assignments, Editor and Viewer, both "for PhotoDrop API", and her token would say:
+
+```json
+"roles": [ "Editor", "Viewer" ]
+```
+
+Editor of what? Viewer of what? The token cannot say, and the API cannot work it out. Worse, the natural reading ("she is an Editor") would let her upload to Harbor & Pine, where she is only a Viewer. The information that matters was lost the moment it went into Entra.
+
+### The workarounds, and why each fails
+
+| Workaround | Why it fails |
+|---|---|
+| One app role per organization and role: `Lumen.Editor`, `HarborPine.Viewer` | Every new customer means editing the **API's registration**. Three roles per organization reach the 700-definition limit at a little over 230 customers, and Microsoft's guidance says explicitly not to define a role per customer |
+| One Entra group per organization and role, assigned to the app role | Group assignment needs P1 or P2 licensing; groups are tenant-wide directory objects that someone must create and manage for every customer; and the token still cannot pair a role with an organization unless group IDs are decoded per customer |
+| Put the organization in the role value and parse it | The same per-customer explosion as the first row, plus string parsing in the security path |
+
+### The real reasons are about ownership
+
+Even if the counting worked, three facts put these roles in PhotoDrop's database and not in Entra:
+
+| Question | App role in Entra | Membership in PhotoDrop's data |
+|---|---|---|
+| Who changes it? | A tenant administrator (Cloud Application Administrator or similar), in the Entra admin center or through Graph | A studio's **Owner**, in PhotoDrop's own UI, as part of normal product use |
+| How often? | Rarely: roles are meant to be stable categories | Constantly: studios invite freelancers, change roles, remove people |
+| Scope | The whole product, everyone in the tenant | One organization; a person can hold different roles in different ones |
+| Who should hold the power to change it? | PhotoDrop's operators | Each customer, for their own organization only |
+
+Giving every studio Owner the Entra rights needed to manage app role assignments would hand them power over **everyone's** assignments in the tenant. Nobody should design that.
+
+So Owner, Editor and Viewer are **PhotoDrop data**: rows in a `Memberships(UserId, OrganizationId, Role)` table, which Part 8 builds. The API checks them on each request (Part 11), and Part 9 shows how a copy can optionally be placed into tokens by PhotoDrop itself. The two layers of authorization from Part 1 map exactly onto the two systems:
+
+| Layer | Question | Lives in | Defined in this part? |
+|---|---|---|---|
+| 1 | What may this **app** do for this person? | Entra: `scp`, from consent | Yes: `Photos.Read`, `Photos.Write` |
+| 1, machines | What may this **app** do on its own? | Entra: `roles`, from admin grants | Yes: `Photos.Export` |
+| 2 | What may this **person** do in **this organization**? | PhotoDrop's database | No: Part 8 |
+
+The rule of thumb: put a role in Entra when it is **product-wide, few, stable and administered by the tenant's administrators**. Keep it in your own data when it is **per customer, frequently changed, or administered by your customers**.
+
+## The .default scope against your own API
+
+Azure Identity Part 7 introduced `.default` for Graph. Against PhotoDrop's API it is written:
+
+```text
+api://11112222-bbbb-3333-cccc-4444dddd5555/.default
+```
+
+It refers to the API as a whole without naming any permission, and it means "the permissions this client's **registration** already lists for this API". (A client's registration keeps that list under **API permissions**; the manifest property is `requiredResourceAccess`. Part 4 builds it.) What happens next depends on the flow:
+
+| Situation | Request | What the token carries |
+|---|---|---|
+| Client credentials (export script) | `api://API_CLIENT_ID/.default`, the **only** form allowed | Every app role granted to the client for PhotoDrop API: `["Photos.Export"]` |
+| Delegated, consent already exists for the client and PhotoDrop API | `api://API_CLIENT_ID/.default` | Every scope already granted for that person and client, with no prompt |
+| Delegated, nothing granted yet | `api://API_CLIENT_ID/.default` | A consent prompt for **all** permissions on the client's registration list, for every API on it; then the scopes for PhotoDrop API |
+| Delegated, named scopes | `api://API_CLIENT_ID/Photos.Read` | Prompt (if needed) for exactly that scope |
+| Mixed | `api://API_CLIENT_ID/.default api://API_CLIENT_ID/Photos.Write` | An error: `.default` cannot be combined with individually named scopes |
+
+Two kinds of consent sit behind that table:
+
+- **Static consent**: the client lists its permissions in its registration in advance, and `.default` asks for that list. It suits PhotoDrop's own web app, whose needs are known, especially with an administrator granting consent once for everyone.
+- **Dynamic (incremental) consent**: the client names the scopes it needs at the moment it needs them, and asks for more later. It suits an AI assistant that starts read-only and only asks for `Photos.Write` if the member asks it to upload something. App roles have no dynamic form: application permissions are always static.
+
+One more rule applies to both: a token request is about **one** API at a time. Microsoft's client-credentials documentation states that including scopes for several resources in one request is an error; Part 5 shows how Entra decides which API a delegated token is for.
+
+## The registration after Parts 2 and 3
+
+Every hands-on step so far adds up to this manifest excerpt for PhotoDrop API:
+
+```json
+{
+  "appId": "11112222-bbbb-3333-cccc-4444dddd5555",
+  "displayName": "PhotoDrop API",
+  "signInAudience": "AzureADMyOrg",
+  "identifierUris": [ "api://11112222-bbbb-3333-cccc-4444dddd5555" ],
+  "api": {
+    "requestedAccessTokenVersion": 2,
+    "oauth2PermissionScopes": [
+      { "value": "Photos.Read",  "type": "User", "isEnabled": true, "id": "b1b1b1b1-1111-4111-8111-000000000001" },
+      { "value": "Photos.Write", "type": "User", "isEnabled": true, "id": "b1b1b1b1-1111-4111-8111-000000000002" }
+    ],
+    "preAuthorizedApplications": [],
+    "knownClientApplications": []
+  },
+  "appRoles": [
+    { "value": "Photos.Export", "allowedMemberTypes": [ "Application" ], "isEnabled": true, "id": "c2c2c2c2-2222-4222-8222-000000000003" }
+  ]
+}
+```
+
+(The consent strings and descriptions are left out to keep it readable.)
+
+<Diagram title="PhotoDrop API's permissions and who receives them">
+  <DiagramRow>
+    <DiagramNode title="Photos.Read, Photos.Write" sub="scopes (Expose an API)" items="granted by consent, to an app acting for a person, appear in scp" />
+    <DiagramNode title="Photos.Export" sub="app role (App roles)" items="granted by an admin, to an app acting as itself, appears in roles" />
+    <DiagramNode title="Owner, Editor, Viewer" sub="not in Entra" items="PhotoDrop's own data, per organization, Part 8" />
+  </DiagramRow>
+</Diagram>
+
+## Common questions
+
+**Why does the token say `Photos.Read` and not `api://.../Photos.Read`?**
+The full string tells Entra which API the request is about; once the token is issued, its `aud` already says that. So `scp` carries only the scope's `value`. Your API checks for `Photos.Read`.
+
+**Could a scope name an organization, such as `Photos.Read.Lumen`?**
+It could be typed, but it should not be. Scopes describe what an app may do, and they are defined once in the API's registration. Organizations come and go daily and belong to PhotoDrop's data; tying them to scopes means editing the registration for every customer and running into the 700-definition limit.
+
+**Does `Photos.Write` include `Photos.Read`?**
+Only if the API says so. Entra treats every scope as an independent string. PhotoDrop keeps them independent and documents it, so an app that needs both asks for both, and the consent screen shows both.
+
+**What is the difference between the admin and user consent display names?**
+They are read by different people approving different things. An administrator granting a permission for the whole tenant reads the admin strings; a person approving for themselves reads the user strings. "Read photos in PhotoDrop for all users" and "Read your PhotoDrop photos" describe the same permission at two scales.
+
+**A scope is set to "Admins and users", but people still see a "needs admin approval" message. Why?**
+Because the tenant has the last word. Its user consent settings may forbid user consent, or allow it only for verified publishers and low-impact permissions, and an app that requires assignment always needs admin consent. In an external tenant, customers cannot consent at all; an administrator grants consent in advance.
+
+**Why can't the export script just use `Photos.Read`?**
+`Photos.Read` is delegated: it means "for a signed-in person, within that person's access". The script has no person, so there is nothing to delegate and nothing to limit it. The client-credentials flow only ever produces application permissions, which is why the API defines `Photos.Export` as an app role.
+
+**Can one app role be assigned to both people and apps?**
+Yes, with **Both**, but Microsoft recommends separate roles, because an API that checks such a role cannot tell a person's request from an app's. PhotoDrop's `Photos.Export` is for applications only.
+
+**Why not use Entra groups for Owner, Editor and Viewer?**
+For the same reason as app roles: a group membership says nothing about which organization a role applies to unless you create groups per customer, which needs licensing, tenant-administrator work for every studio, and still leaves the API decoding group IDs. Memberships are product data that customers manage themselves, so they live in PhotoDrop's database.
+
+**What happens to tokens when an app role is disabled?**
+Microsoft documents that a disabled app role can no longer be assigned, but existing assignments remain and the role keeps appearing in tokens until those assignments are removed. Disabling is a step towards deleting, not a way to revoke access.
+
+## Sources
+
+- [How to configure an application to expose a web API](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-configure-app-expose-web-apis): the Add a scope fields, naming convention and full scope string
+- [Understand the app manifest (Microsoft Graph format)](https://learn.microsoft.com/en-us/entra/identity-platform/reference-microsoft-graph-app-manifest): `oauth2PermissionScopes`, `appRoles` and the shared limits
+- [permissionScope resource type](https://learn.microsoft.com/en-us/graph/api/resources/permissionscope) and [appRole resource type](https://learn.microsoft.com/en-us/graph/api/resources/approle): every property, the `User`/`Admin` type, and the allowed characters
+- [Add app roles and get them from a token](https://learn.microsoft.com/en-us/entra/identity-platform/howto-add-app-roles-in-apps): creating app roles, assigning them to apps and to people, the 700-definition limit, and app roles versus groups
+- [Overview of permissions and consent](https://learn.microsoft.com/en-us/entra/identity-platform/permissions-consent-overview): delegated versus application permissions, consent types, custom scopes and admin consent
+- [Scopes and permissions in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/scopes-oidc): the `.default` scope, static and dynamic consent, and preauthorization
+- [Consent experience for applications](https://learn.microsoft.com/en-us/entra/identity-platform/application-consent-experience): the parts of the consent screen, and consent in external tenants
+- [Configure how users consent to applications](https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/configure-user-consent): the tenant's user consent settings
+- [Configure permission classifications](https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/configure-permission-classifications): what "low impact" permissions are
+- [Grant tenant-wide admin consent to an application](https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/grant-admin-consent): who may grant admin consent, and where
+- [Review permissions granted to enterprise applications](https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/manage-application-permissions): the Admin consent and User consent tabs
+- [oAuth2PermissionGrant resource type](https://learn.microsoft.com/en-us/graph/api/resources/oauth2permissiongrant): how delegated consent is recorded
+- [Manage users and groups assignment to an application](https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/assign-user-or-group-access-portal): assigning app roles to people, Default Access, and group licensing
+- [Verify scopes and app roles in a protected web API](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-protected-web-api-verification-scope-app-roles): checking `scp` and `roles`, separate roles for users and apps, recognizing app-only tokens
+- [OAuth 2.0 client credentials flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow): app roles, `.default` and tokens without a `roles` claim
+- [Access token claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference): the `scp` and `roles` claims
+- [RFC 6749, section 3.3: Access Token Scope](https://www.rfc-editor.org/rfc/rfc6749#section-3.3): scopes in the OAuth standard
+
+## What comes next
+
+PhotoDrop's API now has permissions, but no app has asked for any of them, because no client apps exist yet. **Part 4** registers them: PhotoDrop's own web app, an AI assistant built by another company, and a studio's export script. It covers public and confidential clients, redirect URIs, how a client asks for your API's permissions, pre-authorizing your own apps, and the ways an identity provider can learn about an app it has never seen.

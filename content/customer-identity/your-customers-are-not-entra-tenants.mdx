@@ -1,0 +1,454 @@
+---
+title: "Your customers are not Entra tenants: organizations, memberships and the link to Entra"
+date: 2026-11-30
+status: written
+minutes: 26
+order: 8
+lead: "Part 7 created one external tenant for every PhotoDrop member. This part builds the other half: organizations, memberships and roles stored in PhotoDrop's own database, and the single column that links a PhotoDrop user to an Entra identity. It explains why that column holds the immutable oid and never an email address, how sub differs from oid, how a person is linked the first time they sign in, how one person works in several organizations by naming the organization on each request, how PhotoDrop creates and disables accounts from code with Microsoft Graph, and what offboarding really means when removing someone from a studio and removing them from PhotoDrop are different acts."
+---
+
+[Part 7](/notes/customer-identity/entra-external-id) ended with a working directory for customers: the external tenant `photodropcustomers`, its sign-up and sign-in user flow on `photodropcustomers.ciamlogin.com`, and PhotoDrop's API and web app registered inside it. Ana can now sign up with her email address and a password, and PhotoDrop's API receives a token that says who she is.
+
+What the token does not say is the thing PhotoDrop for Teams is actually about. Ana is an **Editor at Lumen Studio** and a **Viewer at Harbor & Pine Agency**. Ravi is the **Owner** of Lumen Studio. Nowhere in the external tenant is there a "Lumen Studio", and nowhere should there be. [Part 1](/notes/customer-identity/two-kinds-of-sign-in) put it in one sentence: the identity provider knows who someone is; PhotoDrop knows which studios they belong to. This part builds that sentence: the tables, the link between the two systems, and the code that keeps them in step.
+
+## Two directories, two jobs
+
+PhotoDrop now has two stores of people, and the whole design depends on giving each one a single, clear job.
+
+<Diagram title="Who knows what">
+  <DiagramRow>
+    <DiagramNode title="External tenant: photodropcustomers" sub="Entra's directory" items="who the person is, how they sign in, their password or one-time codes, whether the account is enabled" />
+    <DiagramArrow label="linked by oid" />
+    <DiagramNode title="PhotoDrop's database" sub="the product's own data" items="Users, Organizations, Memberships, every album and photo" />
+  </DiagramRow>
+</Diagram>
+
+| Question | Answered by | Why there |
+|---|---|---|
+| Is this really Ana? | The external tenant | It holds her credentials and runs the sign-in |
+| Is Ana's account allowed to sign in at all? | The external tenant | Disabling the account stops every sign-in, for every studio |
+| Which organizations does Ana belong to? | PhotoDrop's database | Organizations are a PhotoDrop concept; Entra has no idea what a studio is |
+| What is Ana's role at Lumen Studio? | PhotoDrop's database | Roles are per organization (Part 3 explained why they cannot be Entra app roles) |
+| Which albums can Ana see? | PhotoDrop's database and API | Albums belong to organizations, and only PhotoDrop knows that |
+
+The external tenant is the **identity layer**: authentication, credentials, account status. PhotoDrop's database is the **membership layer**: who belongs where, with which role. In Part 1's terms, the external tenant feeds the token that answers check 1 (is the token genuine?) and supplies the scopes for check 2, while check 3 (is this person a member, with a role that allows this?) is answered entirely by PhotoDrop's data.
+
+## Why not one tenant per organization?
+
+A beginner's first design is often the opposite: give every studio its own Entra tenant, so that "Lumen Studio" *is* a tenant. Part 1 already said this is not how PhotoDrop works. It is worth seeing why it fails in detail, because the reasons are the requirements for the design that replaces it.
+
+| Requirement | One tenant per studio | One external tenant for everyone |
+|---|---|---|
+| Ana works at two studios | Two separate accounts, two passwords, two object IDs; she is two strangers to PhotoDrop | One account; two membership rows |
+| A studio signs up on a Saturday night | Someone must create and configure a whole tenant, user flows, branding and app registrations | One row in `Organizations` |
+| A freelancer belongs to no studio yet | Which tenant does she sign up in? | She signs up; memberships come later |
+| PhotoDrop registers its API and web app | Once per tenant, thousands of times | Once |
+| PhotoDrop's API validates tokens | Thousands of issuers to trust | One issuer |
+| Billing (Part 7) | Thousands of tenants to link to subscriptions | One tenant |
+
+The tenant is a heavy object. It is a security boundary with its own administrators, policies, registrations and keys ([Azure Identity Part 2](/notes/azure-identity/tenants)). A PhotoDrop organization is a light object: a name and a list of members. Modelling a light thing with a heavy thing makes every everyday action, such as adding a member, into an administrative project.
+
+There is a second reason, specific to external tenants. Even the lighter Entra tools for grouping people do not fit. App roles are defined once per application and apply across the whole tenant (Part 3), so "Editor" would mean Editor everywhere, not Editor at Lumen. Groups could in principle represent organizations, but Microsoft's feature comparison, as of November 2026, still describes support for groups and application roles in external tenants as being phased in, and a group-per-studio design would still put PhotoDrop's business data inside the identity provider. Organizations, memberships and roles are product data. They live with the rest of the product's data.
+
+Customers who already run their own identity system, such as a large agency with its own company sign-in, are not forgotten. They keep their accounts and sign in through federation, still into PhotoDrop's single external tenant. That is Part 12.
+
+## PhotoDrop's own tables
+
+Three tables carry the membership layer. They are deliberately small.
+
+```sql
+CREATE TABLE Users (
+    Id             INT IDENTITY PRIMARY KEY,   -- PhotoDrop's own user id
+    Email          NVARCHAR(320) NULL,         -- for display and contact only
+    PasswordHash   NVARCHAR(100) NULL,         -- legacy bcrypt hash (Part 10); NULL for new people
+    EntraObjectId  UNIQUEIDENTIFIER NULL       -- the oid claim; NULL until linked
+);
+CREATE UNIQUE INDEX UX_Users_EntraObjectId ON Users (EntraObjectId) WHERE EntraObjectId IS NOT NULL;
+
+CREATE TABLE Organizations (
+    Id    INT IDENTITY PRIMARY KEY,
+    Name  NVARCHAR(200) NOT NULL
+);
+
+CREATE TABLE Memberships (
+    UserId          INT NOT NULL REFERENCES Users (Id),
+    OrganizationId  INT NOT NULL REFERENCES Organizations (Id),
+    Role            NVARCHAR(10) NOT NULL CHECK (Role IN ('Owner', 'Editor', 'Viewer')),
+    PRIMARY KEY (UserId, OrganizationId)
+);
+```
+
+Three decisions in that schema matter more than they look.
+
+**`Users.Id` is PhotoDrop's own key, and every other table points at it.** Albums, photos, comments and audit records reference `Users.Id`, never the Entra object ID. If PhotoDrop ever changed identity provider (Part 14 discusses that exit), only one column would need re-linking, not every table in the database.
+
+**`EntraObjectId` is nullable and unique.** Nullable, because PhotoDrop for individuals already has thousands of users with passwords in its own database who have no Entra identity yet (Part 10 moves them). Unique, because one Entra identity must map to exactly one PhotoDrop user. The filtered index lets many rows be unlinked at once while forbidding two rows with the same object ID.
+
+**The membership's key is the pair (UserId, OrganizationId).** A person has at most one role per organization. Ana can be an Editor at Lumen and a Viewer at Harbor & Pine, but not both an Editor and a Viewer at Lumen.
+
+With the running example loaded, the tables read like this:
+
+| Users.Id | Email | EntraObjectId |
+|---|---|---|
+| 18342 | ana@example.com | `55556666-ffff-7777-aaaa-8888bbbb9999` |
+| 18343 | ravi@example.com | `66667777-aaaa-8888-bbbb-9999cccc0000` |
+
+| Organizations.Id | Name |
+|---|---|
+| 1 | Lumen Studio |
+| 2 | Harbor & Pine Agency |
+
+| UserId | OrganizationId | Role |
+|---|---|---|
+| 18342 | 1 | Editor |
+| 18342 | 2 | Viewer |
+| 18343 | 1 | Owner |
+
+Two rows for Ana, one for Ravi. Adding Ana to a third studio is one `INSERT`; removing her from Lumen is one `DELETE`. Neither touches Entra.
+
+## The link: one column
+
+Everything above hangs on one join: from the person in the token to the row in `Users`. The question is which value in the token to join on. A token from the external tenant offers several candidates, and they are not equally safe. Microsoft's claim references for [access tokens](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference) and [ID tokens](https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference) describe each one:
+
+| Claim | What it is | Changes? | Unique? | Safe as a database key? |
+|---|---|---|---|---|
+| `oid` | The object ID of the user in this tenant, a GUID | Never | Yes, within the tenant; never reused | **Yes** |
+| `sub` | A "pairwise" subject identifier, also immutable | Never | Yes, but differs depending on which app receives the token | Yes, but awkward here (see below) |
+| `email` | An email address | Yes | Not guaranteed | No |
+| `preferred_username` | A display username, often an email | Yes | Not guaranteed | No |
+| `name` | A display name | Yes | No | No |
+
+Microsoft's ID token reference is blunt about the bottom three: they are mutable, the email value is not guaranteed to be correct, and none should be used for authorization or to store data for a user. Its section on identifying users reliably recommends `oid` or `sub`, with `tid` added if data must be routed or shared across tenants.
+
+PhotoDrop stores `oid`, in the column `EntraObjectId`. One practical detail: both references say the `oid` claim is only issued to users when the client asked for the `profile` scope. Part 5's sign-in requested `openid profile offline_access`, so it is there. A client that asks only for `openid` gets tokens without it, and the linking code below fails loudly rather than guessing.
+
+### Why an email address is the wrong key
+
+Email feels like the natural key. It is what people type, what support staff search for, and what the old PhotoDrop for individuals used. As a join key between an identity provider and a product, it fails in at least four ways.
+
+**It changes.** Ana marries, changes jobs or abandons an old mailbox, and updates her sign-in email. If PhotoDrop joined on email, the next sign-in would find no matching user, and PhotoDrop would either create a second, empty Ana or refuse her. Her albums would look lost.
+
+**It can be reused.** A studio deletes `photos@lumen.example`, and months later the address is given to a new hire. A system that matches on email hands the new person the old person's account. Microsoft's ID token reference describes exactly this hazard with recycled employee addresses.
+
+**It may not be unique or even present.** An account in the external tenant can carry more than one email identity, a person who signs in with a social provider may present an address that is not the one PhotoDrop knew, and a federated customer (Part 12) may send no email claim at all. A key that may be missing or ambiguous is not a key.
+
+**Matching on it invites account takeover.** Suppose PhotoDrop "helpfully" linked any new sign-in to an existing user with the same email. Anyone who can create an identity anywhere with Ana's address, through any identity provider whose email check is weaker than expected, would be handed Ana's albums. Linking by email turns the weakest email verification in the system into the strength of every account.
+
+The `oid` has none of these problems. It is issued by the tenant, never changes for the life of the account, is never reused for another account, and cannot be chosen by the person signing in.
+
+### sub versus oid
+
+`sub` is also immutable, and the OpenID Connect standard makes it *the* subject identifier, so it deserves a fair hearing. The catch is the word **pairwise**. Microsoft's references explain that `sub` is unique to the combination of user, tenant and the application receiving the token: two different apps signing in the same person receive two different `sub` values, while `oid` is the same for every app in the tenant. The design exists for privacy, so that unrelated apps cannot correlate one person's activity by comparing identifiers.
+
+For PhotoDrop that privacy feature is an obstacle, for three reasons:
+
+1. **Several apps see the same person.** PhotoDrop Web receives ID tokens; PhotoDrop's API receives access tokens; Part 12's federation and Part 13's scripts add more. A key that depends on the recipient is easy to store in the wrong form in one place and the right form in another.
+2. **Microsoft Graph speaks `oid`.** When PhotoDrop creates a user with Graph (later in this part), the response's `id` property *is* the object ID that later appears as `oid` in that person's tokens. PhotoDrop can store the link at creation time, before the person has ever signed in. There is no Graph call that returns a pairwise `sub` in advance.
+3. **Custom authentication extensions send the object ID.** When Entra calls PhotoDrop during sign-in (Parts 9 and 10), the request identifies the user by object ID too.
+
+So the rule for this topic is simple: **link on `oid`, store it as `EntraObjectId`, and treat `sub` as an alternative only when a design truly has a single recipient.**
+
+<Callout label="One tenant, so oid alone is enough">The `oid` is unique within a tenant. The same person in two different tenants has two different object IDs. PhotoDrop has one external tenant per environment (Part 7), and its API only accepts tokens from that tenant's issuer (Part 6), so `oid` alone is unique. A product that accepted tokens from many tenants would store the pair (`tid`, `oid`) instead.</Callout>
+
+## Linking on first sign-in
+
+An Entra identity can reach PhotoDrop's API in three ways, and the linking code has to handle all of them.
+
+| How the identity came to exist | Is EntraObjectId already stored? | What the API does on the first request |
+|---|---|---|
+| PhotoDrop created it with Microsoft Graph (an Owner invited a member, or Part 10 pre-created a migrating user) | Yes, saved from the Graph response | Finds the row by `oid`. Nothing to link |
+| The person signed themselves up through the user flow | No | Creates a new `Users` row keyed by `oid` |
+| An existing PhotoDrop user from before Entra | Only if a migration linked it (Part 10) | Finds the row by `oid`; never searches by email |
+
+The decision tree is short on purpose:
+
+<Diagram title="Resolving the caller to a PhotoDrop user">
+  <DiagramNode title="Validated token arrives" sub="JwtBearer has already checked signature, issuer, audience and lifetime" items="read the oid claim" />
+  <DiagramArrow down label="look up Users by EntraObjectId" />
+  <DiagramRow>
+    <DiagramNode title="Found" sub="the everyday case" items="use Users.Id for everything else" />
+    <DiagramNode title="Not found" sub="a brand-new identity" items="insert Users row with this oid, email copied for display only" />
+  </DiagramRow>
+</Diagram>
+
+Here is that logic as code, using Entity Framework Core and the three tables above. It runs after JWT bearer authentication from Part 6 has validated the token, with `MapInboundClaims = false` so that the claim is literally named `oid`.
+
+```csharp
+public class UserLinker(PhotoDropDb db)
+{
+    public async Task<User> FindOrCreateAsync(ClaimsPrincipal caller, CancellationToken ct)
+    {
+        var oidClaim = caller.FindFirst("oid")?.Value
+            ?? throw new InvalidOperationException("Token has no oid claim. Was the profile scope requested?");
+        var oid = Guid.Parse(oidClaim);
+
+        // 1. The everyday case: this identity is already linked.
+        var user = await db.Users.SingleOrDefaultAsync(u => u.EntraObjectId == oid, ct);
+        if (user is not null)
+            return user;
+
+        // 2. First sign-in for this identity: create PhotoDrop's own record, keyed by oid.
+        //    The email claim, if present, is copied for display only. It is never used to find
+        //    or merge an existing user.
+        user = new User { EntraObjectId = oid, Email = caller.FindFirst("email")?.Value };
+        db.Users.Add(user);
+
+        try
+        {
+            await db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException)
+        {
+            // Two first requests raced; the unique index let only one insert win.
+            db.ChangeTracker.Clear();
+            user = await db.Users.SingleAsync(u => u.EntraObjectId == oid, ct);
+        }
+
+        return user;
+    }
+}
+```
+
+Three details are worth reading twice.
+
+- **The lookup is by `oid` and nothing else.** There is no fallback "if not found by oid, try by email". That fallback is exactly the account-takeover door described above.
+- **The unique index does real work.** A web app often fires several API calls at once right after sign-in. Without the index, two of them could each find no user and each insert one, creating two PhotoDrops for one Ana. With it, the second insert fails and the code reads the row the first one created.
+- **A new user has no memberships.** Creating the `Users` row grants nothing. Until an Owner adds Ana to an organization, every organization-scoped request she makes is refused at check 3.
+
+### Joining an organization without matching emails
+
+If linking never uses email, how does Ana end up in Lumen Studio when Ravi types her address into "Invite member"? The safe pattern keeps the email as a *delivery address* and uses something unguessable as the proof:
+
+1. Ravi invites `ana@example.com` as an Editor. PhotoDrop records a pending invitation (organization, role, a long random single-use code, an expiry) and emails a link containing the code.
+2. Ana opens the link and signs in, or signs up, with Entra.
+3. The API resolves her to a `Users` row by `oid`, as above, then redeems the code: it checks the invitation is unused and unexpired, inserts the `Memberships` row for her `Users.Id`, and marks the invitation used.
+
+Possession of the emailed code shows that the person who received the invitation is the person now signed in. The email address got the message to Ana; it never decided which account was hers. An extra check, such as also requiring the signed-in account's email to match the invited address, can be layered on top, but it is the code, not the address, that grants the membership.
+
+An alternative that avoids the problem entirely: when Ravi invites someone who has no PhotoDrop account yet, PhotoDrop creates the Entra account itself with Microsoft Graph and stores the returned object ID before Ana ever signs in. That is the provisioning code later in this part.
+
+## One person, several organizations
+
+Ana's token proves who she is. It does not, and should not, say which studio she is working in right now. That is a fact about the **request**, not about the person, and PhotoDrop's API puts it where requests carry facts: in the URL.
+
+```text
+GET /organizations/1/albums     Ana, working in Lumen Studio
+GET /organizations/2/albums     Ana, working in Harbor & Pine Agency
+```
+
+On every organization-scoped request the API takes the organization id from the route, resolves the caller to a `Users.Id`, and asks the membership table one question:
+
+```csharp
+public Task<Membership?> FindMembershipAsync(int userId, int organizationId, CancellationToken ct) =>
+    db.Memberships.AsNoTracking()
+        .SingleOrDefaultAsync(m => m.UserId == userId && m.OrganizationId == organizationId, ct);
+```
+
+| Request by Ana | Membership row found | Result |
+|---|---|---|
+| `GET /organizations/1/albums` | Editor at 1 | Allowed: Editors may read |
+| `POST /organizations/1/photos` | Editor at 1 | Allowed: Editors may upload (and the token must also hold `Photos.Write`) |
+| `POST /organizations/2/photos` | Viewer at 2 | **403**: Viewers may not upload |
+| `GET /organizations/3/albums` | none | **403**: not a member |
+
+The organization switcher in PhotoDrop Web, the drop-down that says "Lumen Studio", is purely a user interface convenience. It decides which organization id the web app puts in the URLs it calls. It grants nothing: change the number in the URL by hand and the API still checks the membership table. Treating a user-supplied organization id as trusted, without that check, is a classic vulnerability called an insecure direct object reference, and Part 11 takes it apart. For now the rule is: **the request names the organization; the membership table decides whether that is allowed.**
+
+Why not put "current organization" in the token instead? Because a token is issued once and then used for an hour or more, while Ana may switch studios ten times in that hour. A per-organization token would need a fresh sign-in or token request each time she switched, and would still need checking against the database to notice a removed membership. Part 9 shows how PhotoDrop's own data *can* be put into tokens, and Part 11 explains when that is and is not a good idea.
+
+## Hands-on: the linking logic, run locally
+
+The code above was built and run as a small .NET 10 console program against an in-memory SQLite database, with a hand-made `ClaimsPrincipal` standing in for a validated token. It signs Ana in twice, gives her the two memberships from the running example, and asks about three organizations:
+
+```text
+first sign-in created user 1; second lookup found user 1
+org 1: Editor
+org 2: Viewer
+org 3: not a member -> 403
+```
+
+The first call created the row; the second found it by `oid` without creating another. No Entra tenant was involved, which is the point: this half of the design is ordinary application code and can be tested like any other.
+
+## Creating and disabling people from code
+
+So far people have created their own Entra accounts through the user flow. PhotoDrop also needs to do it **itself**: when an Owner invites someone who has never used PhotoDrop, when Part 10 brings across existing users, and when someone must be locked out. All three go through **Microsoft Graph**, the API over the directory that [Azure Identity Part 9](/notes/azure-identity/microsoft-graph) introduced, called **app-only**: PhotoDrop's back end acts as itself, with no person signed in, exactly like the mail reader in that series.
+
+### The provisioning app
+
+This needs one more app registration inside the external tenant, separate from the PhotoDrop API and PhotoDrop Web registrations:
+
+| Setting | Value |
+|---|---|
+| Name | PhotoDrop provisioning |
+| Kind | Confidential client, no redirect URI, no person ever signs in to it |
+| Credential | A certificate, kept in Key Vault ([Azure Identity Part 4](/notes/azure-identity/credentials)) |
+| Microsoft Graph application permissions | `User.Create` to create accounts; `User.EnableDisableAccount.All` plus `User.Read.All` to enable and disable them; `User.RevokeSessions.All` to sign someone out everywhere |
+| Consent | Admin consent, granted once by a tenant administrator |
+
+Those are the least-privileged permissions that Microsoft's Graph reference pages list for each operation as of November 2026. The broad `User.ReadWrite.All` would also work, but it can change almost anything about any user, and a provisioning job should not hold more power than its job needs. The Graph page for updating users adds one more condition for `accountEnabled`: for some target accounts, particularly ones holding administrator roles, an app-only caller also needs a suitable Microsoft Entra administrator role. Check its "who can perform sensitive actions" table before relying on the permission alone; ordinary PhotoDrop members hold no admin roles.
+
+### Creating an account
+
+Microsoft's [Create User](https://learn.microsoft.com/en-us/graph/api/user-post-users?view=graph-rest-1.0) reference has an example specifically for customer accounts in external tenants. Adapted to PhotoDrop, the request looks like this:
+
+```http
+POST https://graph.microsoft.com/v1.0/users
+Authorization: Bearer ACCESS_TOKEN_FOR_GRAPH
+Content-Type: application/json
+
+{
+  "displayName": "Ana Example",
+  "identities": [
+    {
+      "signInType": "emailAddress",
+      "issuer": "photodropcustomers.onmicrosoft.com",
+      "issuerAssignedId": "ana@example.com"
+    }
+  ],
+  "mail": "ana@example.com",
+  "passwordProfile": {
+    "password": "A-LONG-RANDOM-PASSWORD-NOBODY-SEES",
+    "forceChangePasswordNextSignIn": false
+  },
+  "passwordPolicies": "DisablePasswordExpiration"
+}
+```
+
+Each field has a job:
+
+- **`identities`** says how this person signs in. `signInType` `emailAddress` makes the email their sign-in name; `issuer` is the tenant's own default domain, meaning "a local account of this tenant"; `issuerAssignedId` is the email itself. This is the one place an email address is used, and it is used as a *username*, not as a key in PhotoDrop's database.
+- **`passwordProfile`** must contain a password when an account is created. PhotoDrop generates a long random one and never shows it to anyone. The person sets their own through the user flow's password reset (Part 7) the first time they sign in. Microsoft's migration guide for external tenants uses the same random-password approach for users whose real password is not available.
+- **`passwordPolicies`** `DisablePasswordExpiration`: Microsoft's example notes that password expiry must be disabled for local account identities.
+
+**Only create accounts for email addresses that are known to be right.** The `issuerAssignedId` above is more than a username. Because the account is created with a password nobody knows, the way in is the user flow's "Forgot password?", which sends a one-time code to that address. Whoever reads that mailbox can set the password and become Ana. If PhotoDrop's `Users.Email` holds a typo, an old address from a previous job, or an address a customer typed for someone else and nobody ever confirmed, provisioning hands the account to a stranger. Before calling Graph, PhotoDrop checks that the address was **verified**: confirmed by a link or code PhotoDrop sent at some point, or received from an invitation Ana accepted. Unverified people get an invitation email first, and their Entra account is created only after they prove they own the address. The same applies to bulk provisioning in Part 10: an import is only as safe as the worst email address in it.
+
+The response is `201 Created` with the new user object. Its `id` is the object ID: the value that will appear as `oid` in Ana's tokens. PhotoDrop saves it into `Users.EntraObjectId` in the same operation that creates or updates Ana's row, so the link exists before she ever signs in. Microsoft's example response also shows that the account's `userPrincipalName` is generated automatically from that id and the tenant domain; it is an internal name, not something Ana types.
+
+In C#, with the Microsoft Graph SDK (version 6 at the time of writing) and a credential from Azure.Identity, the same call and the disable call look like this. The project builds on .NET 10; it was not run against a tenant.
+
+```csharp
+public class EntraAccounts(GraphServiceClient graph, string tenantDomain)
+{
+    // tenantDomain is the external tenant's default domain, e.g. "photodropcustomers.onmicrosoft.com".
+
+    public async Task<Guid> CreateAsync(string email, string displayName, CancellationToken ct)
+    {
+        var created = await graph.Users.PostAsync(new GraphUser
+        {
+            DisplayName = displayName,
+            Mail = email,
+            Identities =
+            [
+                new ObjectIdentity
+                {
+                    SignInType = "emailAddress",
+                    Issuer = tenantDomain,
+                    IssuerAssignedId = email,
+                },
+            ],
+            PasswordProfile = new PasswordProfile
+            {
+                // Nobody ever sees this password. The person sets their own through
+                // the user flow's password reset on first sign-in.
+                Password = RandomPassword(),
+                ForceChangePasswordNextSignIn = false,
+            },
+            PasswordPolicies = "DisablePasswordExpiration",
+        }, cancellationToken: ct);
+
+        // The new user's id IS the oid that will appear in their tokens.
+        return Guid.Parse(created!.Id!);
+    }
+
+    public async Task DisableAsync(Guid objectId, CancellationToken ct)
+    {
+        // 1. No new sign-ins.
+        await graph.Users[objectId.ToString()].PatchAsync(
+            new GraphUser { AccountEnabled = false }, cancellationToken: ct);
+
+        // 2. Refresh tokens and browser sessions stop working (after a short delay).
+        //    Access tokens already issued stay valid until they expire.
+        await graph.Users[objectId.ToString()].RevokeSignInSessions
+            .PostAsRevokeSignInSessionsPostResponseAsync(cancellationToken: ct);
+    }
+}
+```
+
+`GraphUser` is an alias for `Microsoft.Graph.Models.User`, needed because PhotoDrop has its own `User` class. The `GraphServiceClient` is built the same way as in Azure Identity Part 9, from the provisioning app's own credential and the scope `https://graph.microsoft.com/.default`.
+
+Two operational notes. Graph **throttles** heavy callers, and a bulk job (Part 10 creates thousands of accounts) must handle `429` responses by waiting as told; Microsoft's migration guide points at Graph's throttling guidance for exactly this. And on **cost**: as of November 2026, Microsoft's overview of external tenants states that machine-to-machine authentication (the client credentials flow) in External ID requires the **M2M Premium add-on**, which the External ID pricing page lists as *M2M Authentication*, charged per client-credentials authentication in external tenants. Neither page says whether tokens a back end obtains for Microsoft Graph itself fall under it, so check both pages before building heavy app-only automation. Part 13 returns to machine callers and their cost.
+
+### Disabling an account
+
+Disabling is two Graph calls, and the comment in `DisableAsync` is the important part. Setting `accountEnabled` to `false` stops new sign-ins. The [revokeSignInSessions](https://learn.microsoft.com/en-us/graph/api/user-revokesigninsessions?view=graph-rest-1.0) action then invalidates the person's refresh tokens and browser session cookies; Microsoft notes there can be a delay of a few minutes. Neither call reaches into a token that has **already been issued**. An access token is a signed, self-contained statement (the MCP series' [Inside a token](/notes/mcp/inside-a-token) explains why it can be checked without asking Entra), so it stays valid until it expires. Microsoft's [token lifetime](https://learn.microsoft.com/en-us/entra/identity-platform/configurable-token-lifetimes) documentation gives the default access token lifetime as a random value between 60 and 90 minutes.
+
+That gap is not a flaw to be patched in Entra. It is a property of self-contained tokens, and it is the reason PhotoDrop also records the decision in its own database and checks membership live on every request.
+
+## Offboarding: three different removals
+
+"Remove Ana" means three different things, and confusing them is the most common offboarding bug in multi-organization products.
+
+| Situation | What changes in PhotoDrop's database | What changes in the external tenant | Ana's other organizations |
+|---|---|---|---|
+| Ravi removes Ana from Lumen Studio | Delete the (Ana, Lumen) `Memberships` row | **Nothing** | Unaffected: she is still a Viewer at Harbor & Pine |
+| Ana closes her PhotoDrop account | Delete all her memberships; keep or anonymize her `Users` row per the data policy | Disable the account, revoke sessions, later delete it | All gone, as she asked |
+| Harbor & Pine Agency leaves PhotoDrop | Delete the organization's memberships and, per policy, its data | **Nothing**: its members may belong elsewhere | Unaffected |
+
+The tempting mistake is in the first row: an Owner clicks "Remove member", and the code disables the person's Entra account. That would lock Ana out of Harbor & Pine too, because of a decision made by Lumen Studio. **A studio owns its memberships, not its members' identities.** Only PhotoDrop itself, acting on the person's own request or on a policy decision such as abuse, touches the Entra account.
+
+How quickly does each removal take effect?
+
+- **Removing a membership** takes effect on Ana's **next request**, because the API checks the membership table live. Her token is still valid, but it never said she was in Lumen, so there is nothing stale to wait for.
+- **Disabling the account** blocks new sign-ins at once, cuts off refresh tokens after a few minutes, and leaves any access token she already holds working until it expires, unless PhotoDrop also marks her as removed in its own data, which its live checks see immediately.
+
+Part 9 adds a twist: if PhotoDrop copies memberships *into* the token, the first row stops being instant. Part 11 measures that trade-off properly.
+
+### Deleting versus disabling
+
+Disabling is reversible: set `accountEnabled` back to `true` and Ana can sign in again with the same object ID. Deleting is different. Microsoft's guide to [managing customer accounts](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-manage-customer-accounts) explains that a deleted user can be restored within the first 30 days; after that, or after a permanent delete, the object is gone. If the same person later signs up again with the same email address, Entra creates a **new** account with a **new** object ID. PhotoDrop's linking code finds no row for it and creates a fresh, empty user.
+
+That is correct behaviour, not a bug. A deleted account's photos should not silently reappear for whoever next registers the same address. If a returning customer's history must be reattached, that is a deliberate support action, verified by a person, that updates `EntraObjectId` on the old row.
+
+## Common questions
+
+**If Entra already knows Ana's email, why does PhotoDrop store it too?**
+For display and contact: showing "ana@example.com" in a member list, or sending an invitation. It is a copy, refreshed from tokens or Graph when convenient, and it is allowed to be stale or wrong. Nothing ever looks a user up by it.
+
+**Can two PhotoDrop users have the same email?**
+In this design, yes, and that is fine. An old individual account from before migration and a new Entra sign-up might briefly share an address. Because the join is on `EntraObjectId`, the duplication cannot cause one person to see the other's data. Merging two such accounts is a deliberate, verified operation, never an automatic one.
+
+**Why not store `sub` instead of `oid`? OpenID Connect says `sub` is the identifier.**
+It is, and for a product with a single app receiving tokens it would work well. In Entra, `sub` is pairwise: its value depends on which app receives the token. PhotoDrop has several, and it creates accounts through Microsoft Graph, which returns the object ID. Storing `oid` keeps one value everywhere.
+
+**Is the object ID a secret?**
+No. It identifies an account; it does not prove anything. Knowing Ana's object ID does not let anyone sign in as her or get a token for her. It should still not be published carelessly, since it lets systems correlate her across apps, which is the privacy concern pairwise `sub` exists to address.
+
+**What happens if Ana signs up through the user flow before Ravi's invitation is redeemed?**
+Her first API call creates a `Users` row for her `oid` with no memberships. When she opens the invitation link, the redemption adds the Lumen membership to that same row. The order does not matter, because both paths meet at the `oid`.
+
+**Does disabling Ana's Entra account remove her from her organizations?**
+No. The membership rows are PhotoDrop data and stay until PhotoDrop deletes them. A disabled account simply cannot obtain new tokens. Whether to delete memberships when an account is disabled is a product decision; keeping them makes re-enabling painless.
+
+**Can an Owner at Lumen disable a member's account?**
+They should not be able to, and PhotoDrop's API should not offer it. An Owner can remove someone from Lumen. Disabling an identity affects every organization the person belongs to, so it belongs to PhotoDrop's own administrators.
+
+**Why does PhotoDrop need a separate provisioning registration? Could the API's registration call Graph?**
+It could, technically, but then the registration that receives every customer's tokens would also hold the power to create and disable every customer's account. Separating them means a leaked API credential cannot be used to rewrite the directory, and each registration's permissions describe one job.
+
+## Sources
+
+- [Access token claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference): `oid`, `sub`, `tid`, and which claims are safe for authorization
+- [ID token claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference): pairwise `sub`, the mutable `email` and `preferred_username`, and "use claims to reliably identify a user"
+- [Supported features in external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-supported-features-customers): groups and application roles being phased into external tenants
+- [Create User (Microsoft Graph v1.0)](https://learn.microsoft.com/en-us/graph/api/user-post-users?view=graph-rest-1.0): least-privileged permissions and the example for customer accounts in external tenants
+- [Update user (Microsoft Graph v1.0)](https://learn.microsoft.com/en-us/graph/api/user-update?view=graph-rest-1.0): the permissions needed to change `accountEnabled`
+- [user: revokeSignInSessions](https://learn.microsoft.com/en-us/graph/api/user-revokesigninsessions?view=graph-rest-1.0): what revocation invalidates, and the delay
+- [Configurable token lifetimes](https://learn.microsoft.com/en-us/entra/identity-platform/configurable-token-lifetimes): default access token lifetime of 60 to 90 minutes
+- [Add and manage customer accounts](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-manage-customer-accounts): creating, deleting and the 30-day restore window in external tenants
+- [Migrate users and credentials to External ID](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-migrate-users): random passwords for users created by code, and Graph throttling during bulk creation
+- [External ID pricing](https://learn.microsoft.com/en-us/entra/external-id/external-identities-pricing): monthly active users and the M2M Authentication add-on (the M2M Premium add-on)
+- [Microsoft Entra External ID in external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/overview-customers-ciam): machine-to-machine authentication requires the M2M Premium add-on
+- [OpenID Connect Core 1.0, section 8: Subject Identifier Types](https://openid.net/specs/openid-connect-core-1_0.html#SubjectIDTypes): public and pairwise subject identifiers
+
+## What comes next
+
+PhotoDrop's API can now turn any validated token into a PhotoDrop user and a set of memberships, but it does so with a database query on every request. **Part 9** looks at the other direction: having Entra call PhotoDrop *while issuing the token*, so that the token itself carries `photodrop_uid`, and what it costs to put your own data there.

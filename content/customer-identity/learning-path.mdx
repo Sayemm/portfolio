@@ -1,0 +1,85 @@
+---
+title: "Learning path: customer identity from zero"
+date: 2026-11-30
+status: written
+minutes: 7
+order: 0
+lead: "The ordered path through the other half of identity: people signing in to an API you build. It starts from the vocabulary of the Azure Identity series and adds what that series leaves out: your API as a resource with its own permissions, the apps that call it, a person's sign-in traced request by request, Entra External ID as a directory for customers, your own data inside the token, bringing existing users across, deciding access inside your API, customers' own sign-in systems, machine callers, and whether to build or buy the whole thing."
+---
+
+This is the map for the second half of identity. The [Azure Identity](/notes/azure-identity/why-software-need-identity) series was about a **program proving who it is**: a background job in a company's own directory, calling APIs that someone else built. This topic turns that around. A **person** proves who they are, to an API **you** built, often through an app you do not control, such as an AI assistant acting on their behalf.
+
+Almost every product that has customers faces this, and it raises questions the first series never had to answer. Where do customers' accounts live? How does an API say which permissions exist, and which apps may ask for them? How does a token come to carry "this person belongs to this customer organization, as an editor"? What happens to the passwords people already have? Each part answers one of those questions, from the ground up.
+
+The same two rules as every series in this notebook apply. **No forward references**: no part leans on a term an earlier part has not built. And **no permanent black boxes**: every "the identity provider just does X" gets opened at least once.
+
+## Before you start
+
+The Azure Identity series is the foundation. Read these parts first; each part here assumes them:
+
+| Azure Identity part | What it gives you here |
+|---|---|
+| [Part 1: Why software needs an identity](/notes/azure-identity/why-software-need-identity) | Authentication versus authorization, and Azure versus Entra |
+| [Part 2: Tenants](/notes/azure-identity/tenants) | What a directory is, and the difference between a workforce tenant and an external tenant |
+| [Part 3: App registration vs service principal](/notes/azure-identity/app-registration-vs-service-principal) | The blueprint and the identity, and the two sides of a registration: the caller and the called |
+| [Part 5: API permissions](/notes/azure-identity/api-permission) | Delegated versus application permissions, consent, `scp` versus `roles` |
+| [Part 7: OAuth 2.0 and tokens](/notes/azure-identity/oauth-2.0-and-tokens) | Tokens, claims, the client-credentials flow, and a first look at the authorization code flow |
+| [Part 12: Failure modes and debugging](/notes/azure-identity/failure-modes-and-debugging) | 401 versus 403, and reading a token to settle an argument |
+
+The other Azure Identity parts (credentials, RBAC, managed identity, Graph, Key Vault, GitHub Actions) are useful but not required here. Part 4 on credentials helps once a part mentions a client secret.
+
+For anyone who wants the protocols in even more depth, the MCP series has two parts that go further than this topic needs: [OAuth from the beginning](/notes/mcp/oauth-from-the-beginning) and [Inside a token](/notes/mcp/inside-a-token). They are optional.
+
+## The running example
+
+Concepts stick when they have to do a job, so one product runs through every part.
+
+**PhotoDrop** is the photo-upload service from the Azure series. Until now it has been a product for individuals: each person has an account, with a password stored in PhotoDrop's own database. PhotoDrop is now adding **PhotoDrop for Teams**: photography studios and agencies sign up as **organizations**, and each organization has **members** with a role inside it: Owner, Editor or Viewer.
+
+Three kinds of caller will reach PhotoDrop's API by the end:
+
+<Diagram title="Who calls PhotoDrop's API">
+  <DiagramRow>
+    <DiagramNode title="A member, in PhotoDrop's web app" sub="a person, signed in" items="the everyday case" />
+    <DiagramNode title="A member, through another app" sub="a person, via an AI assistant" items="acting on their behalf" />
+    <DiagramNode title="A studio's own script" sub="no person at all" items="a nightly export job" />
+  </DiagramRow>
+</Diagram>
+
+Each one raises different questions, and between them they cover everything in the topic.
+
+**Mostly hands-on.** Parts 2 to 6 build in the workforce developer tenant from the Azure Identity series, because it already exists and everything works the same way there. From Part 7 on, the parts use an Entra External ID tenant (free up to a monthly allowance of active users). The API is a small ASP.NET Core app running on a laptop. Nothing needs to be deployed to Azure.
+
+## The parts
+
+**Part 1: Two kinds of sign-in.** Where the Azure Identity series stops and this topic starts: the four parties in every sign-in, the three ways an API gets called, why an AI assistant is just another app acting for a person, how customer identity differs from workforce identity, and the two layers of authorization every product ends up with.
+
+**Part 2: Your API as a resource.** The resource side of an app registration, built from scratch: the Application ID URI, the audience a token carries, the two access token formats and the setting that chooses between them, and why an API must refuse tokens that were meant for someone else.
+
+**Part 3: Permissions you define.** Scopes for apps acting on behalf of a person, app roles for apps acting as themselves, how consent works for permissions you invented, and how each appears in a token.
+
+**Part 4: The apps that call your API.** Client registrations, public versus confidential clients, redirect URIs, and the three ways an identity provider can learn about an app it has never seen: registering it in advance, letting it register itself, or reading a description it publishes, and which of them Entra supports today.
+
+**Part 5: Signing a person in, request by request.** The authorization code flow with PKCE against Entra, every request and response written out and performed by hand, plus one Entra habit that surprises people: how it decides which API a token is for.
+
+**Part 6: Checking the token in your API.** Protecting an ASP.NET Core API with JWT bearer authentication: which settings check what, requiring a scope or a role, and the claim-renaming gotcha that breaks first attempts.
+
+**Part 7: Entra External ID.** A directory for customers, set up from nothing: creating an external tenant, its `ciamlogin.com` authority and issuer, sign-up and sign-in flows, local accounts and one-time codes, social sign-in, branding, registering the API and web app again, pricing per monthly active user, and why each environment gets its own tenant.
+
+**Part 8: Your customers are not Entra tenants.** One directory for every customer organization, membership and roles kept in your own data, linking an identity to your own user record (and why an email address is the wrong key), one person in several organizations, creating and disabling accounts from code, and offboarding.
+
+**Part 9: Putting your own data in the token.** Custom authentication extensions: how Entra can call your own endpoint while issuing a token, so that the token carries your own user ID, plus how Entra proves the call is genuine, what happens when the endpoint is slow or down, how big a token may grow, and what never belongs in a token.
+
+**Part 10: Bringing existing users across.** The options when people already have passwords in your own database: forcing resets, importing password hashes, just-in-time migration, and migrating on login in your own app, plus why the way the old passwords were hashed decides which options are open, and how to run both systems side by side and roll back.
+
+**Part 11: Deciding access inside your API.** What belongs in the token and what must be checked live, why a token can be out of date, how fast a removed member really loses access, insecure direct object references, keeping all of it in one place, and an audit trail.
+
+**Part 12: Customers' own sign-in.** When a customer organization wants its people to sign in with their own company accounts: federation with OpenID Connect, SAML and WS-Federation, how sign-in picks the right identity provider, what it changes for everything above, and offboarding when the studio disables someone.
+
+**Part 13: Machine callers.** A customer's script, with no person present: the client-credentials flow pointed at your own API, app roles as its permissions, one client per customer mapped to its organization, certificates over secrets, rate limits per client, and why not an API key.
+
+**Part 14: Build or buy.** What an identity provider actually does for you, what hosting your own leaves you owning, and a way to compare providers that does not start from a feature list.
+
+**Part 15: When sign-in fails.** The failures specific to people signing in, sorted by where each one shows itself: at /authorize, at /token, at your own API, and when a refresh token stops working. How to read an Entra error, the AADSTS codes worth knowing, a debugging checklist, and the whole topic in one table.
+
+<NoteToSelf>Identity products change quickly. Entra External ID in particular gains features every few months. Wherever a detail depends on a feature being generally available, the part says so, and the topic's links page points at the official Microsoft Learn pages to check against.</NoteToSelf>

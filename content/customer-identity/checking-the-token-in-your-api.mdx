@@ -1,0 +1,776 @@
+---
+title: "Checking the token in your API"
+date: 2026-11-30
+status: written
+minutes: 30
+order: 6
+lead: "Part 5 ended with a real access token for PhotoDrop API. This part builds the API that receives it: a small ASP.NET Core minimal API that validates every token with the JWT bearer handler, then decides with authorization policies. It explains which setting checks what (authority and discovery document, issuer, audience, signing keys, lifetime and clock skew), requires a scope for people and an app role for machines, reads oid, sub, tid and azp, shows the claim-renaming gotcha breaking a working API in front of you, separates 401 from 403 and the WWW-Authenticate header that comes with them, and ends with Microsoft.Identity.Web as the higher-level option."
+---
+
+[Part 5](/notes/customer-identity/signing-a-person-in) did the client's half of the work by hand: it signed Ana in, traded a code for tokens, and ended holding an **access token** addressed to PhotoDrop API. A token on its own does nothing. Somewhere an API has to receive it, decide whether it is genuine, and decide what the caller may do with it.
+
+That API is the **resource server** from Part 1, and [Part 2](/notes/customer-identity/your-api-as-a-resource) listed what it is responsible for: refuse any token that was not made by its identity provider, refuse any token addressed to someone else, refuse expired tokens. [Part 3](/notes/customer-identity/permissions-you-define) added the permission rules: endpoints for people check `scp`, the export endpoint checks `roles` and that no person is present, and a token with neither is refused.
+
+This part turns those rules into running code. It builds **PhotoDrop.Api**, an ASP.NET Core minimal API on .NET 10, protects it with the `Microsoft.AspNetCore.Authentication.JwtBearer` package, and then calls it: with no token, with a broken token, with an expired one, with the wrong permission and with the right one. Every response shown below was produced by the code shown below.
+
+## What the API does with every request
+
+Before any code, the order of events. Each request to PhotoDrop's API passes through two separate stages before the endpoint runs:
+
+<Diagram title="Two stages in front of every endpoint">
+  <DiagramRow>
+    <DiagramNode title="Request" sub="Authorization: Bearer ..." items="a token, or nothing" />
+    <DiagramArrow label="first" />
+    <DiagramNode title="Authentication" sub="the JWT bearer handler" items="signature, issuer, audience, lifetime" />
+    <DiagramArrow label="then" />
+    <DiagramNode title="Authorization" sub="policies" items="scope? role? app-only?" />
+    <DiagramArrow label="only if both pass" />
+    <DiagramNode title="Endpoint" sub="your code" items="returns albums, photos, exports" />
+  </DiagramRow>
+</Diagram>
+
+The two stages answer the two questions from Azure Identity [Part 12](/notes/azure-identity/failure-modes-and-debugging), and each has its own failure code:
+
+| Stage | Question | Fails with |
+|---|---|---|
+| Authentication | Is this a genuine, unexpired token, made by PhotoDrop's identity provider, addressed to PhotoDrop API? | **401 Unauthorized** |
+| Authorization | Does this token carry the permission this endpoint needs? | **403 Forbidden** |
+
+The authentication stage runs the four checks from the MCP series' [Inside a token](/notes/mcp/inside-a-token): signature, issuer, audience and lifetime. The authorization stage reads the permissions that Part 3 defined. A third check, whether this person may act in *this* organization, belongs to PhotoDrop's own data and comes later (Part 11); this part says exactly where it would go.
+
+## The pieces ASP.NET Core provides
+
+ASP.NET Core splits the work into a few named parts. Knowing the names makes the code readable:
+
+| Term | What it is | In PhotoDrop.Api |
+|---|---|---|
+| **Middleware** | A step that every request passes through, in the order the steps were added | `UseAuthentication()`, then `UseAuthorization()` |
+| **Authentication scheme** | A named way of working out who the caller is | `Bearer`, from `JwtBearerDefaults.AuthenticationScheme` |
+| **Authentication handler** | The code behind a scheme. For JWT bearer it reads the `Authorization` header and validates the token | Configured by `AddJwtBearer(...)` |
+| **ClaimsPrincipal** | The result: an object holding the validated token's claims, available as the request's user | Read by the `/me` endpoint |
+| **Authorization policy** | A named rule that a ClaimsPrincipal must satisfy | `Photos.Read`, `Photos.Write`, `Photos.Export` |
+| **Challenge** | What the authentication handler does when an endpoint needs a user and there is none: a 401 with `WWW-Authenticate` | Automatic |
+| **Forbid** | What happens when there is a user but a policy fails: a 403 | Automatic |
+
+The authentication handler never decides whether a request may proceed; it only reports who the caller is, or that it could not tell. The authorization middleware makes the decision, using the policy each endpoint asked for.
+
+## Hands-on: create the project
+
+The machine needs the .NET 10 SDK. From any empty folder:
+
+```powershell
+dotnet new web -n PhotoDrop.Api -f net10.0 -o PhotoDrop.Api
+cd PhotoDrop.Api
+dotnet add package Microsoft.AspNetCore.Authentication.JwtBearer --version 10.0.15
+```
+
+`dotnet new web` creates the smallest ASP.NET Core project: one `Program.cs`, configuration files and nothing else. The package version is pinned on purpose. At the time of writing, the newest major version of the package targets .NET 11, and adding it to a `net10.0` project without a version fails with error **NU1202** ("not compatible with net10.0"). The 10.0.x line is the one that matches the framework.
+
+### Configuration
+
+Replace `appsettings.json` with:
+
+```json
+{
+  "Entra": {
+    "Authority": "https://login.microsoftonline.com/aaaabbbb-0000-cccc-1111-dddd2222eeee/v2.0",
+    "Issuer": "https://login.microsoftonline.com/aaaabbbb-0000-cccc-1111-dddd2222eeee/v2.0",
+    "Audience": "11112222-bbbb-3333-cccc-4444dddd5555"
+  },
+  "Logging": {
+    "LogLevel": {
+      "Default": "Information",
+      "Microsoft.AspNetCore": "Warning"
+    }
+  },
+  "AllowedHosts": "*"
+}
+```
+
+The GUIDs are the example values from Part 2: TENANT_ID is `aaaabbbb-0000-cccc-1111-dddd2222eeee` and PhotoDrop API's client ID is `11112222-bbbb-3333-cccc-4444dddd5555`. Replace them with your own tenant ID and your own PhotoDrop API client ID. None of these values is a secret: an API that only validates tokens needs no client secret at all, because it never asks Entra for anything except public metadata.
+
+`Authority` and `Issuer` hold the same string here. They are kept as two settings on purpose, because they are two different things that happen to coincide in a workforce tenant. In the external tenant of Part 7 they differ, and keeping them apart now means that move is a configuration change only.
+
+Then set the local address in `Properties/launchSettings.json`, replacing the generated profiles with one:
+
+```json
+{
+  "$schema": "https://json.schemastore.org/launchsettings.json",
+  "profiles": {
+    "http": {
+      "commandName": "Project",
+      "dotnetRunMessages": true,
+      "launchBrowser": false,
+      "applicationUrl": "http://localhost:5080",
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development"
+      }
+    }
+  }
+}
+```
+
+`dotnet run` reads this file, so the API listens on `http://localhost:5080` in the **Development** environment. The environment name matters later: one feature in the code below exists only in Development.
+
+## Program.cs, in full
+
+This is the complete file. The sections after it take it apart line by line.
+
+```csharp
+using System.Security.Claims;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
+using Microsoft.IdentityModel.Tokens;
+
+var builder = WebApplication.CreateBuilder(args);
+
+var entra = builder.Configuration.GetSection("Entra");
+var authority = entra["Authority"] ?? throw new InvalidOperationException("Entra:Authority is missing.");
+var issuer = entra["Issuer"] ?? throw new InvalidOperationException("Entra:Issuer is missing.");
+var audience = entra["Audience"] ?? throw new InvalidOperationException("Entra:Audience is missing.");
+
+builder.Services
+    .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        // Where the discovery document lives, and through its jwks_uri, the signing keys.
+        options.Authority = authority;
+
+        // Keep claim names exactly as Entra wrote them: "oid", "sub", "scp", "roles".
+        options.MapInboundClaims = false;
+
+        options.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidIssuer = issuer,                             // iss: exactly this tenant's v2.0 issuer
+            ValidAudience = audience,                         // aud: PhotoDrop API's client ID (v2.0 tokens)
+            ValidAlgorithms = [SecurityAlgorithms.RsaSha256], // Entra signs with RS256; refuse anything else
+            ClockSkew = TimeSpan.FromMinutes(2),              // tolerance for clock drift (default: 5 minutes)
+            NameClaimType = "name",
+            RoleClaimType = "roles",
+        };
+
+        // Development only: accept tokens minted on this machine. See UseLocalTestTokens below.
+        var testKey = builder.Configuration["LocalTestTokens:SigningKey"];
+        if (builder.Environment.IsDevelopment() && !string.IsNullOrEmpty(testKey))
+        {
+            UseLocalTestTokens(options, testKey);
+        }
+    });
+
+builder.Services.AddAuthorizationBuilder()
+    .AddPolicy("Photos.Read", policy => policy.RequireAssertion(context => HasScope(context.User, "Photos.Read")))
+    .AddPolicy("Photos.Write", policy => policy.RequireAssertion(context => HasScope(context.User, "Photos.Write")))
+    .AddPolicy("Photos.Export", policy => policy
+        .RequireRole("Photos.Export")
+        .RequireAssertion(context => IsAppOnly(context.User)));
+
+var app = builder.Build();
+
+app.UseAuthentication();
+app.UseAuthorization();
+
+var organizations = app.MapGroup("/organizations");
+
+organizations.MapGet("/", () => new[]
+{
+    new { Id = "lumen", Name = "Lumen Studio" },
+    new { Id = "harbor-pine", Name = "Harbor & Pine Agency" },
+}).RequireAuthorization("Photos.Read");
+
+organizations.MapGet("/{orgId}/albums", (string orgId) => new[]
+{
+    new { Id = "wedding-0412", Title = "Wedding, 12 April" },
+}).RequireAuthorization("Photos.Read");
+
+organizations.MapGet("/{orgId}/albums/{albumId}/photos", (string orgId, string albumId) => new[]
+{
+    new { Id = "p-001", FileName = "IMG_0001.jpg" },
+}).RequireAuthorization("Photos.Read");
+
+organizations.MapPost("/{orgId}/photos", (string orgId) =>
+    Results.Created($"/organizations/{orgId}/photos/p-002", new { Id = "p-002" }))
+    .RequireAuthorization("Photos.Write");
+
+organizations.MapGet("/{orgId}/exports/today", (string orgId) => new
+{
+    OrganizationId = orgId,
+    Photos = new[] { "p-001" },
+}).RequireAuthorization("Photos.Export");
+
+// Echoes who is calling, read from the validated token.
+app.MapGet("/me", (ClaimsPrincipal user) => new
+{
+    ObjectId = user.FindFirstValue("oid"),
+    Subject = user.FindFirstValue("sub"),
+    TenantId = user.FindFirstValue("tid"),
+    ClientAppId = user.FindFirstValue("azp"),
+    Scopes = user.FindFirstValue("scp"),
+    Roles = user.FindAll("roles").Select(claim => claim.Value),
+    AllClaims = user.Claims.Select(claim => new { claim.Type, claim.Value }),
+}).RequireAuthorization();
+
+app.Run();
+
+// "scp" is ONE claim holding a space-separated list, for example "Photos.Read Photos.Write".
+static bool HasScope(ClaimsPrincipal user, string scope) =>
+    user.FindFirstValue("scp")?.Split(' ').Contains(scope) ?? false;
+
+// No person in the token. The optional "idtyp" claim says so directly when it is configured;
+// without it, an app-only token has no "scp" and its "oid" and "sub" both name the client.
+static bool IsAppOnly(ClaimsPrincipal user) =>
+    user.FindFirstValue("idtyp") is { } tokenType
+        ? tokenType == "app"
+        : !user.HasClaim(claim => claim.Type == "scp")
+          && user.FindFirstValue("oid") is { } objectId
+          && objectId == user.FindFirstValue("sub");
+
+// Development only. Swaps Entra's discovery document for a fixed configuration holding one
+// local test key, so tokens minted on this machine can exercise the authorization policies.
+// The issuer, audience and lifetime checks stay exactly as configured above.
+static void UseLocalTestTokens(JwtBearerOptions options, string base64Key)
+{
+    options.Configuration = new OpenIdConnectConfiguration();  // nothing is downloaded from Entra
+    options.TokenValidationParameters.IssuerSigningKey = new SymmetricSecurityKey(Convert.FromBase64String(base64Key));
+    options.TokenValidationParameters.ValidAlgorithms = [SecurityAlgorithms.HmacSha256];
+}
+```
+
+Run `dotnet build`. It completes with no warnings and no errors. The endpoints return fixed sample data; the point of this part is everything in front of them.
+
+## Authority: where the keys come from
+
+`options.Authority` is the most powerful line in the file, because it quietly sets up the signature check.
+
+When the first token arrives, the handler appends `/.well-known/openid-configuration` to the authority and downloads the **discovery document** that Part 2 introduced and Part 5 read in full:
+
+```text
+https://login.microsoftonline.com/TENANT_ID/v2.0/.well-known/openid-configuration
+```
+
+From that document it takes two values: the `issuer`, and the `jwks_uri`, the address of the tenant's **public signing keys** (a JSON Web Key Set). It downloads the keys, caches both documents, and from then on checks every token's signature against the cached keys without calling Entra again.
+
+<Diagram title="What Authority sets in motion">
+  <DiagramRow>
+    <DiagramNode title="First token arrives" sub="PhotoDrop.Api" items="no keys cached yet" />
+    <DiagramArrow label="GET discovery document" />
+    <DiagramNode title="Entra" sub="login.microsoftonline.com" items="issuer, jwks_uri, endpoints" />
+    <DiagramArrow label="GET jwks_uri" />
+    <DiagramNode title="Public keys" sub="cached in the API" items="one per kid" />
+  </DiagramRow>
+  <DiagramArrow down label="every later token: checked locally, no call to Entra" align="start" />
+  <DiagramRow>
+    <DiagramNode title="Token header names a kid" sub="the key that signed it" />
+    <DiagramArrow label="look up" />
+    <DiagramNode title="Matching public key" sub="verify the RS256 signature" />
+  </DiagramRow>
+</Diagram>
+
+Three details make this robust:
+
+- **Keys rotate, and the handler follows.** Entra signs with one of a set of keys and changes the set periodically. Microsoft's access token documentation tells APIs to handle key changes automatically and suggests checking for new keys about every 24 hours. The library underneath refreshes its cached configuration every 12 hours by default, and the handler's `RefreshOnIssuerKeyNotFound` option, on by default, triggers an early refresh when a token names a key (`kid`) it has not seen. A key rollover therefore costs one extra download, not an outage.
+- **HTTPS is required.** `RequireHttpsMetadata` defaults to true, so the handler refuses to download keys over plain HTTP. An attacker who could swap the keys could make the API accept tokens it forged.
+- **`MetadataAddress` is the long form.** Instead of an authority, you can give the full address of the discovery document. Microsoft's JWT bearer page mentions it for identity providers whose document lives somewhere non-standard. For Entra, the authority is enough.
+
+The authority must be the **v2.0** one, ending in `/v2.0`, because PhotoDrop API's tokens are v2.0 (Part 2 set `requestedAccessTokenVersion` to 2). Microsoft's documentation states that a v2.0 token must be validated against the v2.0 discovery document, and a v1.0 token against the v1.0 one, whatever authority the API happens to be configured with.
+
+## The issuer check
+
+`ValidIssuer` is the exact string the token's `iss` claim must equal. For a v2.0 token from PhotoDrop's development tenant:
+
+```text
+https://login.microsoftonline.com/aaaabbbb-0000-cccc-1111-dddd2222eeee/v2.0
+```
+
+Microsoft's guidance follows OpenID Connect: for an API that uses a tenant-specific discovery document, the issuer in the token must exactly match the issuer in that document. If `ValidIssuer` were left out, the handler would use the issuer from the discovery document, and Microsoft's basic example sets only the authority and the audience. PhotoDrop.Api sets it explicitly for two reasons: the expected value is visible in configuration, where a person debugging a 401 can compare it with a decoded token, and Part 7 needs a different value without touching code.
+
+The issuer check is what makes the API trust **one tenant**. A token from any other Entra tenant is signed by Entra too, with keys from the same global key set, so a signature check alone would accept it. Only the issuer says which directory made it.
+
+## The audience check
+
+`ValidAudience` is the value `aud` must contain. Part 2 explained why it is PhotoDrop API's **client ID** and nothing else: in v2.0 tokens, Microsoft's claims reference says `aud` is always the API's client ID, and accepting only that one value is the tightest possible check. (`JwtBearerOptions.Audience` is a shortcut for the same setting.)
+
+This is the check that stops the **confused deputy** from Part 2. A perfectly genuine token that Ana's browser obtained for some other API in the same tenant carries the same issuer and a valid signature. Only `aud` shows that it was addressed to someone else.
+
+## Algorithms, lifetime and clock skew
+
+**`ValidAlgorithms`** pins the signing algorithm. A token's header names its own algorithm, and the header is written by whoever made the token. Inside a token described the old attack where a forged header claimed `"alg": "none"`. Microsoft's documentation says Entra signs tokens with asymmetric algorithms such as RS256, so PhotoDrop.Api accepts RS256 and nothing else.
+
+**Lifetime** is checked by default: the token must not be used after `exp` or before `nbf`. Entra gives access tokens a random lifetime between 60 and 90 minutes, which Part 2 showed in a decoded token.
+
+**`ClockSkew`** is the tolerance for clocks that disagree. Two servers' clocks are never exactly in step, so the lifetime check allows a margin. The library's default is **5 minutes**, which means a token is still accepted up to five minutes after its `exp`. PhotoDrop.Api narrows that to 2 minutes. Setting it to zero is tempting and usually a mistake: a few seconds of drift between a client, Entra and the API would then reject fresh tokens at random.
+
+## MapInboundClaims: the gotcha that breaks first attempts
+
+By default, the JWT bearer handler **renames** some claims as it reads them. The habit dates from older Microsoft identity frameworks, which used long URI-style claim names; the handler translates the short names in a JWT into those long ones. `JwtBearerOptions.MapInboundClaims` controls it, and its documented default is `true`.
+
+The effect is easiest to see by running the same API twice. The second run used a copy of `Program.cs` with exactly one line changed:
+
+```csharp
+options.MapInboundClaims = true;
+```
+
+Then the same token, holding `Photos.Read`, was sent to both:
+
+| | `MapInboundClaims = false` (PhotoDrop.Api) | `MapInboundClaims = true` (one line changed) |
+|---|---|---|
+| `GET /organizations` with `Photos.Read` | **200 OK** | **403 Forbidden** |
+| Export with an app-only `Photos.Export` token | **200 OK** | **403 Forbidden** |
+
+Nothing about the tokens changed. The `/me` endpoint, called on the second API, shows why:
+
+```json
+{
+  "objectId": null,
+  "subject": null,
+  "tenantId": null,
+  "clientAppId": "22223333-cccc-4444-dddd-5555eeee6666",
+  "scopes": null,
+  "roles": [],
+  "allClaims": [
+    { "type": "aud", "value": "11112222-bbbb-3333-cccc-4444dddd5555" },
+    { "type": "iss", "value": "https://login.microsoftonline.com/aaaabbbb-0000-cccc-1111-dddd2222eeee/v2.0" },
+    { "type": "http://schemas.microsoft.com/identity/claims/tenantid", "value": "aaaabbbb-0000-cccc-1111-dddd2222eeee" },
+    { "type": "azp", "value": "22223333-cccc-4444-dddd-5555eeee6666" },
+    { "type": "http://schemas.microsoft.com/identity/claims/objectidentifier", "value": "55556666-ffff-7777-aaaa-8888bbbb9999" },
+    { "type": "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier", "value": "q8xNcV2zLk0pXbWfE1yR7tGhJ3sAuD9mOiPnB4cT6e" },
+    { "type": "http://schemas.microsoft.com/identity/claims/scope", "value": "Photos.Read" }
+  ]
+}
+```
+
+(The `iat`, `nbf`, `exp`, `ver` and `name` entries are left out; they were not renamed.) Every claim the code looks for by its short name has a different name now:
+
+| In the token | After mapping |
+|---|---|
+| `oid` | `http://schemas.microsoft.com/identity/claims/objectidentifier` |
+| `sub` | `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier` |
+| `tid` | `http://schemas.microsoft.com/identity/claims/tenantid` |
+| `scp` | `http://schemas.microsoft.com/identity/claims/scope` |
+| `roles` | `http://schemas.microsoft.com/ws/2008/06/identity/claims/role` (seen with the app-only token) |
+| `aud`, `iss`, `azp`, `name`, `ver` | unchanged |
+
+So `HasScope` finds no `scp`, the role check finds no `roles`, and `/me` reports nulls, all with a token that validated perfectly. This is why the gotcha is so confusing: authentication succeeds, the 403 looks like a permissions problem, and the permissions in the token are correct.
+
+There are two consistent fixes: turn the mapping off and use the names from the token and the documentation (PhotoDrop.Api's choice), or leave it on and use the long names everywhere. Mixing the two is the bug. Microsoft's claims-mapping page shows `MapInboundClaims = false` as the per-scheme switch. The MCP series reached the same conclusion in [Running it in production](/notes/mcp/running-it-in-production).
+
+Two related settings sit beside it:
+
+- **`NameClaimType = "name"`** tells ASP.NET Core which claim fills `User.Identity.Name`. With mapping off, it has to be named, or `Name` stays empty. It is for display and logs only.
+- **`RoleClaimType = "roles"`** tells `RequireRole` and `IsInRole` which claim holds roles. With mapping off and this line missing, every role check fails.
+
+## Requiring a scope or a role
+
+The authorization half of the file is three policies:
+
+| Policy | Rule | Used by |
+|---|---|---|
+| `Photos.Read` | `scp` contains `Photos.Read` | `GET /organizations`, `GET .../albums`, `GET .../albums/ALBUM_ID/photos` |
+| `Photos.Write` | `scp` contains `Photos.Write` | `POST /organizations/ORG_ID/photos` |
+| `Photos.Export` | `roles` contains `Photos.Export` **and** the token is app-only | `GET /organizations/ORG_ID/exports/today` |
+
+Each endpoint names its policy with `RequireAuthorization("...")`. The `/me` endpoint uses `RequireAuthorization()` with no name, which applies the default policy: any authenticated caller.
+
+### Why the scope check splits a string
+
+Part 3 showed that `scp` is **one string** with the scopes separated by spaces, such as `Photos.Read Photos.Write`, and Microsoft's claims reference describes it the same way. The handler turns it into **one claim** with that whole string as its value. That is why the built-in `RequireClaim("scp", "Photos.Read")` would be wrong: it compares the whole value, and `"Photos.Read Photos.Write"` is not equal to `"Photos.Read"`. Ana's token with both scopes would be refused. `HasScope` splits on spaces and looks for an exact entry, which is also what Microsoft's own scope helper does in the protected web API guidance.
+
+`roles` is different: in the token it is a JSON array, and the handler produces **one claim per entry**. `RequireRole("Photos.Export")` therefore works directly, once `RoleClaimType` says which claim type holds roles.
+
+### Why the export policy also requires an app-only token
+
+Part 3 warned that `roles` can come from two sources: app roles granted to an **application**, and app roles assigned to a **person**. Microsoft's guidance on verifying app roles says the same, and adds that if roles are assignable to both, checking only the role lets a person in where only apps were meant to be. The export endpoint is for machine callers, so its policy also requires that **no person is present**.
+
+`IsAppOnly` follows Microsoft's two documented signals:
+
+- **`idtyp`.** An optional claim that, when the API's registration asks for it, states the token type directly: `app` for an app-only token. Microsoft's web API tutorial recommends enabling it and calls it the easiest way to tell the two kinds apart.
+- **Without `idtyp`:** a person's token carries `scp`; an app-only token does not, and its `oid` and `sub` are equal because both identify the client's service principal. Microsoft's verification guidance gives the `oid` equals `sub` test, and its tutorial gives the "roles but no scp" test; the function requires both.
+
+The test runs below include a delegated token for Ana that also carries `Photos.Export` in `roles`, as if someone had assigned her that role. The export endpoint refuses it with 403.
+
+### Nothing is open by accident
+
+Every endpoint in the file states a policy. A new endpoint that forgets `RequireAuthorization` would be open to anyone. Microsoft's JWT bearer page shows the safety net, a **fallback policy** set with `SetFallbackPolicy`, which applies to any endpoint that declares nothing. Part 11 returns to putting authorization decisions in one place.
+
+## Reading who is calling
+
+Once a token is validated, its claims are the request's user. Four of them identify the caller, and each answers a different question:
+
+| Claim | Microsoft's description, in short | Question it answers | Use it as a database key? |
+|---|---|---|---|
+| `oid` | The immutable identifier of the user or service principal in this tenant; the same for every app | **Which person (or service principal) is this?** | Yes, within one tenant. Part 8 builds on it |
+| `sub` | An immutable, **pairwise** identifier: unique to the person **and** the app receiving the token | Which person is this, as seen by this one app? | Possible, but it differs per app |
+| `tid` | The tenant the person signed in to | Which directory vouches for them? | Combine with `oid` |
+| `azp` | The client ID of the app using the token (v2.0; v1.0 tokens call it `appid`) | **Which client app** is acting? | No; it names an app, not a person |
+
+`name` and `preferred_username` are there for display. Microsoft's claims reference says they can change and must not drive authorization decisions; Part 8 explains why an email-like name is also the wrong key.
+
+`azp` deserves a second look. Ana through PhotoDrop Web and Ana through the AI assistant have the same `oid`, but different `azp` values (`22223333-...` and `33334444-...` in Part 3's examples). An API can use `azp` to log which app did something, to rate-limit a misbehaving client, or to refuse a client altogether.
+
+Here is `/me` for a test token in the shape of Ana's, holding both scopes (the test tokens are explained in the next section):
+
+```json
+{
+  "objectId": "55556666-ffff-7777-aaaa-8888bbbb9999",
+  "subject": "q8xNcV2zLk0pXbWfE1yR7tGhJ3sAuD9mOiPnB4cT6e",
+  "tenantId": "aaaabbbb-0000-cccc-1111-dddd2222eeee",
+  "clientAppId": "22223333-cccc-4444-dddd-5555eeee6666",
+  "scopes": "Photos.Read Photos.Write",
+  "roles": [],
+  "allClaims": [
+    { "type": "aud", "value": "11112222-bbbb-3333-cccc-4444dddd5555" },
+    { "type": "iss", "value": "https://login.microsoftonline.com/aaaabbbb-0000-cccc-1111-dddd2222eeee/v2.0" },
+    { "type": "iat", "value": "1796065723" },
+    { "type": "nbf", "value": "1796065723" },
+    { "type": "exp", "value": "1796069323" },
+    { "type": "tid", "value": "aaaabbbb-0000-cccc-1111-dddd2222eeee" },
+    { "type": "ver", "value": "2.0" },
+    { "type": "azp", "value": "22223333-cccc-4444-dddd-5555eeee6666" },
+    { "type": "name", "value": "Ana (local test token)" },
+    { "type": "oid", "value": "55556666-ffff-7777-aaaa-8888bbbb9999" },
+    { "type": "sub", "value": "q8xNcV2zLk0pXbWfE1yR7tGhJ3sAuD9mOiPnB4cT6e" },
+    { "type": "scp", "value": "Photos.Read Photos.Write" }
+  ]
+}
+```
+
+And for an app-only token in the shape of the Lumen export script's:
+
+```json
+{
+  "objectId": "99998888-eeee-7777-ffff-6666aaaa5555",
+  "subject": "99998888-eeee-7777-ffff-6666aaaa5555",
+  "tenantId": "aaaabbbb-0000-cccc-1111-dddd2222eeee",
+  "clientAppId": "44445555-eeee-6666-ffff-7777aaaa8888",
+  "scopes": null,
+  "roles": [ "Photos.Export" ],
+  "allClaims": [
+    { "type": "aud", "value": "11112222-bbbb-3333-cccc-4444dddd5555" },
+    { "type": "iss", "value": "https://login.microsoftonline.com/aaaabbbb-0000-cccc-1111-dddd2222eeee/v2.0" },
+    { "type": "iat", "value": "1796065723" },
+    { "type": "nbf", "value": "1796065723" },
+    { "type": "exp", "value": "1796069323" },
+    { "type": "tid", "value": "aaaabbbb-0000-cccc-1111-dddd2222eeee" },
+    { "type": "ver", "value": "2.0" },
+    { "type": "azp", "value": "44445555-eeee-6666-ffff-7777aaaa8888" },
+    { "type": "oid", "value": "99998888-eeee-7777-ffff-6666aaaa5555" },
+    { "type": "sub", "value": "99998888-eeee-7777-ffff-6666aaaa5555" },
+    { "type": "roles", "value": "Photos.Export" }
+  ]
+}
+```
+
+The object ID and subject are equal, there is no `scp`, and the role is there: the three facts `IsAppOnly` and the export policy rely on.
+
+## 401 or 403, and the WWW-Authenticate header
+
+The two failure codes come from the two stages, and ASP.NET Core sends them automatically:
+
+| Situation | Who decides | Status | Header |
+|---|---|---|---|
+| No `Authorization` header, on an endpoint that needs a user | Authorization finds no user, so the handler **challenges** | 401 | `WWW-Authenticate: Bearer` |
+| A token that fails a check (malformed, expired, wrong audience, wrong issuer, bad signature) | The handler fails authentication, then challenges | 401 | `WWW-Authenticate: Bearer error="invalid_token", error_description="..."` |
+| A valid token without the needed scope or role | A policy fails, so the request is **forbidden** | 403 | none |
+
+The header comes from two standards. HTTP itself (RFC 9110) says a 401 response **must** include a `WWW-Authenticate` header naming at least one way to authenticate; `Bearer` tells the client this API wants a bearer token. The bearer token standard (RFC 6750) defines the `error` values that can follow:
+
+| RFC 6750 error | Meaning | Status it goes with |
+|---|---|---|
+| `invalid_request` | The request is malformed, for example two tokens | 400 |
+| `invalid_token` | The token is expired, revoked, malformed or otherwise invalid | 401 |
+| `insufficient_scope` | The token lacks the privileges the request needs | 403 |
+
+Two observations from running PhotoDrop.Api. First, with **no token at all**, the header is a bare `Bearer` with no error, which matches RFC 6750's advice that a request without any authentication information should not get an error code. Second, ASP.NET Core's 403 carries **no** `WWW-Authenticate` header and no `insufficient_scope` by default. A client still sees a clear 403; an API that wants to tell clients which scope was missing has to write that response itself.
+
+The `error_description` text comes from the handler's `IncludeErrorDetails` option, which is **on by default**. It is very useful while developing, as the next section shows. The JwtBearerOptions reference says it can be turned off to stop the handler returning `error` and `error_description`; whether to do that in production is a trade-off between helping legitimate client developers and telling everyone exactly which check their token failed.
+
+## Hands-on: calling the API
+
+### Without a token, and with a broken one
+
+Start the API with the configuration above:
+
+```powershell
+dotnet run
+```
+
+The first lines of output confirm the address and the environment:
+
+```text
+info: Microsoft.Hosting.Lifetime[14]
+      Now listening on: http://localhost:5080
+info: Microsoft.Hosting.Lifetime[0]
+      Hosting environment: Development
+```
+
+In a second PowerShell window, call it. The commands use `curl.exe` with its extension, because in Windows PowerShell 5.1 the bare word `curl` is an alias for `Invoke-WebRequest`, which behaves differently. `-i` prints the response headers.
+
+```powershell
+curl.exe -i http://localhost:5080/organizations
+```
+
+```text
+HTTP/1.1 401 Unauthorized
+Content-Length: 0
+Date: Mon, 30 Nov 2026 19:08:33 GMT
+Server: Kestrel
+WWW-Authenticate: Bearer
+```
+
+```powershell
+curl.exe -i http://localhost:5080/organizations -H "Authorization: Bearer not-a-real-token"
+```
+
+```text
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer error="invalid_token"
+```
+
+(From here on, responses are shortened to the status line and the interesting headers.) The malformed token is refused before any key is needed: it is not even a three-part JWT.
+
+### With a real token from Part 5
+
+To see a 200 with a real Entra token, point the configuration at your own tenant and PhotoDrop API client ID, run `dotnet run`, and send the access token from Part 5:
+
+```powershell
+curl.exe -i http://localhost:5080/me -H "Authorization: Bearer PASTE_THE_PART_5_ACCESS_TOKEN_HERE"
+```
+
+If the token has expired (it lives 60 to 90 minutes), the response is a 401 whose `error_description` says so, and repeating Part 5's refresh step gives a new one. This step was **not executed** for this part; the responses shown in this part all come from the runs described here and below.
+
+### Local test tokens, for everything else
+
+Some cases cannot be produced on demand with real tokens: a token that expired ten minutes ago, a token for a different audience, an app-only token with `Photos.Export`, or Ana with exactly one scope. The JWT bearer documentation's advice is to never create your own tokens except for testing, and to keep anything that weakens security strictly inside a test environment. PhotoDrop.Api follows that advice with the `UseLocalTestTokens` function at the end of `Program.cs`:
+
+- It runs **only** when the environment is Development **and** a key is configured under `LocalTestTokens:SigningKey`. In any other environment the key is ignored, so a stray setting cannot open production.
+- It sets `options.Configuration` directly. The JwtBearerOptions reference says that when this is provided, the metadata address is not used, so **nothing is downloaded from Entra**; the API trusts one local key instead.
+- It switches the allowed algorithm to HS256, a shared-secret algorithm, because the test key is a random secret rather than a key pair. Inside a token explained why a shared secret is unsuitable for real tokens: anyone who can check one can make one.
+- Everything else stays as configured: **the issuer, audience and lifetime checks are unchanged**, and so are all three policies.
+
+<Callout label="What was demonstrated with local test tokens">Every response in the table below except the first two rows came from tokens minted on the test machine with a throwaway key, in the shape of Entra v2.0 tokens and with Part 2's and Part 3's example values. They prove how PhotoDrop.Api's validation settings and policies behave. They do not prove anything about Entra: real tokens are signed with Entra's RS256 keys, and with the test key unset, PhotoDrop.Api accepts only those.</Callout>
+
+The minting script, `New-TestToken.ps1`, runs on Windows PowerShell 5.1 and PowerShell 7:
+
+```powershell
+# Mints a LOCAL TEST access token for PhotoDrop.Api in Development. Never use outside a laptop.
+# It copies the shape of an Entra v2.0 access token, but it is signed with a throwaway HS256 key,
+# so only an API running UseLocalTestTokens with the same key will accept it.
+param(
+    [Parameter(Mandatory = $true)] [string] $SigningKey,  # base64, same value as LocalTestTokens:SigningKey
+    [string]   $Scopes = '',                                # for example 'Photos.Read Photos.Write'
+    [string[]] $Roles = @(),                                # for example 'Photos.Export'
+    [int]      $MinutesValid = 60,                          # negative: a token that expired that long ago
+    [string]   $Audience = '11112222-bbbb-3333-cccc-4444dddd5555',
+    [string]   $TenantId = 'aaaabbbb-0000-cccc-1111-dddd2222eeee',
+    [string]   $Issuer = "https://login.microsoftonline.com/$TenantId/v2.0"
+)
+
+function ConvertTo-Base64Url([byte[]] $bytes) {
+    [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+$expires = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + ($MinutesValid * 60)
+$issued  = $expires - 3600   # every test token lives for one hour
+
+$header = [ordered]@{ alg = 'HS256'; typ = 'JWT' }
+$payload = [ordered]@{
+    aud = $Audience
+    iss = $Issuer
+    iat = $issued
+    nbf = $issued
+    exp = $expires
+    tid = $TenantId
+    ver = '2.0'
+}
+if ($Scopes) {
+    # A person (Ana) signed in to PhotoDrop Web: delegated token with scp.
+    $payload.azp  = '22223333-cccc-4444-dddd-5555eeee6666'   # PhotoDrop Web
+    $payload.name = 'Ana (local test token)'
+    $payload.oid  = '55556666-ffff-7777-aaaa-8888bbbb9999'
+    $payload.sub  = 'q8xNcV2zLk0pXbWfE1yR7tGhJ3sAuD9mOiPnB4cT6e'
+    $payload.scp  = $Scopes
+} else {
+    # No person: an app-only token, where oid and sub both name the client's service principal.
+    $payload.azp = '44445555-eeee-6666-ffff-7777aaaa8888'    # Lumen export script
+    $payload.oid = '99998888-eeee-7777-ffff-6666aaaa5555'
+    $payload.sub = '99998888-eeee-7777-ffff-6666aaaa5555'
+}
+if ($Roles.Count -gt 0) { $payload.roles = $Roles }
+
+$utf8 = [Text.Encoding]::UTF8
+$unsigned = (ConvertTo-Base64Url $utf8.GetBytes(($header | ConvertTo-Json -Compress))) + '.' +
+            (ConvertTo-Base64Url $utf8.GetBytes(($payload | ConvertTo-Json -Compress)))
+
+$hmac = New-Object Security.Cryptography.HMACSHA256 (, [Convert]::FromBase64String($SigningKey))
+$unsigned + '.' + (ConvertTo-Base64Url $hmac.ComputeHash($utf8.GetBytes($unsigned)))
+```
+
+It builds the header and payload as JSON, base64url-encodes them exactly as Inside a token described, and signs `header.payload` with HMAC-SHA256. The `(, ...)` wrapper on the last-but-one line passes the key bytes as a single constructor argument rather than letting PowerShell spread the array.
+
+To use it, stop the API, then in the API's window create a random 256-bit key, hand it to the API through an environment variable, and start again:
+
+```powershell
+$bytes = New-Object byte[] 32
+[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+$key = [Convert]::ToBase64String($bytes)
+$env:LocalTestTokens__SigningKey = $key
+dotnet run
+```
+
+The double underscore in the variable name is how ASP.NET Core configuration spells the `:` in `LocalTestTokens:SigningKey`. Copy the value of `$key` into the second window, then mint tokens and call the API:
+
+```powershell
+$key   = 'PASTE_THE_SAME_KEY_HERE'
+$read  = .\New-TestToken.ps1 -SigningKey $key -Scopes 'Photos.Read'
+$write = .\New-TestToken.ps1 -SigningKey $key -Scopes 'Photos.Read Photos.Write'
+
+curl.exe -i http://localhost:5080/organizations -H "Authorization: Bearer $read"
+curl.exe -i -X POST http://localhost:5080/organizations/lumen/photos -H "Authorization: Bearer $read"
+curl.exe -i -X POST http://localhost:5080/organizations/lumen/photos -H "Authorization: Bearer $write"
+```
+
+The other tokens in the table were made the same way: `-MinutesValid -10` for the expired one, `-Audience 'SOME_OTHER_API'` for the wrong audience, `-Roles 'Photos.Export'` (with no scopes) for the app-only token, `-Scopes 'Photos.Read' -Roles 'Photos.Export'` for Ana with an assigned role, and a second random key for the forged signature.
+
+### The results
+
+| Request | Token | Status | `WWW-Authenticate` or body |
+|---|---|---|---|
+| `GET /organizations` | none (Entra configuration, no test key) | **401** | `Bearer` |
+| `GET /organizations` | `not-a-real-token` (Entra configuration, no test key) | **401** | `Bearer error="invalid_token"` |
+| `GET /organizations` | `Photos.Read`, expired 10 minutes ago | **401** | `error="invalid_token", error_description="The token expired at '11/30/2026 18:58:43'"` |
+| `GET /organizations` | `Photos.Read`, `aud` = `SOME_OTHER_API` | **401** | `error="invalid_token", error_description="The audience '(null)' is invalid"` |
+| `GET /organizations` | `Photos.Read`, signed with a different key | **401** | `error="invalid_token", error_description="The signature key was not found"` |
+| `GET /organizations` | `Photos.Read` | **200** | Lumen Studio, Harbor & Pine Agency |
+| `GET /organizations/lumen/albums/wedding-0412/photos` | `Photos.Read` | **200** | one photo |
+| `POST /organizations/lumen/photos` | `Photos.Read` | **403** | none |
+| `POST /organizations/lumen/photos` | `Photos.Read Photos.Write` | **201** | `Location: /organizations/lumen/photos/p-002` |
+| `GET /organizations/lumen/exports/today` | `Photos.Read` | **403** | none |
+| `GET /organizations/lumen/exports/today` | app-only, `roles: Photos.Export` | **200** | the export |
+| `GET /organizations/lumen/albums` | app-only, `roles: Photos.Export` | **403** | none |
+| `GET /organizations/lumen/exports/today` | Ana: `scp: Photos.Read` and `roles: Photos.Export` | **403** | none |
+
+A few rows reward a closer look:
+
+- **The expired token** says when it expired, in UTC. It expired ten minutes earlier, well outside the two-minute skew. A token that expired one minute ago would still have been accepted.
+- **The wrong audience** says only that the audience is invalid; the library's message does not repeat the offending value. Decoding the token, as Part 2 did, shows it.
+- **The different key** is reported as "signature key was not found": the token's signature matches no key the API trusts. With a real Entra configuration, the same message appears for a token signed by any other issuer's key, and the handler first refreshes its key set once in case Entra rotated.
+- **`Photos.Read` cannot upload, and the export token cannot browse.** Each permission opens exactly the doors Part 3 mapped to it.
+- **Ana with the export role is refused**, because her token carries `scp`: a person is present.
+
+Stop the API with Ctrl+C when finished, and close the window that holds the test key, or remove it with `Remove-Item Env:LocalTestTokens__SigningKey`.
+
+## What this API still does not check
+
+Every 200 above would have been returned for **any** organization in the URL. Ana's token with `Photos.Read` lets her read `/organizations/harbor-pine/albums` exactly as easily as Lumen's, and the token cannot help, because it says nothing about organizations (Part 2 pointed out that this information is not in the token at all).
+
+That is the second layer of authorization from Part 1, and in this code it belongs inside each endpoint, after the policy has passed: look up whether this `oid` is a member of the organization in the URL, with a role that allows the operation. Parts 8 and 11 build it. Until then, PhotoDrop.Api answers "is the token genuine, and may this app do this kind of thing for this caller?", which is necessary and not sufficient.
+
+## The higher-level option: Microsoft.Identity.Web
+
+Everything above is plain ASP.NET Core: one package, explicit settings, nothing hidden. Microsoft also publishes **Microsoft.Identity.Web**, a library that wraps the same JWT bearer handler with Entra-specific defaults. Microsoft's protected web API guidance recommends it for ASP.NET Core APIs, and its access token page says that on ASP.NET Core it handles validation for you.
+
+The equivalent of PhotoDrop.Api's validation and two of its endpoints looks like this (built against `Microsoft.Identity.Web` 4.18.0 on net10.0):
+
+```csharp
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.Identity.Web;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services
+    .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddMicrosoftIdentityWebApi(builder.Configuration.GetSection("AzureAd"));
+builder.Services.AddAuthorization();
+
+var app = builder.Build();
+
+app.UseAuthentication();
+app.UseAuthorization();
+
+app.MapGet("/organizations", () => new[] { "lumen", "harbor-pine" })
+    .RequireAuthorization()
+    .RequireScope("Photos.Read");
+
+app.MapGet("/organizations/{orgId}/exports/today", (string orgId) => new { OrganizationId = orgId })
+    .RequireAuthorization(policy => policy.RequireRole("Photos.Export"));
+
+app.Run();
+```
+
+with configuration:
+
+```json
+{
+  "AzureAd": {
+    "Instance": "https://login.microsoftonline.com/",
+    "TenantId": "aaaabbbb-0000-cccc-1111-dddd2222eeee",
+    "ClientId": "11112222-bbbb-3333-cccc-4444dddd5555"
+  },
+  "AllowedHosts": "*"
+}
+```
+
+| | Plain JwtBearer (this part) | Microsoft.Identity.Web |
+|---|---|---|
+| Authority, issuer, audience | You set each one | Built from `Instance`, `TenantId` and `ClientId` |
+| Multi-tenant issuer validation | You write it | Built in |
+| Scope check | Your own `HasScope` | `RequireScope`, or the `RequiredScope` attribute for controllers; it looks for `scp` under either name |
+| Scope or app permission on one endpoint | Your own policy | `RequiredScopeOrAppPermission` |
+| Calling other APIs on the user's behalf | Not covered | Token acquisition and caching through MSAL |
+| What you learn | What every check does | Less, until something fails |
+
+A practical rule: use the plain handler when you want to see and control every check, or when the API must also accept tokens from a non-Microsoft identity provider; use Microsoft.Identity.Web when the API lives entirely in the Entra world and especially when it calls other APIs on the user's behalf. Either way the checks are the same four, and the claims are the same claims; knowing what the wrapper does is what makes its errors readable.
+
+## Common questions
+
+**A token looks fine in jwt.ms but the API returns 401. Where is the place to start?**
+With the `WWW-Authenticate` header: with `IncludeErrorDetails` on, its `error_description` names the failed check. Then decode the token and compare three values with configuration: `iss` with `ValidIssuer` (exact string, including `/v2.0`), `aud` with `ValidAudience` (the API's client ID, not the `api://` name, for v2.0 tokens), and `exp` with the current UTC time. A `ver` of `1.0` means the API's registration is not set to v2.0 tokens, so issuer and audience will both differ.
+
+**Ana has a genuine, unexpired access token for Microsoft Graph. What stops it from working on PhotoDrop's API?**
+Run it through the checks in order. Signature: Entra made it, so in principle it is properly signed. Issuer: if it came from the same tenant, it matches. Lifetime: not expired. **Audience: `aud` is Microsoft Graph, not PhotoDrop API's client ID**, so the JWT bearer handler rejects it with a 401 and nothing after that runs. Had it somehow passed, it would fail again at the scope policy, because it carries Graph scopes such as `User.Read` and no `Photos.Read`. (Graph tokens are also not meant to be validated by anyone but Graph, and their signature may not even verify outside it; the audience check is what an API relies on.) The lesson is that a token being **real** is not enough; it must be real **and addressed to this API**. That is why the MCP series insists that a server never forwards the token it received to another API: the token was issued for one audience only.
+
+**Why is it a 403 and not a 401 when the scope is missing?**
+Because authentication succeeded: the API knows exactly who is calling and which app is acting. What failed is permission. A client that receives 401 should get a new or different token; a client that receives 403 should not retry with the same token, because the token is fine and the answer will not change.
+
+**Why does the API not need a client secret?**
+Validating a token needs only public information: the discovery document and the public keys. An API needs its own credential only when it calls *other* APIs, such as Microsoft Graph or another service on the user's behalf.
+
+**Can the API call Entra to ask whether a token is still valid?**
+Not for Entra access tokens: they are self-contained JWTs, checked locally with the signature. Inside a token described the trade-off: a JWT cannot easily be cancelled before it expires, which is one reason access tokens live only 60 to 90 minutes. Part 11 measures what that means when a member is removed from an organization.
+
+**What is the difference between `oid` and `sub`, and which one should be stored?**
+Both are immutable. `oid` is the same for a person across every app in the tenant; `sub` is pairwise, different for each app that receives a token about them. Microsoft's claims reference says either can be used as a database key. PhotoDrop stores `oid`, because PhotoDrop Web, the AI assistant and PhotoDrop's API must all agree on who Ana is. Part 8 makes that decision in full.
+
+**Is `ClockSkew` set to zero the most secure choice?**
+No. It buys a few minutes of tightness at the cost of random failures whenever clocks drift. Short token lifetimes are the security control; skew is just tolerance. A couple of minutes is a reasonable middle ground.
+
+**Is `MapInboundClaims = false` safe? It sounds like turning something off.**
+It turns off renaming, not validation. Every check runs exactly as before; the claims simply keep the names Entra gave them. The danger is inconsistency: code that sets it in one place and expects long names in another.
+
+**Why not accept "a scope or a role" on every endpoint, to keep things simple?**
+Because the two mean different things. A scope says "this app may do this for the person signed in"; an app role on an app says "this app may do this by itself, for everyone". An endpoint that accepts either lets an app-only token reach an endpoint designed around a person's own access, and Part 3 showed that Entra will issue app-only tokens for your API even to apps granted nothing. Each endpoint should state which kind of caller it is for.
+
+**Does the local test key make the API less secure?**
+Only on a machine where the environment is Development and the key is set; both conditions are in the code. Production must never run as Development, and the key never belongs in a configuration file that is committed or deployed.
+
+## Sources
+
+- [Access tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens): token versions, validating issuer and signature, v1.0 versus v2.0 discovery documents, key rotation, lifetime variation, and the recommendation of Microsoft.Identity.Web
+- [Access token claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference): `aud`, `iss`, `azp`, `oid`, `sub`, `tid`, `scp`, `roles` and which may be used in authorization decisions
+- [Configure JWT bearer authentication in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/configure-jwt-bearer-authentication): Authority, MetadataAddress, explicit validation parameters, 401 versus 403, the fallback policy, and creating tokens only for testing
+- [JwtBearerOptions class](https://learn.microsoft.com/en-us/dotnet/api/microsoft.aspnetcore.authentication.jwtbearer.jwtbeareroptions): `MapInboundClaims` (default true), `IncludeErrorDetails`, `RefreshOnIssuerKeyNotFound`, `RequireHttpsMetadata`, `Configuration`
+- [TokenValidationParameters.DefaultClockSkew](https://learn.microsoft.com/en-us/dotnet/api/microsoft.identitymodel.tokens.tokenvalidationparameters.defaultclockskew): the 5-minute default
+- [ConfigurationManager.DefaultAutomaticRefreshInterval](https://learn.microsoft.com/en-us/dotnet/api/microsoft.identitymodel.protocols.configurationmanager-1.defaultautomaticrefreshinterval): the 12-hour metadata refresh
+- [Map, customize and transform claims in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/claims): claim namespaces and turning mapping off
+- [Verify scopes and app roles in a protected web API](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-protected-web-api-verification-scope-app-roles): scope checks, app role checks, separating user and app roles, the `oid` equals `sub` test
+- [Tutorial: build and secure an ASP.NET Core web API](https://learn.microsoft.com/en-us/entra/identity-platform/tutorial-web-api-dotnet-core-build-app): the `idtyp` claim and the "roles without scp" test
+- [Optional claims](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims): configuring `idtyp`
+- [Configure protected web API apps](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-protected-web-api-app-configuration): Microsoft.Identity.Web configuration and the validators it runs
+- [Microsoft Identity Web](https://learn.microsoft.com/en-us/entra/msal/dotnet/microsoft-identity-web/): the library overview
+- [Policy-based authorization in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/security/authorization/policies): policies, requirements and default and fallback policies
+- [Use multiple environments in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/environments): the Development environment and launch settings
+- [RFC 6750, section 3: the WWW-Authenticate response header](https://www.rfc-editor.org/rfc/rfc6750#section-3): `invalid_request`, `invalid_token`, `insufficient_scope`
+- [RFC 9110, section 15.5.2: 401 Unauthorized](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.2): a 401 must carry a `WWW-Authenticate` header
+
+## What comes next
+
+PhotoDrop.Api now validates tokens from the developer tenant and enforces Part 3's permissions. Those tokens came from a workforce tenant, which was convenient for learning but is not where PhotoDrop's customers will live. **Part 7** creates the real home: an Entra External ID tenant with branded sign-up and sign-in, registers PhotoDrop API and PhotoDrop Web again inside it, and shows that moving this API there changes three configuration values and no code.

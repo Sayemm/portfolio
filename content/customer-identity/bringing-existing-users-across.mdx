@@ -1,0 +1,614 @@
+---
+title: "Bringing existing users across: passwords you cannot read"
+date: 2026-11-30
+status: written
+minutes: 28
+order: 10
+lead: "PhotoDrop for individuals already has people with passwords, stored as bcrypt hashes in its own database. This part opens up what a password hash is and why nobody, including PhotoDrop, can turn it back into a password, then compares the four ways to move those people into the external tenant: forcing a reset, importing the hashes, just-in-time migration with Entra's OnPasswordSubmit extension, and migrating on login in PhotoDrop's own app. It shows why the old hashing algorithm decides which options exist, builds a working migration endpoint that checks bcrypt, and ends with how to run the old and new systems side by side and how to roll back."
+---
+
+Everything so far has assumed that people arrive at the external tenant fresh: they sign up through the user flow (Part 7), or PhotoDrop creates their account with Microsoft Graph (Part 8). But PhotoDrop is not new. **PhotoDrop for individuals** has been running for years, and its people already have accounts: rows in `Users` with an `Email` and a `PasswordHash`, signed in by PhotoDrop's own login page. Many of them are the photographers who will now join studios on PhotoDrop for Teams.
+
+They should not have to notice the move. Ideally Ana, who has used PhotoDrop for individuals since long before Teams existed, opens PhotoDrop one morning, sees the new branded sign-in page from Part 7, types the same email and password she always has, and is in. Her albums are where they were.
+
+The difficulty is in one column. PhotoDrop does not *have* Ana's password. It has a **bcrypt hash** of it, and that changes what is possible.
+
+## What a password hash is
+
+A **hash function** turns any input into a fixed-size output, in a way that cannot be run backwards. Feed it `correct horse battery staple` and it produces a string of characters; given only that string, there is no calculation that recovers the input. The only way to find out what produced a hash is to guess inputs, hash each one, and compare.
+
+That is exactly the property a password store needs. When Ana signed up, PhotoDrop hashed her password and stored the hash, then threw the password away. When she signs in, PhotoDrop hashes what she typed and compares the two hashes. If they match, she typed the right password. A thief who steals the database gets hashes, not passwords.
+
+**Hashing is not encryption.** Encryption is designed to be reversed by whoever holds the key. A hash has no key and no reverse. This is why "just decrypt the passwords and give them to Entra" is not an option: there is nothing to decrypt.
+
+Two details make modern password hashing safe, and both matter for migration.
+
+**A salt.** If everyone's password were hashed the same way, two people with the same password would have the same hash, and an attacker could precompute hashes of common passwords once and look them up. So each password gets a random value, the **salt**, mixed in before hashing, and the salt is stored next to the hash. Same password, different salt, different hash.
+
+**Deliberate slowness.** General-purpose hash functions such as SHA-256 are designed to be fast, which helps an attacker try billions of guesses per second. Password hashing functions are designed to be slow and tunable. **bcrypt**, which PhotoDrop uses, has a **cost** (or work factor): each increase by one doubles the work. The OWASP [Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html) recommends Argon2id for new systems and, for systems already on bcrypt, a cost of at least 10.
+
+### Anatomy of a bcrypt hash
+
+A bcrypt hash is a single self-describing string. Here is an illustrative one (made up, in the right format):
+
+```text
+$2b$12$Lm7Qx2Vb9sJk4TnPq8Wc1eHd3Fz6Yr0Ua5Kt8Bn2Mw4Xs7Ge1Qp9V
+ |  |  |                     |
+ |  |  |                     +-- 31 characters: the hash itself
+ |  |  +-- 22 characters: the salt
+ |  +-- cost 12: 2 to the power 12 rounds of the expensive key setup
+ +-- version 2b of the bcrypt format
+```
+
+Everything needed to check a password is in that string: the algorithm version, the cost, and the salt. To verify, a bcrypt library reads the version, cost and salt from the stored string, hashes the typed password with them, and compares the result with the last 31 characters. That is why the code later in this part can call a single `Verify(password, hash)` method with no other settings.
+
+One bcrypt quirk is worth knowing: it only uses the first 72 bytes of its input. OWASP's cheat sheet notes the limit; a password longer than that is silently truncated. It does not affect migration, but it is one reason new systems prefer other algorithms.
+
+## The four options
+
+PhotoDrop has hashes, not passwords. That leaves four ways to move people into the external tenant.
+
+| Option | In one sentence | Does Ana keep her password? |
+|---|---|---|
+| 1. Force a reset | Create the accounts with random passwords and make everyone choose a new one | No |
+| 2. Import the hashes | Hand the bcrypt strings to the identity provider, which verifies them itself | Yes, if the provider supports it |
+| 3. Just-in-time migration, in Entra | At each person's first sign-in, Entra sends the typed password to PhotoDrop's code, which checks it against the old hash | Yes |
+| 4. Migrate on login, in PhotoDrop's app | PhotoDrop's own login page keeps running, and when someone signs in successfully, PhotoDrop writes their password into Entra | Yes |
+
+A fifth case exists only for systems that stored passwords in a recoverable form (encrypted, or worse, in plain text): set the real password on each account while creating it. Microsoft's migration guide mentions this route. PhotoDrop, like any well-built system, cannot take it.
+
+### Option 1: force a reset
+
+PhotoDrop creates every account in the external tenant with Microsoft Graph and a long random password, exactly as in Part 8, saves each new object ID into `Users.EntraObjectId`, and switches sign-in over. The first time Ana signs in, her old password does not work; she selects "Forgot password?", receives a one-time code by email (Part 7's self-service password reset) and chooses a new password.
+
+It is simple and needs no custom code on the sign-in path. Microsoft's migration guide lists it as the usual alternative when passwords cannot be preserved. Its costs are all human:
+
+- **Friction for everyone.** Every single person must go through a reset, and some will give up.
+- **Support load.** Messages that never arrive, codes that expire, people who no longer have access to the old mailbox.
+- **A phishing gift.** Telling an entire customer base "you must reset your password, click here" trains people to follow exactly the kind of email attackers send.
+
+For a small or very engaged user base, or one moving to passwordless sign-in anyway, it is a reasonable choice. For PhotoDrop's thousands of occasional users, it is the fallback, not the plan.
+
+### Option 2: import the hashes
+
+Some identity providers can accept password hashes in bulk. For that to work, the provider must be able to run the same verification PhotoDrop runs today:
+
+| The provider must support | For PhotoDrop's hashes |
+|---|---|
+| The **algorithm** | bcrypt |
+| The **format variant** | The `$2b$` prefix (other systems produce `$2a$` or `$2y$`) |
+| The **parameters** | The cost, here 12, read from each hash |
+| The **salt encoding** | bcrypt's own 22-character encoding, embedded in the string |
+| Any **secret ingredient** | None for PhotoDrop. Systems that mix in a secret "pepper" cannot import without handing that secret over too |
+
+A provider that supports all of that checks the imported hash at the person's first sign-in and, ideally, re-hashes the password into its own preferred format at that moment.
+
+**Entra's position.** As of November 2026, Microsoft's documentation for external tenants offers no way to import password hashes. The Graph [passwordProfile](https://learn.microsoft.com/en-us/graph/api/resources/passwordprofile?view=graph-rest-1.0) resource takes a `password`, the password itself, not a hash. Microsoft's guide to [migrating users and credentials](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-migrate-users) says that if you have the plaintext passwords you can set them while creating the accounts, and if you do not, you should set a random password and migrate the real one later; its credential migration approaches all work by validating the typed password against the old system, not by importing a hash. No page reviewed for this part describes a hash import, so for PhotoDrop on Entra, option 2 does not exist.
+
+### Why the old algorithm decides your options
+
+Even where hash import exists, the old algorithm decides whether you can use it.
+
+| How the old system hashed | Import possible? | What it means |
+|---|---|---|
+| bcrypt, scrypt, Argon2 or PBKDF2 with standard encodings | Often, on providers that support imports | The common, portable cases |
+| A standard algorithm plus a secret pepper | Only by sharing the pepper with the provider | Usually unacceptable |
+| A home-grown scheme ("SHA-1 of the username plus the password, twice") | Almost never | Nobody else implements your scheme |
+| A fast, unsalted hash such as MD5 | Technically sometimes, but importing preserves the weakness | The hashes are already close to plain text for an attacker |
+
+The just-in-time options (3 and 4) have no such dependence. They never move the hash anywhere; they only ask "does this typed password match the old record?", and the code that answers is PhotoDrop's own, which already knows how its hashes work. That is why just-in-time migration is the universal fallback: **any hash your code can verify, your code can migrate**. It also upgrades weak hashes for free, because the new provider hashes the real password its own way.
+
+## Option 3: just-in-time migration with OnPasswordSubmit
+
+Entra External ID supports just-in-time password migration through a custom authentication extension on the **`OnPasswordSubmit`** event, the same mechanism as Part 9's custom claims provider pointed at a different moment in sign-in.
+
+**Status, as of November 2026.** Microsoft's [release notes](https://learn.microsoft.com/en-us/entra/fundamentals/whats-new) announced *Just-in-Time Password Migration* as **generally available** in Microsoft Entra External ID in March 2026, after a public preview announced in December 2025. Microsoft's feature comparison for external tenants (updated November 2026) lists `OnPasswordSubmit` as supported in external tenants only, for Microsoft-hosted sign-in, native authentication and self-hosted sign-in pages, and describes it as a migration event, not a general password-validation hook. One detail is worth noticing despite the GA label: the Graph requests that Microsoft's [just-in-time migration guide](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-migrate-passwords-just-in-time) uses to create the extension and its listener call Microsoft Graph's **beta** endpoint.
+
+### The precondition: users must already exist, with a flag
+
+Just-in-time migration does not create accounts. Microsoft's guides are explicit that every user must **already exist** in the external tenant before their first sign-in, carrying a **migration flag** that says "this person's real password still lives in the old system". So the migration has two stages:
+
+1. **Bulk pre-creation** (before cutover). For every row in PhotoDrop's `Users`, create an Entra account with Graph: the person's email as their sign-in name, a unique random strong password nobody will ever use, and the migration flag set to `true`. Save the returned object ID into `Users.EntraObjectId`, which is Part 8's link, made in advance.
+2. **Just-in-time credential migration** (after cutover). Each person's real password moves across at their first sign-in.
+
+The migration flag is a **directory extension property**: a custom Boolean attribute on user objects. Microsoft's guide defines it with a Graph call on the tenant's built-in `b2c-extensions-app` registration (the app that holds custom attributes in external tenants), or through **External Identities** > **Custom user attributes** in the admin center:
+
+```http
+POST https://graph.microsoft.com/v1.0/applications/B2C_EXTENSIONS_APP_OBJECT_ID/extensionProperties
+Content-Type: application/json
+
+{
+  "name": "toBeMigrated",
+  "dataType": "Boolean",
+  "targetObjects": [ "User" ]
+}
+```
+
+The property's full name, which every later step uses, is `extension_` + the **application (client) ID** of `b2c-extensions-app` with the hyphens removed + `_toBeMigrated`. If that app's client ID were `00001111-aaaa-2222-bbbb-3333cccc4444`, the name would be `extension_00001111aaaa2222bbbb3333cccc4444_toBeMigrated`. Note the two different IDs: the URL needs the app's **object ID**; the property name uses its **client ID**.
+
+Creating a flagged user is Part 8's Create User call with one extra property. In C#, with the Graph SDK, the extra property goes into `AdditionalData`:
+
+```csharp
+public async Task<Guid> CreateForMigrationAsync(
+    string email, string displayName, string migrationFlagProperty, CancellationToken ct)
+{
+    var created = await graph.Users.PostAsync(new GraphUser
+    {
+        DisplayName = displayName,
+        Mail = email,
+        Identities =
+        [
+            new ObjectIdentity { SignInType = "emailAddress", Issuer = tenantDomain, IssuerAssignedId = email },
+        ],
+        PasswordProfile = new PasswordProfile { Password = RandomPassword(), ForceChangePasswordNextSignIn = false },
+        PasswordPolicies = "DisablePasswordExpiration",
+        // e.g. "extension_00001111aaaa2222bbbb3333cccc4444_toBeMigrated"
+        AdditionalData = new Dictionary<string, object> { [migrationFlagProperty] = true },
+    }, cancellationToken: ct);
+
+    return Guid.Parse(created!.Id!);
+}
+```
+
+A bulk job calls this once per legacy user and writes the result into `EntraObjectId`. Microsoft's guide adds the practical advice: migrate only what you need, clean up stale accounts first, reconcile duplicate usernames (sign-in names must be unique in the tenant), and expect Microsoft Graph to throttle a large run.
+
+### What happens at Ana's first sign-in
+
+<Diagram title="Just-in-time password migration, first sign-in">
+  <DiagramNode title="1. Ana types her old email and password" sub="Part 7's branded sign-in page" items="the account exists, pre-created with a random password and toBeMigrated true" />
+  <DiagramArrow down label="password does not match the random one, and the flag is true" />
+  <DiagramNode title="2. Entra encrypts what she typed" sub="with the public key on the extension's app registration" items="a JWE holding user-password, username, nonce" />
+  <DiagramArrow down label="HTTPS POST with a bearer token" />
+  <DiagramNode title="3. PhotoDrop's migration endpoint" sub="your code" items="decrypts, finds Users row by object ID, checks bcrypt, answers" />
+  <DiagramArrow down label="MigratePassword" />
+  <DiagramNode title="4. Entra stores the password and clears the flag" sub="toBeMigrated becomes false" items="Ana is signed in; later sign-ins never call PhotoDrop" />
+</Diagram>
+
+Microsoft's guide spells out the decision in step 1. If the typed password does **not** match the stored (random) one, Entra checks the flag and, if migration is needed, calls the extension. If it **does** match, sign-in proceeds normally and the account is quietly marked as migrated. With an unguessable random password that second branch never happens by accident, but it matters later, in the coexistence section.
+
+The guide also stresses that this is password *migration*, not ongoing password *validation*: the old system is consulted only at the first successful sign-in, and from then on the password is stored and checked by Entra alone.
+
+### The request
+
+Entra sends the endpoint a request shaped like Part 9's, with one new field. Adapted from Microsoft's schema, for Ana:
+
+```json
+{
+  "type": "microsoft.graph.authenticationEvent.passwordSubmit",
+  "source": "/tenants/bbbbcccc-1111-dddd-2222-eeee3333ffff/applications/EXTERNAL_WEB_CLIENT_ID",
+  "data": {
+    "@odata.type": "microsoft.graph.onPasswordSubmitCalloutData",
+    "tenantId": "bbbbcccc-1111-dddd-2222-eeee3333ffff",
+    "authenticationEventListenerId": "eeee0000-1111-2222-3333-444455556666",
+    "customAuthenticationExtensionId": "88889999-2222-3333-4444-555566667777",
+    "encryptedPasswordContext": "eyJhbGciOi...(a five-part JWE)...",
+    "authenticationContext": {
+      "correlationId": "cccc1111-0000-0000-0000-000000000002",
+      "client": { "ip": "203.0.113.24", "locale": "en-us", "market": "en-us" },
+      "protocol": "OAUTH2.0",
+      "clientServicePrincipal": {
+        "id": "aaaa0000-1111-2222-3333-444455556666",
+        "appId": "EXTERNAL_WEB_CLIENT_ID",
+        "appDisplayName": "PhotoDrop Web",
+        "displayName": "PhotoDrop Web"
+      },
+      "user": {
+        "displayName": "Ana Example",
+        "id": "55556666-ffff-7777-aaaa-8888bbbb9999",
+        "mail": "ana@example.com",
+        "userType": "Member"
+      }
+    }
+  }
+}
+```
+
+The tenant is PhotoDrop's external tenant from Part 7 and the client is PhotoDrop Web's registration there; the listener, extension and correlation IDs are made-up example values. `user.id` is Ana's object ID, which PhotoDrop saved during pre-creation, so the endpoint finds her old row with the same indexed lookup as Part 9.
+
+**`encryptedPasswordContext`** is the new field. It is a **JWE** (JSON Web Encryption): the encrypted counterpart of the signed JWTs this topic has used so far. Microsoft's guide lists what is inside once decrypted:
+
+| Claim | Meaning |
+|---|---|
+| `user-password` | The password the person typed |
+| `username` | The sign-in name the person typed |
+| `nonce` | A value unique to this request, which the response must echo back |
+
+The password never travels in plain text, not even inside the HTTPS connection's payload. Entra encrypts it with a **public key** that PhotoDrop registered; only the matching **private key**, which never leaves PhotoDrop's Key Vault and service, can decrypt it.
+
+### The response
+
+```json
+{
+  "data": {
+    "@odata.type": "microsoft.graph.onPasswordSubmitResponseData",
+    "actions": [
+      { "@odata.type": "microsoft.graph.passwordSubmit.MigratePassword" }
+    ],
+    "nonce": "THE-NONCE-FROM-THE-ENCRYPTED-CONTEXT"
+  }
+}
+```
+
+Exactly one action, plus the **nonce** copied from the decrypted request. The nonce proves the response belongs to this request and was produced by someone who could decrypt it; a replayed or forged response would not carry it. The four actions, from Microsoft's guide:
+
+| Action | When to return it | What Entra does |
+|---|---|---|
+| `MigratePassword` | The password is correct | Stores it on the account and sets the flag to `false`. If the password fails Entra's own strength rules, the person is sent through a password update instead |
+| `UpdatePassword` | The password is correct but must not be kept (weak or expired) | Routes the person through a password reset |
+| `Retry` | The password is wrong | Lets the person try again |
+| `Block` | Sign-in must stop (locked in the old system, too many attempts) | Shows a block page with the title and message your endpoint supplies |
+
+One inconsistency in Microsoft's guide is worth knowing about. Its table writes the action types as `microsoft.graph.passwordSubmit.MigratePassword` and so on, while its sample code writes `passwordsubmit` in lower case. PhotoDrop's code uses the form from the table; test against a real tenant before going live, and check the sign-in logs for an invalid action type if migrations fail.
+
+**Legacy passwords that are too weak.** External ID enforces its own complexity rules, and many old systems were laxer. By default, a person whose correct old password fails those rules is sent through `UpdatePassword` and must choose a new one. Microsoft documents a `disableStrongPassword` option that relaxes the complexity check during migration (the minimum length of 8 characters and expiry are still enforced), with the security trade-off that weak passwords are stored until changed. The guide says the option's configuration is maintained alongside the extension setup and asks you to confirm the current configuration surface before enabling it; PhotoDrop leaves it off.
+
+### Configuring the extension
+
+Microsoft's guide walks through these steps with an Azure Function and Key Vault. They were **not executed** for this part; they are summarized here so the shape is clear. The account doing it needs the Application Administrator and User Administrator roles plus the **Authentication Extensibility Password Administrator** role.
+
+1. **Create an encryption certificate in Key Vault** (RSA, 2048 or 4096 bits, private key exportable so the service can load it), and give the migration service's managed identity permission to read it.
+2. **Register an app for the extension**, single-tenant, with an Application ID URI of the form `api://` + the endpoint's host name + `/` + its app ID, as in Part 9.
+3. **Grant it the Microsoft Graph application permission** `CustomAuthenticationExtension.Receive.Payload`, with admin consent.
+4. **Put the certificate's public key on that registration**, marked for encryption, so Entra knows how to encrypt for you. The guide does this with a Graph `PATCH` on the application, using the same new GUID for both the key's `keyId` and the app's `tokenEncryptionKeyId`:
+
+```http
+PATCH https://graph.microsoft.com/v1.0/applications/EXTENSION_APP_OBJECT_ID
+Content-Type: application/json
+
+{
+  "keyCredentials": [
+    {
+      "type": "AsymmetricX509Cert",
+      "usage": "Encrypt",
+      "keyId": "NEW-KEY-GUID",
+      "key": "BASE64-OF-THE-PUBLIC-CERTIFICATE",
+      "displayName": "CN=JitMigration",
+      "startDateTime": "2026-11-30T00:00:00Z",
+      "endDateTime": "2027-11-30T00:00:00Z"
+    }
+  ],
+  "tokenEncryptionKeyId": "NEW-KEY-GUID"
+}
+```
+
+5. **Create the custom authentication extension**, of type `onPasswordSubmitCustomExtension`, pointing at the endpoint, authenticated with Entra tokens for the registration from step 2, with the timeout and retry settings:
+
+```http
+POST https://graph.microsoft.com/beta/identity/customAuthenticationExtensions
+Content-Type: application/json
+
+{
+  "@odata.type": "#microsoft.graph.onPasswordSubmitCustomExtension",
+  "displayName": "PhotoDrop password migration",
+  "endpointConfiguration": {
+    "@odata.type": "#microsoft.graph.httpRequestEndpoint",
+    "targetUrl": "https://migrate.photodrop.example/entra/password-submit"
+  },
+  "authenticationConfiguration": {
+    "@odata.type": "#microsoft.graph.azureAdTokenAuthentication",
+    "resourceId": "api://migrate.photodrop.example/MIGRATION_EXTENSION_APP_ID"
+  },
+  "clientConfiguration": {
+    "timeoutInMilliseconds": 2000,
+    "maximumRetries": 1
+  }
+}
+```
+
+6. **Create the listener** that connects the extension to the apps whose sign-ins should trigger it, and names the migration flag:
+
+```http
+POST https://graph.microsoft.com/beta/identity/authenticationEventListeners
+Content-Type: application/json
+
+{
+  "@odata.type": "#microsoft.graph.onPasswordSubmitListener",
+  "conditions": {
+    "applications": {
+      "includeAllApplications": false,
+      "includeApplications": [ { "appId": "EXTERNAL_WEB_CLIENT_ID" } ]
+    }
+  },
+  "priority": 500,
+  "handler": {
+    "@odata.type": "#microsoft.graph.onPasswordMigrationCustomExtensionHandler",
+    "migrationPropertyId": "extension_00001111aaaa2222bbbb3333cccc4444_toBeMigrated",
+    "customExtension": { "id": "THE-EXTENSION-ID-FROM-STEP-5" }
+  }
+}
+```
+
+The listener here covers PhotoDrop Web. A sign-in through another client would need that client added, or the person would hit their unknown random password and be told it is wrong.
+
+The 2,000 ms timeout and single retry are also the maximums in Microsoft's [service limits](https://learn.microsoft.com/en-us/entra/external-id/customers/reference-service-limits) for external tenants, and the cap of 50 extension calls per second applies across the whole tenant, shared with any custom claims provider from Part 9. A cutover morning when thousands of people sign in for the first time can approach it; Microsoft's guide suggests staging the rollout in batches and watching sign-in telemetry for extension failures.
+
+## Building the migration endpoint
+
+The endpoint is the same kind of .NET 10 minimal API as Part 9's claims endpoint, with the same caller check, plus two new libraries: **jose-jwt** to decrypt the JWE (the library Microsoft's own sample uses) and **BCrypt.Net-Next**, a widely used .NET implementation of bcrypt, to verify the old hash.
+
+The contract first. Only the fields the endpoint reads are modelled.
+
+```csharp
+public record PasswordSubmitRequest(
+    string Type,                          // "microsoft.graph.authenticationEvent.passwordSubmit"
+    PasswordSubmitData Data);
+
+public record PasswordSubmitData(
+    [property: JsonPropertyName("@odata.type")] string ODataType,   // "microsoft.graph.onPasswordSubmitCalloutData"
+    Guid TenantId,
+    string EncryptedPasswordContext,      // a JWE: user-password, username, nonce
+    PasswordSubmitContext AuthenticationContext);
+
+public record PasswordSubmitContext(Guid CorrelationId, PasswordSubmitUser User);
+
+public record PasswordSubmitUser(Guid Id, string? Mail);   // Id = the pre-created user's object ID
+
+public record PasswordSubmitResponse(PasswordSubmitResponseData Data)
+{
+    public static PasswordSubmitResponse Of(string action, string nonce, string? title = null, string? message = null) =>
+        new(new PasswordSubmitResponseData([new PasswordSubmitAction(action, title, message)], nonce));
+}
+
+public record PasswordSubmitResponseData(IReadOnlyList<PasswordSubmitAction> Actions, string Nonce)
+{
+    [JsonPropertyName("@odata.type"), JsonPropertyOrder(-1)]
+    public string ODataType => "microsoft.graph.onPasswordSubmitResponseData";
+}
+
+public record PasswordSubmitAction(
+    [property: JsonPropertyName("@odata.type")] string ODataType,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Title,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Message);
+
+public static class PasswordSubmitActions
+{
+    public const string MigratePassword = "microsoft.graph.passwordSubmit.MigratePassword";
+    public const string UpdatePassword  = "microsoft.graph.passwordSubmit.UpdatePassword";
+    public const string Retry           = "microsoft.graph.passwordSubmit.Retry";
+    public const string Block           = "microsoft.graph.passwordSubmit.Block";
+}
+```
+
+Then decryption. The private key comes from the Key Vault certificate, read with the service's managed identity, as in Microsoft's guide:
+
+```csharp
+public record PasswordContext(string Password, string Username, string Nonce);
+
+public class PasswordContextDecryptor(RSA privateKey)
+{
+    public PasswordContext Decrypt(string encryptedPasswordContext)
+    {
+        // 1. Decrypt the JWE with the private key whose public half is on the extension's app registration.
+        var decrypted = JWT.Decode(encryptedPasswordContext, privateKey);
+
+        // 2. Microsoft's sample treats the decrypted content as an inner, unsigned JWT and reads its payload.
+        //    Accept plain JSON too, in case the content is not wrapped.
+        var json = decrypted.Count(c => c == '.') == 2 ? JWT.Payload(decrypted) : decrypted;
+
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        return new PasswordContext(
+            root.GetProperty("user-password").GetString() ?? "",
+            root.TryGetProperty("username", out var u) ? u.GetString() ?? "" : "",
+            root.GetProperty("nonce").GetString() ?? "");
+    }
+
+    public static async Task<RSA> LoadFromKeyVaultAsync(Uri vaultUri, string certificateName)
+    {
+        var secrets = new SecretClient(vaultUri, new DefaultAzureCredential());
+        KeyVaultSecret secret = await secrets.GetSecretAsync(certificateName);   // PFX, base64
+        using var certificate = X509CertificateLoader.LoadPkcs12(Convert.FromBase64String(secret.Value), null);
+        return certificate.GetRSAPrivateKey()
+            ?? throw new InvalidOperationException("The certificate has no RSA private key.");
+    }
+}
+```
+
+Microsoft's guide does not name the JWE algorithms Entra uses; jose-jwt reads them from the JWE's own header, so the code does not need to.
+
+Finally the endpoint. The authentication and authorization setup is identical to Part 9's, with the audience set to the migration extension's app ID, and is not repeated here.
+
+```csharp
+app.MapPost("/entra/password-submit", async (
+    PasswordSubmitRequest request, PasswordContextDecryptor decryptor, PhotoDropDb db,
+    IMemoryCache failures, ILogger<Program> log, CancellationToken ct) =>
+{
+    if (request.Type != "microsoft.graph.authenticationEvent.passwordSubmit")
+        return Results.BadRequest();
+
+    // The password arrives encrypted; only this service holds the private key.
+    var context = decryptor.Decrypt(request.Data.EncryptedPasswordContext);
+    var oid = request.Data.AuthenticationContext.User.Id;
+
+    // Brute-force guard: this endpoint is a password oracle for the old database.
+    var failureKey = $"jit-failures:{oid}";
+    var failedSoFar = failures.Get<int>(failureKey);
+    if (failedSoFar >= 5)
+        return Results.Ok(PasswordSubmitResponse.Of(Block, context.Nonce,
+            "Sign-in paused", "Too many attempts. Try again later or reset your password."));
+
+    // The Entra account was pre-created from this row, and its object ID was saved (Part 8 linking).
+    var legacy = await db.Users.AsNoTracking()
+        .Where(u => u.EntraObjectId == oid)
+        .Select(u => new { u.Id, u.PasswordHash })
+        .SingleOrDefaultAsync(ct);
+
+    if (legacy?.PasswordHash is null)
+    {
+        log.LogWarning("JIT migration called for {Oid} with no legacy password", oid);
+        return Results.Ok(PasswordSubmitResponse.Of(Block, context.Nonce,
+            "Account needs attention", "Reset your password to continue."));
+    }
+
+    // bcrypt reads its own cost and salt from the stored hash string ("$2b$12$...").
+    if (!BCrypt.Net.BCrypt.Verify(context.Password, legacy.PasswordHash))
+    {
+        failures.Set(failureKey, failedSoFar + 1, TimeSpan.FromMinutes(15));
+        return Results.Ok(PasswordSubmitResponse.Of(Retry, context.Nonce));
+    }
+
+    // Correct password. Never log it; log only that it happened.
+    log.LogInformation("Password migrated for PhotoDrop user {UserId}", legacy.Id);
+
+    // Entra also checks its own password rules; this shows the endpoint can ask for a reset itself.
+    return context.Password.Length < 8
+        ? Results.Ok(PasswordSubmitResponse.Of(UpdatePassword, context.Nonce))
+        : Results.Ok(PasswordSubmitResponse.Of(MigratePassword, context.Nonce));
+})
+.RequireAuthorization("EntraAuthenticationEvents");
+```
+
+The decisions behind it:
+
+- **Look up by object ID, not by the typed username.** The username in the encrypted context is what the person typed; the object ID is the account Entra already resolved. Part 8's rule holds here too.
+- **Brute-force protection is the endpoint's job.** Microsoft's migration guide warns that a credential-checking endpoint must stop serving requests after too many attempts. Each call is one guess against the old database. PhotoDrop counts failures per account and answers `Block` after five in fifteen minutes. The in-memory counter is enough for a single instance; several instances need a shared store such as Redis.
+- **The password is handled, never kept.** It exists in memory long enough to verify, is never logged, and is never written anywhere. Microsoft's testing checklist asks for exactly this: passwords must not appear in logs or error messages.
+- **Nothing is written to PhotoDrop's database.** Entra's flag is the record of who has migrated. `Users.PasswordHash` stays untouched until the coexistence window closes, which keeps rollback possible (below).
+- **Mind the cost factor.** bcrypt's slowness is a feature until it meets a two-second budget. A very high cost on an underpowered host can push verification close to Entra's timeout; measure it on the real hosting plan.
+
+### Hands-on: the endpoint, run locally
+
+The project was built on .NET 10 with BCrypt.Net-Next 4.2.0 and jose-jwt 5.3.0, and run on a laptop. A test harness (not shown) stood in for Entra: it signed test bearer tokens with a local key, and built `encryptedPasswordContext` values by encrypting an inner unsigned JWT with the endpoint's public key. The database held Ana's row with a bcrypt hash of a known test password at cost 12. The results:
+
+```text
+correct password      -> MigratePassword, nonce echoed       200 in 0.89 s (first call, includes startup work)
+wrong password        -> Retry                               200 in 0.39 s
+unknown object ID     -> Block, "Account needs attention"     200 in 0.09 s
+after 5 failures      -> Block, "Sign-in paused"              200 in 0.06 s
+no bearer token       -> 401
+```
+
+The timings tell a story: the wrong-password call took about 0.39 seconds, almost all of it bcrypt at cost 12 doing its job; the unknown and blocked calls never ran bcrypt and returned in tens of milliseconds. Against a 2-second limit, cost 12 on that machine leaves room; cost 14 (four times slower) would not leave much.
+
+## Option 4: migrate on login, in PhotoDrop's own app
+
+The fourth option turns the timing around. Instead of moving sign-in to Entra first and migrating passwords there, PhotoDrop keeps its **old login page running** for a while and migrates passwords as a side effect of ordinary sign-ins. Microsoft's guide calls this pattern "legacy IdP-initiated credential harvesting"; "harvesting" here means collecting each password at the one moment it is legitimately available, when its owner types it in.
+
+1. Pre-create every account in Entra with a random password and the migration flag, exactly as in option 3.
+2. When Ana signs in on PhotoDrop's **old** login page, PhotoDrop verifies her bcrypt hash as it always has.
+3. If it matches, PhotoDrop's back end writes the password she just typed into her Entra account with Microsoft Graph and sets her flag to `false`.
+4. Once enough people have been migrated this way, PhotoDrop switches its apps to Entra sign-in. People who never signed in during the window reset their password, or are caught by option 3 if it is also configured.
+
+| | Option 3: just-in-time in Entra | Option 4: migrate on login in PhotoDrop |
+|---|---|---|
+| When apps switch to Entra | First, before migration | Last, after most people have migrated |
+| Who sees plain passwords | PhotoDrop's migration endpoint, briefly, after decrypting | PhotoDrop's login code, which already sees them, and its call to Graph |
+| Power PhotoDrop needs in Entra | Only to receive extension calls | To set any user's password: Microsoft's Graph reference lists `User-PasswordProfile.ReadWrite.All`, and for app-only calls at least the User Administrator role as well |
+| Extra moving parts | Extension, listener, encryption certificate | None in Entra; more code in the old app |
+| Works with any client | Only clients included in the listener | Only PhotoDrop's own login page |
+
+Option 4 has a cost that is easy to underrate: a PhotoDrop service holding a role that can **set any customer's password** is a far more valuable target than an endpoint that can only answer "yes or no" to Entra. There is also an open question to test, not assume: the Graph `passwordProfile` reference says that when a password is updated, the user will be required to change it at their next sign-in, and Microsoft's migration guide describes this pattern without showing the exact request. Test how `forceChangePasswordNextSignIn` behaves in your own tenant before relying on it. For PhotoDrop, which builds on Entra's sign-in pages from Part 7 anyway, option 3 is the better fit; option 4 is the classic approach for identity providers that offer no just-in-time hook.
+
+## Comparing the options
+
+| | 1. Force reset | 2. Import hashes | 3. JIT in Entra | 4. Migrate on login |
+|---|---|---|---|---|
+| Available on Entra External ID (November 2026) | Yes | No documented route | Yes, generally available | Yes, as a pattern built with Graph |
+| Ana keeps her password | No | Yes | Yes | Yes |
+| Custom code on the sign-in path | None | None | Migration endpoint | The old login page |
+| Depends on the old hash algorithm | No | Completely | No | No |
+| People who never return | Reset when they come back | Migrated already | Never migrate; need a reset plan | Never migrate; need a reset plan |
+| Main risk | User friction, phishing-style emails | Provider support | Endpoint availability and brute force | A service that can set any password |
+
+PhotoDrop's plan: **pre-create everyone, cut over to Entra sign-in, migrate passwords just in time for a fixed window, then reset the rest.**
+
+## Living with two systems for a while
+
+Between cutover and the end of the window, two systems both know something about each person's password. Microsoft's B2C migration guide warns that this coexistence gets harder the longer it lasts and recommends time-boxing it. The rule that keeps it sane is to decide, for each moment, **which system is authoritative for each fact**.
+
+| Phase | Where people sign in | Authoritative for passwords | Authoritative for memberships |
+|---|---|---|---|
+| Before cutover | PhotoDrop's old login | PhotoDrop's `PasswordHash` | PhotoDrop's database |
+| During the window | Entra | Entra, for migrated people; PhotoDrop's hash, only as the source for first sign-ins | PhotoDrop's database |
+| After the window | Entra | Entra alone | PhotoDrop's database |
+
+Several practical rules fall out of that table.
+
+- **Freeze password changes in the old system at cutover.** If someone could still change their password in the old app, the hash and the person's intention would drift apart. After cutover, password changes happen only in Entra.
+- **New sign-ups go only to Entra.** A person who joins during the window never gets a `PasswordHash` at all.
+- **A reset in Entra completes the migration.** If an unmigrated person uses "Forgot password?" in Entra, their new password becomes the one on record, and Microsoft's guide says a sign-in whose password matches the stored one proceeds normally and marks the account as migrated. The old hash simply stops mattering for them.
+- **The memberships never moved.** Organizations, memberships and albums stayed in PhotoDrop's database throughout. Only the password changed owners. This is Part 8's design paying off: the identity layer can be swapped underneath while the membership layer stays still.
+- **Close the window on purpose.** Microsoft's guidance is blunt that people who never sign in will never migrate. Pick a date. After it, send the remaining people a reset path, delete the listener and the extension, retire the encryption certificate, and set every `PasswordHash` to `NULL`, so that the old hashes stop being a liability that could leak.
+
+### When the old sign-in stays open
+
+The table assumes a cutover: one day, every PhotoDrop app switches to Entra and the old login page closes. Some products cannot do that in one step. Suppose PhotoDrop moves only its **API and the AI assistant** to Entra first, while PhotoDrop Web keeps its own login page for another year. The rule "freeze password changes in the old system" can no longer hold, because the old system is still where most people sign in and change their passwords.
+
+This is what happens to Ana:
+
+1. Day 1: Ana connects the AI assistant. Entra asks PhotoDrop's migration endpoint, her password matches the bcrypt hash, and Entra stores **its own copy**. Her flag becomes `false`, and Entra never asks PhotoDrop again.
+2. Day 30: Ana changes her password on PhotoDrop Web's old settings page. Only the bcrypt hash changes.
+3. Day 45: the assistant needs her to sign in again. Entra wants the **old** password, which PhotoDrop Web no longer accepts.
+
+Two systems now hold two different passwords for one person, and each is right about its own. The options:
+
+| Option | How | Cost |
+|---|---|---|
+| Accept the drift | Tell people that the assistant has its own "Forgot password?" | No code; confusing, and support questions follow |
+| Copy every change into Entra | When Ana changes her password in PhotoDrop Web, the back end writes the new one into Entra with Graph | Needs the power to set any customer's password, the same risk as option 4 |
+| Send Ana back through migration | When her password changes in PhotoDrop Web, the back end sets a new random password on her Entra account and sets her flag back to `true`; her next Entra sign-in fails to match the random password and asks PhotoDrop's endpoint, which checks the current hash | PhotoDrop never handles the plain password a second time, but it still needs permission to set passwords, and re-arming the flag after a migration is not a documented path: test it in your own tenant |
+| Close the gap | Move PhotoDrop Web to Entra too, then apply the cutover rules above | The real fix; a project of its own |
+
+The random password in the third option is not decoration. Entra only calls the migration endpoint when the password typed does **not** match the one it stores, so re-arming the flag alone would leave Ana's old password working in Entra.
+
+Whichever is chosen, write it down as a deliberate decision, with an end date for the period when two sign-ins exist side by side.
+
+## Rollback
+
+A migration plan without a way back is a bet. What rollback means depends on how far the migration has gone.
+
+**Before cutover**, rollback is trivial. The old login page is still the only one in use; the pre-created Entra accounts are simply unused. Delete them or leave them.
+
+**After cutover, during the window**, rollback means pointing PhotoDrop's apps back at the old login page. That works for two reasons this design kept on purpose: the old login code is still deployable, and **`PasswordHash` was never deleted**. People who migrated with their unchanged password can sign in with the old system immediately, because the old hash still matches it. People who *changed* their password in Entra after migrating would find the old system expecting their old password; they need a reset in the old system. That group is small early in the window and grows over time, which is one more reason to keep the window short.
+
+There is no way to take passwords back *out* of Entra: no Graph property returns a password or a hash. Rollback therefore always relies on the old hashes still being there, and that is exactly why they are deleted only when the window closes, and not a day earlier.
+
+**After the window**, there is no rollback of passwords, by design. The old hashes are gone. A move away from Entra at that point would be a new migration, with the same four options, and the old algorithm question asked of Entra's hashes, which are not exportable. Part 14 returns to that exit cost when comparing identity providers.
+
+One habit makes every phase safer: switch sign-in with a **configuration flag** in PhotoDrop's apps rather than by deploying new code, so that cutover and rollback are both a setting change that can be made in minutes.
+
+## Common questions
+
+**Why can't PhotoDrop just decrypt the passwords and send them to Entra?**
+Because they were never encrypted. They were hashed, and a hash has no key and no reverse. The only way to get a password back from a bcrypt hash is to guess it, which is exactly what bcrypt is designed to make impractical.
+
+**Does Entra ever see the bcrypt hashes?**
+No. In the just-in-time approach the hashes stay in PhotoDrop's database. Entra sends PhotoDrop the typed password (encrypted); PhotoDrop answers yes or no. Once Entra stores the password, it hashes it its own way.
+
+**Why must the users exist in Entra before they sign in? Couldn't the extension create them?**
+`OnPasswordSubmit` runs during sign-in to an existing account; there is no account for an unknown email to sign in to. Microsoft's guides make bulk pre-creation a required first stage. It also gives PhotoDrop the object IDs to store in `EntraObjectId` before anyone signs in.
+
+**What happens if PhotoDrop's migration endpoint is down at cutover?**
+For flagged accounts, sign-in cannot complete, because Entra has no way to check the password. Migrated accounts are unaffected; they never call the endpoint. Plan cutover for a quiet period, keep the endpoint on always-warm hosting, and watch the sign-in logs' Authentication Events tab.
+
+**Is it safe for PhotoDrop's endpoint to see the plain password?**
+It is the same exposure PhotoDrop's old login page has had for years: a password in memory for the length of a check. The endpoint must never log it, never store it, and be protected like any authentication service. The encryption from Entra protects it in transit; the endpoint's own discipline protects it after decryption.
+
+**Can a person's flag be set back to true after migration?**
+The flag is an ordinary extension property that Graph can write, but setting it to `true` again would make Entra consult the old system for someone whose current password may no longer match it. Treat migration as one-way, unless the old system stays open and is the one that changed; "When the old sign-in stays open" describes that case, and why it needs a fresh random password in Entra as well.
+
+**What about people who signed in to PhotoDrop with a social account rather than a password?**
+They have no password to migrate. Microsoft's guide notes that people who authenticate through social or federated identity providers need no credential migration, because their passwords were never stored in the old directory. Setting up the same social provider in the external tenant (Part 7) is a separate configuration task, not password work.
+
+**Should PhotoDrop increase its bcrypt cost before migrating?**
+Not for the migration's sake. Raising the cost only takes effect for a hash when it is recomputed, which happens at a sign-in, and the migration is about to replace those hashes with Entra's anyway. The old hashes only need to stay protected until they are deleted at the end of the window.
+
+## Sources
+
+- [Migrate users and credentials to Microsoft Entra External ID](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-migrate-users): stages, the migration flag as a directory extension, pre-creating users, credential migration approaches, and brute-force advice
+- [Just-in-time password migration to Microsoft Entra External ID](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-migrate-passwords-just-in-time): the OnPasswordSubmit flow, request and response schemas, actions, `disableStrongPassword`, setup steps and known issues
+- [Migrate from Azure AD B2C to Microsoft Entra External ID](https://learn.microsoft.com/en-us/entra/external-id/customers/migrate-from-b2c-to-external-id): coexistence considerations and time-boxing just-in-time migration
+- [Microsoft Entra releases and announcements](https://learn.microsoft.com/en-us/entra/fundamentals/whats-new): general availability of just-in-time password migration (March 2026)
+- [Supported features in external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-supported-features-customers): `OnPasswordSubmit` availability by tenant type and authentication approach
+- [External ID service limits](https://learn.microsoft.com/en-us/entra/external-id/customers/reference-service-limits): extension timeout, retries and request rate
+- [passwordProfile resource type](https://learn.microsoft.com/en-us/graph/api/resources/passwordprofile?view=graph-rest-1.0): Graph accepts a password, not a hash
+- [Create User (Microsoft Graph v1.0)](https://learn.microsoft.com/en-us/graph/api/user-post-users?view=graph-rest-1.0): creating customer accounts in external tenants
+- [Update user (Microsoft Graph v1.0)](https://learn.microsoft.com/en-us/graph/api/user-update?view=graph-rest-1.0): permissions and roles required to set a user's password
+- [Troubleshoot a custom authentication extension](https://learn.microsoft.com/en-us/entra/identity-platform/custom-extension-troubleshoot): error codes and sign-in log details
+- [OWASP Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html): salts, work factors, bcrypt's 72-byte limit and upgrading legacy hashes
+- [RFC 7516: JSON Web Encryption (JWE)](https://datatracker.ietf.org/doc/html/rfc7516): the format of `encryptedPasswordContext`
+- [BCrypt.Net-Next](https://github.com/BcryptNet/bcrypt.net) and [jose-jwt](https://github.com/dvsekhvalnov/jose-jwt): the libraries used by the endpoint
+
+## What comes next
+
+Every PhotoDrop member now signs in through Entra, carries the same `oid` in every token, and is linked to a PhotoDrop user who belongs to organizations with roles. **Part 11** finally builds the third check from Part 1 properly: deciding, inside the API, whether this person may do this thing in this organization, how fast a removed member loses access, and why that decision belongs in one place in the code.

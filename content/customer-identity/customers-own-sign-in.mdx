@@ -1,0 +1,367 @@
+---
+title: "Customers' own sign-in: federating with a studio's identity provider"
+date: 2026-11-30
+status: written
+minutes: 28
+order: 12
+lead: "Harbor & Pine Agency already has a company identity provider and wants its people to sign in to PhotoDrop with their work accounts, not with one more password. This part explains federation from the ground up: two identity providers and two tokens, what Entra External ID supports in external tenants (OpenID Connect, SAML 2.0 and WS-Federation, checked against Microsoft Learn), how each is configured on both sides, how sign-in chooses between identity providers, what happens on a federated person's first sign-in, which claims reach PhotoDrop's API, why linking by oid and checking membership live still work unchanged, and what offboarding looks like when the studio disables someone."
+---
+
+[Part 11](/notes/customer-identity/deciding-access-inside-your-api) finished the second layer of authorization: PhotoDrop's API knows who a person is from the token and decides what they may do from its own membership table, live, with a short cache. Every person so far has had an account that lives in PhotoDrop's external tenant, created in [Part 7](/notes/customer-identity/entra-external-id) with an email address and a password or a one-time code.
+
+Harbor & Pine Agency is larger than Lumen Studio. It already runs a **company identity provider**: the system its people sign in to every morning, which knows who works there, enforces the agency's password and MFA rules, and disables accounts on someone's last day. The agency's IT team asks a reasonable question: can Harbor & Pine's people sign in to PhotoDrop with their Harbor & Pine accounts, instead of creating yet another password that the agency cannot control?
+
+The answer is **federation**, and this part builds it from nothing: what it means, what Entra External ID supports for it, how each side is configured, what changes for PhotoDrop's code (very little), and what does not change at all (the parts that matter most).
+
+<Callout label="What was and was not executed">Configuring federation needs a real external tenant and a real second identity provider that the studio controls, neither of which exists for this example. The steps below are taken from Microsoft Learn as it stood on 30 November 2026 and are described, not performed. Where the documentation is silent on a detail, the text says so instead of guessing.</Callout>
+
+## Two identity providers, two tokens
+
+So far, sign-in has had one identity provider: PhotoDrop's external tenant. It checked the password, issued the token, and PhotoDrop's API trusted it.
+
+With federation, there are **two** identity providers, and one trusts the other:
+
+- **Harbor & Pine's identity provider** knows the person and their credentials. It is often called the **upstream** or **external** identity provider, because it sits upstream of the external tenant.
+- **PhotoDrop's external tenant** still runs the sign-in flow, still issues every token PhotoDrop's apps receive, and still holds a user object for the person. What it no longer does is check that person's password. It has agreed to **accept the studio's word** for who they are.
+
+That agreement is the **federation trust**: a configuration in the external tenant that says "assertions signed by this issuer, with this key, are proof of identity", plus a matching configuration on the studio's side that says "PhotoDrop's tenant may ask this identity provider to sign people in".
+
+<Diagram title="A federated sign-in: two hops, two tokens">
+  <DiagramRow>
+    <DiagramNode title="PhotoDrop Web" sub="client app" items="starts sign-in at the external tenant" />
+    <DiagramArrow label="1. authorize" />
+    <DiagramNode title="External tenant" sub="photodropcustomers" items="sees a Harbor & Pine person, hands off" />
+    <DiagramArrow label="2. redirect" />
+    <DiagramNode title="Harbor & Pine IdP" sub="the studio's" items="checks password and MFA, signs an assertion" />
+  </DiagramRow>
+  <DiagramArrow down label="3. the assertion goes back to the external tenant" align="start" />
+  <DiagramRow>
+    <DiagramNode title="External tenant" sub="validates the studio's assertion" items="finds or creates the user object, issues its OWN tokens" />
+    <DiagramArrow label="4. tokens" />
+    <DiagramNode title="PhotoDrop Web" sub="calls the API" items="access token from the external tenant" />
+    <DiagramArrow label="5. Bearer" />
+    <DiagramNode title="PhotoDrop API" sub="unchanged" items="same issuer, same keys, same checks" />
+  </DiagramRow>
+</Diagram>
+
+The two hops use different protocols and different tokens:
+
+| Hop | Who asks | Who answers | What comes back |
+|---|---|---|---|
+| PhotoDrop Web to the external tenant | PhotoDrop Web, a client of the external tenant | The external tenant | The external tenant's ID, access and refresh tokens (Part 5) |
+| The external tenant to Harbor & Pine | **The external tenant, acting as a client** of the studio's identity provider | Harbor & Pine's identity provider | An OIDC ID token, or a SAML or WS-Federation assertion, about the person |
+
+The second row is the surprise: in a federation, Entra is not only an identity provider. Toward Harbor & Pine, PhotoDrop's external tenant plays the role of a **client app** (or, in SAML's vocabulary, a **relying party**: the party that relies on someone else's assertion). It needs its own registration in the studio's system, its own redirect URI and, for OpenID Connect, its own client secret.
+
+In the model Microsoft Learn describes, the studio's claims are **mapped onto attributes of the user object** in the external tenant, and the tokens PhotoDrop receives are issued by the external tenant from that user object. PhotoDrop's apps and API never handle the studio's token. That is why Part 6's API needs no change at all: the issuer, signing keys and audience it checks are still the external tenant's.
+
+## What external tenants support
+
+Microsoft's [supported features page](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-supported-features-customers) lists, for external tenants, which sign-in methods can be used to sign in and to sign up. As of 30 November 2026:
+
+| Method | Sign-in | Sign-up | Notes |
+|---|---|---|---|
+| Email with password, email one-time passcode | Supported | Supported | Local accounts (Part 7) |
+| Google, Facebook, Apple | Supported | Supported | Social identity providers |
+| Microsoft personal account | Supported | Supported | Configured as an OpenID Connect provider |
+| Microsoft Entra ID federation | Supported | Supported | Another organization's Entra tenant, configured as an OpenID Connect provider |
+| **OpenID Connect federation** | Supported | Supported | Any OIDC-compliant identity provider |
+| **SAML/WS-Fed federation** | Supported | Supported | SAML 2.0 or WS-Federation identity providers |
+
+None of these rows carries a preview label. Two related features **are** marked preview on the same page and are worth knowing about because they come up below: **invitations in external tenants**, and **username or alias sign-in**. Native authentication API V2 and "Bring Your Own UX" are also in preview, but they concern how the sign-in pages are hosted, not federation.
+
+So for Harbor & Pine, the choice of protocol is the studio's: whichever its identity provider speaks.
+
+| If Harbor & Pine's identity provider... | PhotoDrop configures |
+|---|---|
+| Is an OpenID Connect provider (most modern ones are) | OpenID Connect federation |
+| Speaks SAML 2.0 | SAML/WS-Fed federation, protocol SAML |
+| Speaks WS-Federation | SAML/WS-Fed federation, protocol WS-Fed |
+| Is itself a Microsoft Entra tenant | Microsoft Entra ID federation (OIDC). The SAML/WS-Fed page states that direct SAML federation between two Entra tenants is not a supported configuration |
+
+## OpenID Connect federation, step by step
+
+OpenID Connect is the protocol from [Part 5](/notes/customer-identity/signing-a-person-in): an authorization code flow that returns an ID token describing the person. In a federation, the same flow runs between the external tenant (as client) and Harbor & Pine's identity provider (as provider).
+
+### On Harbor & Pine's side
+
+The studio's IT team registers PhotoDrop's external tenant as an application in **their** identity provider, the way PhotoDrop registered its own apps in Part 4. The Microsoft Learn guide for OIDC federation asks for two redirect URIs:
+
+```text
+https://photodropcustomers.ciamlogin.com/bbbbcccc-1111-dddd-2222-eeee3333ffff/federation/oauth2
+https://photodropcustomers.ciamlogin.com/photodropcustomers.onmicrosoft.com/federation/oauth2
+```
+
+Those are where the studio's identity provider sends the person back, with an authorization code, after they sign in. The studio then hands PhotoDrop a **client ID** and a **client secret** for that registration, plus the address of its **discovery document** (Part 5's `.well-known/openid-configuration`).
+
+### In PhotoDrop's external tenant
+
+An administrator with at least the **External Identity Provider Administrator** role opens **Entra ID**, **External Identities**, **All identity providers**, the **Custom** tab, then **Add new** and **Open ID Connect**, and fills in:
+
+| Field | Harbor & Pine example | What the documentation requires |
+|---|---|---|
+| Display name | Harbor & Pine | Shown to people on the sign-in page ("Sign in with Harbor & Pine") |
+| Well-known endpoint | `https://login.harborandpine.example/.well-known/openid-configuration` | The discovery document must contain at least `issuer`, `authorization_endpoint`, `token_endpoint`, `token_endpoint_auth_methods_supported`, `response_types_supported`, `subject_types_supported` and `jwks_uri` |
+| OpenID Issuer URI | `https://login.harborandpine.example` | Case-sensitive, `https` scheme, no query string or fragment |
+| Client ID | From the studio | The registration the studio created |
+| Client authentication | `client_secret_post` | `client_secret_post` and `client_secret_jwt` are supported. `private_key_jwt` may appear in the portal but is documented as not supported. `client_secret_basic` is not supported |
+| Client secret | From the studio | Stored in PhotoDrop's tenant |
+| Scope | `openid profile email` | Must include `openid` |
+| Response type | `code` | Only `code` is supported; `id_token` and `token` are not |
+
+Two consequences follow from that table:
+
+- **A shared secret crosses an organizational boundary.** The studio creates it; PhotoDrop stores it. When the studio rotates it, someone at PhotoDrop must update the tenant at the same moment, or Harbor & Pine's sign-ins break. That coordination belongs in the agreement with the studio.
+- **No implicit flow.** The documentation notes that implicit grant and ROPC flows are not supported for this connection; the authorization code flow is.
+
+### Claims mapping
+
+The next page of the wizard maps the studio's ID token claims onto attributes of the user object. The standard OpenID Connect claims map like this, according to the [claims mapping reference](https://learn.microsoft.com/en-us/entra/external-id/customers/reference-oidc-claims-mapping-customers):
+
+| OIDC claim | User flow attribute |
+|---|---|
+| `sub` | None: the person's identifier at the studio |
+| `name` | Display Name |
+| `given_name`, `family_name` | First Name, Last Name |
+| `email` | Email (required by default) |
+| `email_verified` | None, but see below |
+| `phone_number` | Phone number |
+| `street_address`, `locality`, `region`, `postal_code`, `country` | Street Address, City, State or Province, ZIP or Postal Code, Country or Region |
+
+Three rules from the documentation are easy to trip over:
+
+- **A mapped value is stored only if the attribute is in the user flow.** Mapping `given_name` does nothing unless First Name is one of the user flow's attributes. An attribute can be hidden from the person and still stored.
+- **If the studio sends `email`, it must also send `email_verified` as `true`**, or the account is not created.
+- **If the studio sends no email at all**, sign-up fails with `AADSTS901011` until email is made optional for the user flow. That setting is changed through Microsoft Graph, on the user flow, and applies to every application using that user flow.
+
+### Making it visible
+
+Finally, the identity provider is added to PhotoDrop's sign-up and sign-in user flow: **External Identities**, **User flows**, the flow, **Identity providers**, then the provider under **Other Identity Providers**. From then on, the sign-in page shows a "Sign in with Harbor & Pine" button.
+
+One known limitation is documented: after changing the Issuer URI of an existing OIDC provider, the user flow may keep the old configuration. The fix is to disable the provider in the user flow, save, enable it again and save again.
+
+## SAML 2.0 and WS-Federation
+
+Many company identity providers, especially older ones, speak **SAML 2.0** rather than OpenID Connect. The ideas are the same; the vocabulary and the format differ.
+
+| SAML term | Plain meaning | OIDC equivalent |
+|---|---|---|
+| Identity provider (IdP) | The system that signs the person in | The OpenID provider |
+| Service provider, or relying party | The system that accepts the assertion | The client |
+| Assertion | A signed XML document saying who the person is | The ID token |
+| NameID | The person's identifier inside the assertion | `sub` |
+| Assertion Consumer Service (ACS) URL | Where the assertion is posted back to | The redirect URI |
+| Entity ID, or issuer | The identity provider's unique name | The issuer |
+| Metadata | An XML document describing endpoints and signing certificates | The discovery document |
+
+**WS-Federation** is an older protocol in the same family; External ID configures it on the same page, with a different protocol setting and slightly different required claims.
+
+### What Harbor & Pine's identity provider needs
+
+The [SAML/WS-Fed setup guide](https://learn.microsoft.com/en-us/entra/external-id/direct-federation) gives separate values for workforce and external tenants. For an external tenant:
+
+| Setting at the studio's IdP | Value for PhotoDrop's external tenant |
+|---|---|
+| Assertion Consumer Service (SAML) or passive requestor endpoint (WS-Fed) | `https://bbbbcccc-1111-dddd-2222-eeee3333ffff.ciamlogin.com/login.srf` |
+| Audience | `https://login.microsoftonline.com/bbbbcccc-1111-dddd-2222-eeee3333ffff/` |
+
+The audience really is on `login.microsoftonline.com`, even for an external tenant whose sign-in pages live on `ciamlogin.com`. That is how the documentation gives it; it is the value the tenant identifies itself with in the request.
+
+The assertion must carry:
+
+| Protocol | Required in the assertion |
+|---|---|
+| SAML 2.0 | NameID with format `urn:oasis:names:tc:SAML:2.0:nameid-format:persistent`, and the claim `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress` |
+| WS-Federation | `http://schemas.microsoft.com/LiveID/Federation/2008/05/ImmutableID` and the same `emailaddress` claim |
+
+"Persistent" means the identifier stays the same for that person every time they sign in, which is what lets the external tenant recognize them on their second visit.
+
+### What PhotoDrop configures
+
+In the same **All identity providers** page, **Custom**, **Add new**, **SAML/WS-Fed**:
+
+- **Display name** and **protocol** (SAML or WS-Fed).
+- **Domain name of federating IdP**, for example `harborandpine.example`. More domains can be added later. The domain can be verified in Entra or not.
+- **Domainless**, an option explained below. Left cleared for domain-based federation.
+- **Issuer URI** (SAML) or **Entity ID** (WS-Fed). It must be a valid URI; a single word is rejected.
+- **Passive authentication endpoint**: the studio's sign-in URL. HTTPS only.
+- **Certificate**: the public part of the studio's token-signing certificate, Base64-encoded.
+- **Metadata URL**: optional but strongly recommended. With it, Entra can renew the signing certificate automatically when it expires. Without it, someone must paste the new certificate in by hand, and if the studio rotates its certificate early, sign-ins fail until they do.
+
+The documentation adds a few practical details:
+
+- The configuration can take **5 to 10 minutes** to take effect.
+- If the studio's passive authentication endpoint is **not** on its own domain (for example, it is hosted on a different domain from the email addresses), the studio adds a DNS TXT record such as `DirectFedAuthUrl=https://sso.other-host.example/saml` to prove the link.
+- Entra **does not sign** the authentication requests it sends to the SAML identity provider. A studio whose IdP insists on signed requests cannot be connected this way.
+- Changing the **redemption order** (which provider wins for invited users) is not supported in external tenants.
+
+### Domain-based and domainless
+
+By default, a SAML/WS-Fed provider is tied to one or more **email domains**, and the email address in the assertion must belong to one of them. If it does not, the documentation shows sign-in failing with `AADSTS5000819` ("Email address claim is missing or does not match domain from an external realm").
+
+**Domainless** federation removes that match: the provider is identified by its issuer URI instead, and its people may have email addresses on any domain. Only **one** domainless provider is allowed per tenant (in Graph, its `domains` list holds a single `*`). For PhotoDrop, with one studio today and possibly many tomorrow, domain-based federation per studio is the natural fit; the single domainless slot is better kept for a case that genuinely needs it.
+
+## How sign-in chooses an identity provider
+
+Once Harbor & Pine is configured, PhotoDrop's sign-in page offers several ways in: email and password, one-time code, perhaps Google, and now Harbor & Pine. How does a person end up at the right one?
+
+The general name for this problem is **home realm discovery**: working out which identity provider (which "home realm") a person belongs to before asking for credentials. The external tenant documentation does not describe a feature by that name, but it provides four building blocks.
+
+| Mechanism | How it works | Where it is documented |
+|---|---|---|
+| **Buttons** | Every provider added to the user flow appears as "Sign in with ..." and "Sign up with ..." on the sign-in page; the person picks | Add an identity provider to a user flow |
+| **Email domain (SAML/WS-Fed)** | A person **without an account** who types an email address on a configured domain is redirected to that studio's identity provider | SAML/WS-Fed identity provider federation overview |
+| **`domain_hint`** | The app adds `domain_hint` to the sign-in request, and the person goes straight to that provider, skipping the choice | Identity providers for external tenants: "domain acceleration" and "issuer acceleration" |
+| **Invitations** (preview) | An administrator invites a person; the app sends them a link with `domain_hint`; after the first sign-in, typing their email sends them to the same provider again | Route invited users to an external identity provider |
+
+The `domain_hint` values are documented per provider type:
+
+| Provider | `domain_hint` value |
+|---|---|
+| SAML/WS-Fed | The domain name of the federating IdP, for example `harborandpine.example` |
+| Custom OIDC | The domain part of the Issuer URI, for example `login.harborandpine.example` |
+| Microsoft Entra ID as custom OIDC | The tenant's domain name, such as one ending in `.onmicrosoft.com` |
+| Google, Facebook, Apple | `google`, `facebook`, `apple` |
+
+For PhotoDrop, the cleanest home realm discovery is **its own**: Harbor & Pine's people are given a studio-specific sign-in link, and PhotoDrop Web turns it into a sign-in request with the right hint:
+
+```text
+https://app.photodrop.example/signin?studio=harbor-pine
+  -> PhotoDrop Web looks up the hint for that studio in its own data
+  -> redirects to https://photodropcustomers.ciamlogin.com/.../authorize?...&domain_hint=harborandpine.example
+```
+
+PhotoDrop keeps, per organization, which hint to use. That is ordinary product data, like the organization's name, and it grants nothing: `domain_hint` only decides **where** the person signs in. Whether they may see Harbor & Pine's albums afterwards is still Part 11's membership check.
+
+## The first sign-in: an account is created just in time
+
+The first time a Harbor & Pine designer signs in through the studio's identity provider, PhotoDrop's external tenant has never heard of them. What happens next is **just-in-time** account creation: the account is created at the moment it is first needed, rather than in advance.
+
+According to the [identity providers overview](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-authentication-methods-customers), during sign-up External ID creates a user object in the directory with the collected identity information. In practice, for a federated person:
+
+1. The studio's identity provider vouches for them.
+2. The sign-up user flow runs: mapped claims fill in attributes, and the person may be asked for any further attributes the user flow collects.
+3. A **user object** is created in PhotoDrop's external tenant. It has its **own object ID**, in PhotoDrop's tenant, which becomes the `oid` claim in every token PhotoDrop receives for this person.
+4. The user object's `identities` collection records how they sign in: a `federated` identity with an `issuer` and an `issuerAssignedId`. Microsoft Graph's `objectIdentity` reference states that the combination of issuer and issuer-assigned id must be unique in the directory.
+
+Then, on the person's first request to PhotoDrop's API, **Part 8's linking runs exactly as before**: the API sees an `oid` it does not know and creates a `Users` row with that `EntraObjectId`. Nothing in that code knows or cares that the person signed in through Harbor & Pine.
+
+Invited users are slightly different. The invitation documentation explains that an invitation creates the user object first, with no identity provider attached, and that redeeming it through the studio's provider adds the federated identity. Invited users are not asked for user flow attributes; their properties come from the invitation and the identity provider's claims. Invitations in external tenants are in preview.
+
+### People who already have an account
+
+What if someone at Harbor & Pine signed up last year with an email address and password, before the federation existed? The documentation is consistent on this point: changing sign-in methods affects only **new** users. The SAML overview states that a person who already signed up keeps their original method, and the identity providers page says that adding, changing or removing domains does not affect existing users' experience.
+
+So federation does not silently convert existing accounts. If Harbor & Pine wants every one of its people on company sign-in, the transition is a deliberate project: create the federated accounts, move each person's PhotoDrop data from their old `Users` row to the new one (Part 8's "deliberate support action"), and retire the old accounts.
+
+## What arrives in the token
+
+For PhotoDrop's API, a federated Harbor & Pine designer's access token looks like anyone else's:
+
+| Claim | Local account (Part 7) | Federated through Harbor & Pine |
+|---|---|---|
+| `iss`, signing key | The external tenant's | **The external tenant's** |
+| `aud` | PhotoDrop API's client ID | Same |
+| `tid` | The external tenant | Same |
+| `oid` | The user object's ID in PhotoDrop's tenant | The user object's ID in PhotoDrop's tenant, created at first sign-in |
+| `sub` | Pairwise for the app (Part 8) | Same rules |
+| `azp`, `scp` | The client app and consented scopes | Same |
+| `photodrop_uid` | From Part 9's custom claims provider | Same, as far as the documentation shows: the claims provider is configured on PhotoDrop's token issuance, not on an identity provider |
+| `email` | If requested; mutable | If mapped and requested; mutable, and see below |
+| `idp` | Defined in the access token claims reference as the identity provider that authenticated the subject | Same definition. **At the time of writing, the documentation does not say what value an external tenant puts in it for an OIDC- or SAML-federated customer** |
+
+Three practical rules follow.
+
+**Link by `oid`, still.** The `oid` is PhotoDrop's tenant's identifier for the person. It does not change when the studio renames someone or changes their email. The studio's own identifier (`sub` in its ID token, or the SAML NameID) is stored on the user object as the issuer-assigned id, not given to PhotoDrop, and PhotoDrop has no reason to want it.
+
+**Do not grant membership by email domain.** It is tempting to write "anyone whose email ends in `@harborandpine.example` joins Harbor & Pine automatically". The optional claims reference is explicit that Facebook and SAML/WS-Fed accounts **do not** have verified email domains, and the claims validation guidance says never to use `email` for authorization. Membership is still granted by a Harbor & Pine Owner in PhotoDrop, or by an invitation PhotoDrop itself issued.
+
+**Do not build on `idp` until it is verified.** Knowing "this person came through Harbor & Pine's identity provider" would be useful, for example to require it for Harbor & Pine's albums. The claim that would carry that is defined, but its value for federated customers is not documented. Check it in a real token from a real tenant before writing code that depends on it.
+
+What does **not** arrive is just as important: the studio's groups, job titles, employee numbers and any other claims it did not map. The OIDC mapping covers the standard claims listed above. PhotoDrop's roles were never going to come from there anyway: Owner, Editor and Viewer are PhotoDrop data (Part 3), decided by PhotoDrop's Owners.
+
+## What the external tenant still owns
+
+Federation moves exactly one responsibility to the studio: **proving who the person is**. Everything else stays where it was.
+
+| Responsibility | Owned by |
+|---|---|
+| Passwords, MFA at the studio, the studio's sign-in rules | **Harbor & Pine** |
+| Whether the person's work account is active | **Harbor & Pine** |
+| The user object, its `oid`, its attributes | PhotoDrop's external tenant |
+| Sign-in pages, branding, the user flow, which providers are offered | PhotoDrop's external tenant |
+| Sessions, refresh tokens, sign-out | PhotoDrop's external tenant |
+| The tokens PhotoDrop's apps receive: issuer, signing keys, lifetime, `photodrop_uid` | PhotoDrop's external tenant |
+| Memberships and roles in each organization | **PhotoDrop's database** |
+| The decision on every API request | **PhotoDrop's API** (Part 11) |
+
+This table is why so little of PhotoDrop changes. Part 6's token validation, Part 8's linking, Part 9's claims and Part 11's membership checks all sit below the line where federation happens.
+
+## Offboarding when the studio disables someone
+
+A Harbor & Pine designer leaves the agency. The studio's IT team disables their work account, as it does for every leaver. What happens in PhotoDrop?
+
+- **New sign-ins through the studio fail.** When the external tenant sends the person to Harbor & Pine's identity provider, the studio refuses. That part works on its own.
+- **An existing session may not go to the studio at all.** The SAML/WS-Fed overview says that while the person's Entra session is still valid, they are not prompted to sign in again. No trip to the studio means no chance for the studio to say no.
+- **Refresh tokens keep working until they expire or are revoked.** The refresh token documentation gives default lifetimes of 24 hours for single-page apps and for email one-time passcode flows, and 90 days in other scenarios. At the time of writing, the documentation does not say that disabling an account at a federated identity provider revokes the external tenant's refresh tokens for that person.
+- **Access tokens already issued keep working until they expire**, 60 to 90 minutes by default, as always.
+
+So "the studio disabled them" is not, by itself, "they lost access to PhotoDrop". The fix uses pieces already built:
+
+1. **Remove the membership in PhotoDrop.** Harbor & Pine's Owner removes the person from the organization. Part 11 measured how fast that bites: immediately on the instance that handled it, within 30 seconds everywhere. This is the step that actually protects the studio's photos, and it does not depend on any token expiring.
+2. **If the person has no other reason to use PhotoDrop, revoke their sessions** in the external tenant. Microsoft Graph's `revokeSignInSessions` invalidates refresh tokens and session cookies, as described in Part 8, and the supported features page lists session and token revocation as supported in external tenants.
+3. **Automate it.** A studio that offboards people from a script would rather call PhotoDrop than ask an Owner to click a button. That script is a program acting as itself, with no person present: the kind of caller Part 13 builds, there for a nightly export, which an endpoint for removing members would admit only if it named an app role of its own.
+
+The rule that comes out of this is the same as Part 8's: **a studio owns its memberships, not its members' identities.** Federation lets Harbor & Pine decide who can prove they work there. PhotoDrop still decides, on every request, who may see what.
+
+## Common questions
+
+**Does PhotoDrop's API ever see Harbor & Pine's token?**
+No. In the documented model, the external tenant validates the studio's ID token or assertion, maps its claims onto the user object, and issues its own tokens. PhotoDrop's API validates the external tenant's tokens with the external tenant's keys, as it always has.
+
+**Why does the external tenant need a client secret from the studio?**
+Because toward the studio, the external tenant is a confidential client app. In the OIDC flow it exchanges an authorization code at the studio's token endpoint, and like any confidential client it must authenticate to do so. That is also why the secret's rotation must be coordinated between the two organizations.
+
+**Is SAML less secure than OpenID Connect?**
+Not inherently. Both rely on a signed statement from an identity provider that the relying party checks against a known key. The practical differences are format (XML assertions versus JSON tokens), discovery (a metadata document versus a discovery document) and tooling. Use whichever the studio's identity provider supports, and configure the metadata URL so that signing certificates renew automatically.
+
+**What is home realm discovery?**
+Working out which identity provider a person belongs to before asking for credentials. External tenants provide the pieces: provider buttons, email-domain redirection for SAML/WS-Fed providers, and `domain_hint`. PhotoDrop can do its own discovery by giving each studio a sign-in link that carries the right hint.
+
+**Can Harbor & Pine's groups become PhotoDrop roles automatically?**
+Not through the documented claims mapping, which covers standard profile claims such as name, email, phone and address. And they should not: Owner, Editor and Viewer are per organization and managed by PhotoDrop's Owners (Part 3). The studio decides who is a Harbor & Pine employee; PhotoDrop decides who is an Editor in Harbor & Pine's PhotoDrop organization.
+
+**A designer signed up with a password before the federation existed. Are they moved over automatically?**
+No. Microsoft's documentation states that changing sign-in methods affects only new users, and that existing users keep their original method. Moving them is a deliberate migration: a federated account, PhotoDrop data reattached to it, and the old account retired.
+
+**Does federation change how PhotoDrop links a person to its own user record?**
+No. The link is still the `oid` in PhotoDrop's tenant (Part 8), and the user object behind that `oid` is created on the first federated sign-in. The studio's own identifier stays inside the tenant.
+
+**If the studio disables someone, are they locked out of PhotoDrop immediately?**
+Not necessarily. Existing sessions, refresh tokens and access tokens issued by the external tenant can outlive the studio's change, and the documentation does not describe automatic revocation. Removing the person's membership in PhotoDrop takes effect within the cache window from Part 11, whatever their tokens say.
+
+**What if Harbor & Pine moves to a new identity provider?**
+A new provider has a new issuer, and the user object's federated identity is recorded as an issuer plus an issuer-assigned id. To the directory, a person arriving from the new provider is a different identity, so a naive switch would create new user objects and new `oid` values. Plan such a move as a migration, not as a configuration change.
+
+## Sources
+
+- [Supported features in external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-supported-features-customers): which sign-in methods are supported for sign-in and sign-up, what is in preview, session and token revocation, and credential rotation
+- [Identity providers for external tenants](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-authentication-methods-customers): user objects created at sign-up, SAML/WS-Fed email domains, domain acceleration and issuer acceleration (`domain_hint`)
+- [Add OpenID Connect as an external identity provider](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-custom-oidc-federation-customers): redirect URIs, configuration fields, supported client authentication methods and response types, making email optional, known limitations
+- [Claims mapping for OIDC identity providers](https://learn.microsoft.com/en-us/entra/external-id/customers/reference-oidc-claims-mapping-customers): which claims map to which attributes, and the `email_verified` rule
+- [Add a SAML/WS-Fed identity provider](https://learn.microsoft.com/en-us/entra/external-id/direct-federation): values for external tenants, required claims, metadata URL, DNS records, domainless federation and `AADSTS5000819`
+- [SAML/WS-Fed identity provider federation](https://learn.microsoft.com/en-us/entra/external-id/direct-federation-overview): sign-in behaviour in external tenants, verified and unverified domains, existing users, session expiration and limitations
+- [Add an identity provider to a user flow](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-add-identity-provider-to-user-flow-customers): making a configured provider appear on the sign-in page
+- [Route invited users to an external identity provider](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-invite-external-identity-provider-users-customers): invitations, `domain_hint` during redemption, and later sign-ins
+- [Microsoft Entra ID as an OIDC identity provider](https://learn.microsoft.com/en-us/entra/external-id/customers/how-to-entra-id-federation-customers): when the studio's identity provider is itself an Entra tenant
+- [objectIdentity resource type](https://learn.microsoft.com/en-us/graph/api/resources/objectidentity?view=graph-rest-1.0): `signInType`, `issuer` and `issuerAssignedId` on a user object
+- [Access token claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference): `oid`, `sub`, `tid` and the definition of `idp`
+- [Optional claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference): `xms_edov` and which accounts have verified email domains
+- [Secure applications and APIs by validating claims](https://learn.microsoft.com/en-us/entra/identity-platform/claims-validation): never authorize on `email`
+- [Refresh tokens in the Microsoft identity platform](https://learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens): default lifetimes and revocation
+- [Revoke sign-in sessions (Microsoft Graph)](https://learn.microsoft.com/en-us/graph/api/user-revokesigninsessions): invalidating a person's refresh tokens and session cookies
+- [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html) and [OpenID Connect Discovery 1.0](https://openid.net/specs/openid-connect-discovery-1_0.html): the ID token, its standard claims, and the discovery document
+
+## What comes next
+
+Harbor & Pine's people now sign in with their own accounts, and the studio's IT team immediately asks for the next thing: a script that runs every night, with nobody signed in, and exports the day's approved photos to the studio's own storage. **Part 13** builds that machine caller: the client credentials flow pointed at PhotoDrop's own API, the `Photos.Export` app role, one client registration per customer organization, certificates instead of secrets, and how Part 11's access component learns to tell a studio's script from a person.
