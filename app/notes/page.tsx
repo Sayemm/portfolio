@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { sortedTopics, topicCounts, noteCount } from "@/lib/notes";
+import { groupedTopics, topicCounts, noteCount } from "@/lib/notes";
 
 export const metadata: Metadata = {
   title: "All notes",
@@ -8,7 +8,8 @@ export const metadata: Metadata = {
 };
 
 export default function NotesIndex() {
-  const topics = sortedTopics();
+  const groups = groupedTopics();
+  const topics = groups.flatMap((group) => group.topics);
 
   return (
     <main className="mx-auto max-w-[1280px] px-5 sm:px-8">
@@ -28,38 +29,52 @@ export default function NotesIndex() {
         </span>
       </div>
 
-      <div className="grid grid-cols-1 border-t-2 border-rule mid:grid-cols-2 rail:grid-cols-3">
-        {topics.map((topic, i) => {
-          const counts = topicCounts(topic.id);
-          return (
-            <Link
-              key={topic.id}
-              href={`/notes/${topic.id}`}
-              className="block border-b border-rule-soft pt-[26px] pr-6 pb-[30px] text-ink hover:bg-surface hover:text-ink mid:border-r"
-            >
-              <div className="flex items-baseline justify-between">
-                <span className="font-mono text-[11px] text-accent-700">
-                  {String(i + 1).padStart(2, "0")}
-                </span>
-                <span className="font-mono text-[11px] text-neutral-600">
-                  {counts.written} / {counts.total} written
-                </span>
-              </div>
-              <div className="mt-3.5 mb-2 text-[28px] font-extrabold tracking-[-0.02em]">
-                {topic.name}
-              </div>
-              <div className="max-w-[30ch] text-[14px] leading-[1.5] text-neutral-700 text-pretty">
-                {topic.blurb}
-              </div>
-              <div className="mt-[18px] font-mono text-[11px] text-accent-700">
-                Open →
-              </div>
-            </Link>
-          );
-        })}
-      </div>
+      {groups.map((group) => (
+        <section key={group.id} className="pb-10">
+          <div className="flex items-baseline gap-4 pb-3">
+            <h2 className="m-0 text-[22px] font-extrabold tracking-[-0.01em]">
+              {group.name}
+            </h2>
+            <span className="font-mono text-[11px] text-neutral-600">
+              {group.topics.length}{" "}
+              {group.topics.length === 1 ? "topic" : "topics"}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 border-t-2 border-rule mid:grid-cols-2 rail:grid-cols-3">
+            {group.topics.map((topic) => {
+              const counts = topicCounts(topic.id);
+              const i = topics.indexOf(topic);
+              return (
+                <Link
+                  key={topic.id}
+                  href={`/notes/${topic.id}`}
+                  className="block border-b border-rule-soft pt-[26px] pr-6 pb-[30px] text-ink hover:bg-surface hover:text-ink mid:border-r"
+                >
+                  <div className="flex items-baseline justify-between">
+                    <span className="font-mono text-[11px] text-accent-700">
+                      {String(i + 1).padStart(2, "0")}
+                    </span>
+                    <span className="font-mono text-[11px] text-neutral-600">
+                      {counts.written} / {counts.total} written
+                    </span>
+                  </div>
+                  <div className="mt-3.5 mb-2 text-[28px] font-extrabold tracking-[-0.02em]">
+                    {topic.name}
+                  </div>
+                  <div className="max-w-[30ch] text-[14px] leading-[1.5] text-neutral-700 text-pretty">
+                    {topic.blurb}
+                  </div>
+                  <div className="mt-[18px] font-mono text-[11px] text-accent-700">
+                    Open →
+                  </div>
+                </Link>
+              );
+            })}
+          </div>
+        </section>
+      ))}
 
-      <div className="h-24" />
+      <div className="h-14" />
     </main>
   );
 }
