@@ -1,0 +1,85 @@
+---
+title: "Learning path: Azure from zero, one layer at a time"
+date: 2026-11-20
+status: written
+minutes: 6
+order: 0
+lead: "The ordered path through Azure, built from the bottom: what a cloud is, how Azure is organized and where its computers physically are, how every request to Azure is handled, what it costs, and then storage, serverless functions, messaging, hosting, data and monitoring. One small project, PhotoDrop, grows through all of it, and almost all of it runs on a laptop."
+---
+
+This is the map for learning Azure from the ground up. Most Azure tutorials start with "click Create resource" and never explain what was just created, where it lives, who pays for it, or what happens when the building it runs in loses power. This path starts lower than that, so that every later click and every line of SDK code has somewhere to land.
+
+Two rules hold across the whole path, the same two that shape every series in this notebook. **No forward references**: no part leans on a term an earlier part has not built. And **no permanent black boxes**: every "Azure just does X" gets opened at least once, and any simplification is flagged as one.
+
+## The project that runs through it: PhotoDrop
+
+Concepts stick when they have to do a job, so one small, deliberately boring application grows through the whole path. **PhotoDrop** is a photo-upload service:
+
+<Diagram title="PhotoDrop, the running project">
+  <DiagramRow>
+    <DiagramNode title="Upload" sub="an HTTP endpoint" items="a user sends a photo" />
+    <DiagramArrow label="stores" />
+    <DiagramNode title="Blob Storage" sub="the original file" items="photos/2026/cat.jpg" />
+    <DiagramArrow label="triggers" />
+    <DiagramNode title="A function" sub="background work" items="makes a thumbnail, records details" />
+  </DiagramRow>
+</Diagram>
+
+A user uploads a photo. The original is stored as a file. A background job notices it, makes a thumbnail, and records the photo's details in a table. A nightly job cleans up photos older than a set age. Later, a "photo processed" event goes out to anyone who cares, a cache keeps the popular listings fast, and monitoring tells us when any of it breaks.
+
+Nothing about it is clever, which is the point. It touches nearly every core Azure service in a way that feels natural rather than forced.
+
+**Local first.** Almost everything in this path runs on a laptop, for free: **Azurite** emulates Azure Storage, **Azure Functions Core Tools** runs functions locally, and Docker runs a Service Bus emulator and Redis. Only a handful of parts (App Service, Azure SQL, Application Insights) need a real Azure subscription, and Part 6 of the first topic shows how to make sure that never produces a surprise bill.
+
+## Topic 1: Azure fundamentals (this topic)
+
+Before any service, the platform itself.
+
+**Part 1: What the cloud actually is.** The problem the cloud solves: running software needs computers, and owning computers is expensive, slow and risky. Datacentres, virtualization, and the five properties that make something a "cloud". IaaS, PaaS, SaaS and serverless as a sliding scale of who manages what, and the shared responsibility model that decides what stays your problem.
+
+**Part 2: How Azure is organized.** The hierarchy every Azure resource lives in: tenant, management groups, subscriptions, resource groups, resources. What each level is for (billing, access, lifecycle), how settings inherit downward, resource IDs, tags, locks, and naming.
+
+**Part 3: Regions, availability zones and redundancy.** Where the computers physically are. Datacentres, zones, regions and geographies; zonal versus zone-redundant resources; region pairs; how to choose a region; and the vocabulary of failure: durability, availability, SLAs, RTO and RPO.
+
+**Part 4: Azure Resource Manager.** The single front door behind the portal, the CLI, the SDKs and templates. What happens to a request from the moment it is sent, the control plane versus the data plane, resource providers, idempotent PUTs, and why that makes Infrastructure as Code possible.
+
+**Part 5: Setting up your machine.** A free account and a budget, the Azure CLI and `az login`, Azurite, Core Tools, Docker and the editor extensions, ending with a smoke test of every tool.
+
+**Part 6: Pricing.** How Azure turns usage into an invoice: meters and units such as the vCore-hour, the dimensions you pay for, why every copy is billed (App Service plans, apps, instances and slots as the worked example, and when a new app deserves its own plan), retail versus effective prices, what keeps charging while idle, and the habits that keep a learning subscription at zero cost.
+
+**Part 7: Serverless or provisioned.** The two ways of paying for the same compute, worked through on a database: the serverless billing formula and why memory can dominate it, the break-even point, sizing from percentiles, and what you take on (scaling, dropped connections, safe retries) when you switch.
+
+**Part 8: Commitment discounts.** Reservations, savings plans and Azure Hybrid Benefit: how a reservation is applied hour by hour, use it or lose it; quantity, scope and size flexibility; exchanges and refunds; and why the biggest saving usually comes before any commitment.
+
+**Part 9: Reading a cost decision.** What an Architecture Decision Record is, a small fictional cost proposal checked claim by claim, and a checklist and glossary for reading any cost proposal.
+
+**Part 10: The map of Azure services.** Two hundred products sorted into a handful of categories, each with a "use it when" rule, and the rest of this path placed on that map.
+
+## The topics that follow
+
+Each later topic gets its own index, and its own detailed parts, when it starts. In outline:
+
+**Azure Storage.** The storage account and its four services; redundancy and access tiers; authorizing access with keys, SAS and Entra ID; Blob storage from concepts to large uploads; metadata, ETags and concurrency; soft delete, versioning and lifecycle rules; Table storage and key design; and the queue topics the earlier queue series did not reach.
+
+**Azure Functions.** What serverless means; hosting plans and cold starts; the anatomy of a function app; triggers and bindings; then one part each for the **HTTP**, **Timer**, **Queue**, **Blob** and **Service Bus** triggers; output bindings; configuration and dependency injection; retries and idempotency; monitoring; Durable Functions; testing; and deployment.
+
+**Azure Messaging.** Why messaging exists at all; Service Bus queues, topics and sessions; and a decision guide between Storage Queues, Service Bus, Event Grid and Event Hubs.
+
+**Hosting on App Service.** Plans, deploying an ASP.NET Core API, configuration and Key Vault references, managed identity end to end, deployment slots, and scaling.
+
+**Azure data services.** Azure SQL versus SQL Server, pricing models and connectivity, read replicas and the stale-read trap, Redis and the cache-aside pattern, and the classic caching mistakes.
+
+**Monitoring.** Logs, metrics and traces; Application Insights with OpenTelemetry; KQL; distributed tracing across an API, a queue and a function; and alerts.
+
+## How the earlier Azure series fit
+
+Two series in this notebook already cover parts of Azure in depth, and this path does not repeat them:
+
+- **Azure Identity** covers who is calling and how they prove it: tenants, app registrations, credentials, OAuth tokens, RBAC roles, managed identity and Key Vault. This path links into it whenever identity comes up, starting with tenants in Part 2.
+- **Azure Queue Storage** builds a small Web API that sends and receives queue messages through Azurite. The Storage topic picks up exactly where it stops.
+
+## How to use this path
+
+Straight through is the intended order. Parts 2 to 4 of this topic are the ones most often skipped and most often missing when Azure feels like an endless list of unrelated products: once the hierarchy, the physical layout and Resource Manager are clear, every service later is "one more resource provider, in a resource group, in a region, behind the same front door".
+
+Each part ends with **the one idea to hold onto**. If a later part feels confusing, the fix is usually one of those sentences from an earlier part.
